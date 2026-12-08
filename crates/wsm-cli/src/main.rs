@@ -466,6 +466,12 @@ async fn main() -> Result<()> {
             let resp = send_or_autostart(&config, &DaemonRequest::StartVm { gui }).await?;
             print_response(resp);
             if gui {
+                let _ = ensure_guest_ready(&config).await;
+                let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+                let _ = agent.exec_command(
+                    "osascript",
+                    &["-e".into(), "tell application \"Finder\" to activate".into()],
+                );
                 println!("Opening borderless native macOS display window (127.0.0.1:5900)...");
                 viewer::run_native_vnc_viewer(
                     "127.0.0.1:5900",
@@ -476,6 +482,14 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::View { addr, win_frame } => {
+            if addr.starts_with("127.0.0.1:") || addr.starts_with("localhost:") {
+                let _ = ensure_guest_ready(&config).await;
+                let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+                let _ = agent.exec_command(
+                    "osascript",
+                    &["-e".into(), "tell application \"Finder\" to activate".into()],
+                );
+            }
             viewer::run_native_vnc_viewer(&addr, "Orchard - macOS 15 Sequoia", win_frame)
         }
         Commands::Stop { force } => {
@@ -656,6 +670,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Shell { gui, win_frame } => {
+            let _ = ensure_guest_ready(&config).await;
             if gui {
                 viewer::run_seamless_app_viewer(
                     "127.0.0.1:5900",
