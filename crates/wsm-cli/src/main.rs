@@ -1,11 +1,13 @@
 mod agent_client;
 #[cfg(target_os = "windows")]
 mod dcomp;
+mod mcp;
 #[cfg(target_os = "windows")]
 mod ole_drag;
 mod parity;
 mod shell;
 mod viewer;
+mod webdriver;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -282,6 +284,12 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         win_frame: bool,
     },
+    /// Start a Playwright-MCP-compatible stdio MCP server driving real macOS Safari via safaridriver.
+    Mcp {
+        /// WebDriver endpoint URL (defaults to http://127.0.0.1:4444 forwarded from macOS safaridriver).
+        #[arg(long, default_value = "http://127.0.0.1:4444")]
+        webdriver_url: String,
+    },
     /// Benchmark real downloaded macOS .dmg/.pkg/.app packages + Safari through the full subsystem.
     BenchApps {
         /// Directory containing .dmg, .pkg, or .app packages.
@@ -370,11 +378,11 @@ async fn ensure_guest_ready(config: &WsmConfig) -> bool {
     {
         match st.state {
             wsm_hypervisor::VmState::Paused => {
-                println!("Resuming paused macOS subsystem...");
+                eprintln!("Resuming paused macOS subsystem...");
                 let _ = send_or_autostart(config, &DaemonRequest::ResumeVm).await;
             }
             wsm_hypervisor::VmState::Stopped | wsm_hypervisor::VmState::Error => {
-                println!("Starting macOS subsystem...");
+                eprintln!("Starting macOS subsystem...");
                 let _ = send_or_autostart(config, &DaemonRequest::StartVm { gui: false }).await;
             }
             _ => {}
@@ -382,7 +390,7 @@ async fn ensure_guest_ready(config: &WsmConfig) -> bool {
     }
 
     if !agent.ping() {
-        println!("Waiting for macOS session to finish booting (avoiding standby/boot screen)...");
+        eprintln!("Waiting for macOS session to finish booting (avoiding standby/boot screen)...");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -839,6 +847,7 @@ async fn main() -> Result<()> {
             print_response(resp);
             Ok(())
         }
+        Commands::Mcp { webdriver_url } => mcp::run_mcp_server(config, webdriver_url).await,
         Commands::BenchApps { dir, frames } => cmd_bench_apps(config, &dir, frames).await,
     }
 }

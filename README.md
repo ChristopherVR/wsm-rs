@@ -150,7 +150,7 @@ When you close all macOS app windows and leave Orchard idle, `wsmd` automaticall
 - **Native WHPX + `reims-vgpu` Metal 3 (60 Hz)**: Supports hardware-accelerated Metal 3 over host Vulkan GPUs (e.g. NVIDIA RTX / AMD Radeon) with 60 Hz display refresh, native audio (`virtio-sound-pci`), and GPU-accelerated Safari, Zed (GPUI Metal 3), and VS Code.
 - **Native Launcher & Explorer Integration**: Extracts `.icns` artwork into Windows `.ico` Start Menu launchers and Linux `.desktop` entries, plus HKCU Explorer context menus (`wsm register-shell`).
 - **First-Class Apple Package Support**: Inspects and installs `.dmg` (UDIF `koly` verified), `.pkg` (XAR verified), `.app`, `.zip`, and `.xip` packages with quarantine stripping, `lipo` architecture checks, and automated Xcode first-launch setup (`wsm install`).
-- **Seamless Safari & WebKit Testing**: Dedicated `wsm safari <url> [--webdriver]` command with automatic localhost port forwarding and `safaridriver` exposed on `127.0.0.1:4444`.
+- **Seamless Safari & WebKit Testing + Built-in MCP Server**: Dedicated `wsm safari <url> [--webdriver]` command AND a native `wsm mcp` stdio server with 50 `@playwright/mcp`-compatible tools driving real Apple Safari 18.6+ via `safaridriver`.
 - **Shared Filesystem & `wslpath`-Style Bridge**: Translates host and guest paths bidirectionally via `wsm path` and supports two-way drag-and-drop plus loop-free clipboard sync.
 - **Idle Auto-Pause & Memory Ballooning**: Pauses the background macOS VM when idle (while staying awake whenever any app window is open via viewer heartbeats) and reclaims RAM via VirtIO ballooning.
 - **Docker & CI Support**: Reproducible Linux container image ([Dockerfile](Dockerfile) + [docker-compose.yml](docker-compose.yml)) with `/dev/kvm`, `/dev/dri` Vulkan passthrough, Wayland/X11 forwarding, and `safaridriver` on port `4444`.
@@ -172,6 +172,34 @@ When you close all macOS app windows and leave Orchard idle, `wsmd` automaticall
 - **Memory**: 8 GB RAM minimum (16 GB+ recommended)
 - **Graphics**: Vulkan-capable GPU (`libvulkan.so.1` / Mesa or vendor ICD)
 - **Runtime**: QEMU x86_64 (`qemu-system-x86_64`) + OVMF firmware
+
+---
+
+## AI Agent Browser Automation (`wsm mcp` - Playwright MCP Parity for Real Safari)
+
+Orchard includes a built-in, zero-dependency stdio MCP server (`wsm mcp`) with **50 `@playwright/mcp`-compatible tools** driving **real Apple `Safari.app`** via `safaridriver` (automatically waking macOS, bootstrapping `safaridriver` + port forwarding, and exposing `localhost:<port>` dev servers).
+
+Add Orchard to any MCP client (Antigravity, Claude Code, Cursor, VS Code):
+
+```json
+{
+  "mcpServers": {
+    "orchard-safari": {
+      "command": "wsm",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+One-time macOS setup inside Safari: open **Safari -> Settings -> Developer** and enable **Allow remote automation**.
+
+Supported tool groups:
+- **Navigation & Tabs**: `browser_navigate`, `browser_navigate_back`, `browser_tabs`, `browser_resize`, `browser_wait_for`, `browser_close`
+- **Accessibility Snapshots & Media**: `browser_snapshot` (YAML ARIA tree with `[ref=eN]` handles and optional `[box=x,y,w,h]`), `browser_take_screenshot` (inline PNG), `browser_pdf_save`, `browser_console_messages`, `browser_network_requests`, `browser_evaluate`
+- **Interaction**: `browser_click`, `browser_type`, `browser_fill_form`, `browser_select_option`, `browser_hover`, `browser_drag`, `browser_press_key`, `browser_handle_dialog`, `browser_file_upload`
+- **Vision / Coordinate Mouse**: `browser_mouse_move_xy`, `browser_mouse_click_xy`, `browser_mouse_down`, `browser_mouse_up`, `browser_mouse_drag_xy`, `browser_mouse_wheel`
+- **Storage & Verification**: `browser_cookie_*`, `browser_localstorage_*`, `browser_sessionstorage_*`, `browser_verify_element_visible`, `browser_verify_text_visible`, `browser_verify_value`, `browser_verify_list_visible`, `browser_highlight`, `browser_hide_highlight`, `browser_generate_locator`, `browser_emulate_media`
 
 ---
 
@@ -261,6 +289,7 @@ wsm start | stop | pause | resume | status       Manage the background macOS run
 wsm view                                         Open the full macOS desktop viewer
 wsm run <app|dmg|pkg|bundle-id> [args...]        Launch a macOS app seamlessly (auto-resumes & waits past boot)
 wsm safari [url] [--webdriver]                   Launch Safari for WebKit testing (+ optional safaridriver :4444)
+wsm mcp [--webdriver-url URL]                    Start Playwright-MCP-compatible stdio MCP server for real Safari
 wsm shell [--gui]                                Open an inline macOS zsh shell (or seamless Terminal.app with --gui)
 wsm apps [--sync-shortcuts]                      List installed macOS apps & sync Start Menu / .desktop launchers
 wsm install <file.dmg|pkg|app|zip|xip>           Install Apple packages into macOS (incl. Xcode first-launch)
