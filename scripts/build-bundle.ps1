@@ -12,8 +12,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 if (-not $SkipBuild) {
-    Write-Host "[1/4] Building wsm.exe (release)..."
-    cargo build --bin wsm --release
+    Write-Host "[1/4] Building wsm.exe and wsmd.exe (release)..."
+    cargo build --bin wsm --bin wsmd --release
 }
 
 $distRoot = Join-Path $PSScriptRoot "..\dist"
@@ -24,9 +24,13 @@ $fwOut = Join-Path $bundleDir "runtime\firmware"
 if (Test-Path $bundleDir) { Remove-Item -Recurse -Force $bundleDir }
 New-Item -ItemType Directory -Force -Path $qemuOut, $fwOut | Out-Null
 
-# Stage unified single binary
+# Stage unified CLI and daemon binaries
 Copy-Item "target\release\wsm.exe" (Join-Path $bundleDir "wsm.exe")
 Copy-Item "target\release\wsm.exe" (Join-Path $distRoot "wsm-windows-x86_64.exe")
+if (Test-Path "target\release\wsmd.exe") {
+    Copy-Item "target\release\wsmd.exe" (Join-Path $bundleDir "wsmd.exe")
+    Copy-Item "target\release\wsmd.exe" (Join-Path $distRoot "wsmd-windows-x86_64.exe")
+}
 Copy-Item "README.md" (Join-Path $bundleDir "README.md")
 
 # Locate QEMU installation directory

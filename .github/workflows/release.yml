@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag (e.g. v0.2.0) to publish a GitHub Release on manual run"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -12,7 +17,7 @@ permissions:
 
 jobs:
   build-windows-bundle:
-    name: Build Windows All-in-One Bundle (wsm + QEMU + OVMF)
+    name: Build Windows Release (wsm + wsmd + QEMU + OVMF)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,16 +36,18 @@ jobs:
         shell: pwsh
         run: .\scripts\build-bundle.ps1
 
-      - name: Upload Windows all-in-one bundle and standalone binary
+      - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-release
           path: |
             dist/orchard-wsm-windows-x86_64-full.zip
             dist/wsm-windows-x86_64.exe
+            dist/wsmd-windows-x86_64.exe
+            scripts/install.ps1
 
   build-linux-bundle:
-    name: Build Linux All-in-One Bundle (wsm + QEMU + OVMF)
+    name: Build Linux Release (wsm + wsmd + QEMU + OVMF)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,18 +66,20 @@ jobs:
       - name: Build all-in-one Linux release bundle
         run: bash ./scripts/build-bundle.sh
 
-      - name: Upload Linux all-in-one bundle and standalone binary
+      - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: linux-release
           path: |
             dist/orchard-wsm-linux-x86_64-full.tar.gz
             dist/wsm-linux-x86_64
+            dist/wsmd-linux-x86_64
+            scripts/install.sh
 
   publish-release:
     name: Publish GitHub Release
     needs: [build-windows-bundle, build-linux-bundle]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -86,6 +95,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: artifacts/*
 

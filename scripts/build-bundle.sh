@@ -10,8 +10,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "[1/4] Building wsm (release)..."
-cargo build --bin wsm --release
+echo "[1/4] Building wsm and wsmd (release)..."
+cargo build --bin wsm --bin wsmd --release
 
 DIST_DIR="$ROOT_DIR/dist"
 BUNDLE_DIR="$DIST_DIR/orchard-wsm-linux-x86_64-full"
@@ -23,6 +23,10 @@ mkdir -p "$QEMU_OUT" "$FW_OUT"
 
 cp target/release/wsm "$BUNDLE_DIR/wsm"
 cp target/release/wsm "$DIST_DIR/wsm-linux-x86_64"
+if [ -f target/release/wsmd ]; then
+  cp target/release/wsmd "$BUNDLE_DIR/wsmd"
+  cp target/release/wsmd "$DIST_DIR/wsmd-linux-x86_64"
+fi
 cp README.md Dockerfile docker-compose.yml "$BUNDLE_DIR/"
 
 echo "[2/4] Bundling QEMU x86_64..."

@@ -44,8 +44,10 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Run Clippy lints
-        run: cargo clippy --workspace --all-targets
+      - name: Run Clippy correctness checks
+        env:
+          RUSTFLAGS: ""
+        run: cargo clippy --workspace --all-targets -- -D clippy::correctness
 
       - name: Build release binaries
         run: cargo build --workspace --release
