@@ -59,4 +59,3 @@ jobs:
           if [ -f "./target/release/wsm.exe" ]; then BIN="./target/release/wsm.exe"; fi
           "$BIN" doctor
           "$BIN" gpu bench --shaders 256 --width 1920 --height 1080
-          "$BIN" demo

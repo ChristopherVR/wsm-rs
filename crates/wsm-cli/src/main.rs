@@ -291,12 +291,6 @@ enum Commands {
         #[arg(long, default_value_t = 60)]
         frames: u32,
     },
-    /// Run a full end-to-end in-process WSM subsystem demo (daemon + guest + vGPU + compositor).
-    Demo {
-        /// Open real host OS windows instead of headless compositor.
-        #[arg(long, default_value_t = false)]
-        native_windows: bool,
-    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -846,7 +840,6 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::BenchApps { dir, frames } => cmd_bench_apps(config, &dir, frames).await,
-        Commands::Demo { native_windows } => cmd_demo(config, !native_windows).await,
     }
 }
 
@@ -1352,65 +1345,6 @@ async fn cmd_bench_apps(config: WsmConfig, dir: &std::path::Path, frames: u32) -
     );
 
     let _ = daemon.handle_request(DaemonRequest::StopVm { force: false }).await;
-    Ok(())
-}
-
-async fn cmd_demo(config: WsmConfig, headless: bool) -> Result<()> {
-    println!("=== WSM-RS End-to-End Subsystem Demo ===");
-    let daemon = WsmDaemon::new(config, true, headless);
-
-    // 1. Start simulator VM & connect guest agent
-    print_response(
-        daemon
-            .handle_request(DaemonRequest::StartVm { gui: false })
-            .await,
-    );
-
-    // 2. Discover macOS apps
-    let apps_resp = daemon.handle_request(DaemonRequest::ListApps).await;
-    if let DaemonResponse::Apps(ref apps) = apps_resp {
-        println!("Discovered {} macOS apps:", apps.len());
-        for app in apps {
-            println!("  - {} ({})", app.name, app.bundle_id);
-        }
-    }
-
-    // 3. Launch Safari and Xcode seamlessly
-    print_response(
-        daemon
-            .handle_request(DaemonRequest::LaunchApp {
-                target: "com.apple.Safari".into(),
-                args: vec!["https://apple.com".into()],
-            })
-            .await,
-    );
-    print_response(
-        daemon
-            .handle_request(DaemonRequest::LaunchApp {
-                target: "com.apple.dt.Xcode".into(),
-                args: vec![],
-            })
-            .await,
-    );
-
-    // Give async frame/GPU pipeline a brief moment to settle
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-
-    // 4. Inspect active seamless windows, vGPU stats, and telemetry
-    print_response(daemon.handle_request(DaemonRequest::ListWindows).await);
-    print_response(daemon.handle_request(DaemonRequest::VgpuStats).await);
-    print_response(daemon.handle_request(DaemonRequest::Telemetry).await);
-
-    // 5. Execute a guest command & cleanly stop
-    print_response(
-        daemon
-            .handle_request(DaemonRequest::ExecCommand {
-                command: "sw_vers".into(),
-                args: vec![],
-            })
-            .await,
-    );
-    print_response(daemon.handle_request(DaemonRequest::StopVm { force: false }).await);
     Ok(())
 }
 

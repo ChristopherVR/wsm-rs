@@ -109,12 +109,6 @@ Power users can also bring their own recovery DMG, disk image, QEMU binary, or f
 wsm setup --recovery-dmg ./MyRecovery.dmg --disk-image ./macos.qcow2 --qemu /usr/bin/qemu-system-x86_64
 ```
 
-Want to try the full subsystem pipeline without downloading a macOS image first?
-
-```bash
-wsm demo
-```
-
 ---
 
 ### 4. Start macOS & Launch Apps Seamlessly
@@ -185,7 +179,7 @@ When you close all macOS app windows and leave Orchard idle, `wsmd` automaticall
 
 Orchard uses GitHub Actions for continuous verification and automated releases:
 
-- **CI ([.github/workflows/ci.yml](.github/workflows/ci.yml))**: Runs on every push and pull request across `windows-latest` and `ubuntu-latest` (style checks, `cargo test --workspace`, `cargo clippy --workspace --all-targets` with `-D warnings`, release builds, and `wsm doctor` / `wsm gpu bench` / `wsm demo`).
+- **CI ([.github/workflows/ci.yml](.github/workflows/ci.yml))**: Runs on every push and pull request across `windows-latest` and `ubuntu-latest` (style checks, `cargo test --workspace`, `cargo clippy --workspace --all-targets` with `-D clippy::correctness`, release builds, and `wsm doctor` / `wsm gpu bench`).
 - **Release ([.github/workflows/release.yml](.github/workflows/release.yml))**: Automatically builds Windows and Linux standalone binaries (`wsm`, `wsmd`), all-in-one QEMU+OVMF bundles (`.zip` / `.tar.gz`), `install.ps1` / `install.sh`, `SHA256SUMS.txt`, and the GHCR Linux KVM Docker image whenever a `v*` tag is pushed (or triggered manually via **Actions -> Release -> Run workflow**):
 
 ```bash
@@ -283,7 +277,6 @@ wsm vm-cmd                                       Print the exact configured QEMU
 wsm diagnostics                                  Generate a redacted diagnostics bundle for troubleshooting
 wsm gpu info | bench                             Inspect Vulkan vGPU & run multi-threaded benchmarks
 wsm bench-apps [dir] [--frames N]                Benchmark real .dmg/.pkg/.app packages + Safari
-wsm demo [--native-windows]                      Run the in-process subsystem demo without a macOS image
 ```
 
 ---
