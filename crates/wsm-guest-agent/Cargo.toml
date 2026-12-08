@@ -1,0 +1,24 @@
+[package]
+name = "wsm-guest-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "macOS guest-side agent (wsm-agent) and high-fidelity simulator for WSM-RS"
+
+[[bin]]
+name = "wsm-agent"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wsm-gpu.workspace = true
+wsm-integration.workspace = true
+wsm-proto.workspace = true

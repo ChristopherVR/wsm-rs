@@ -1,0 +1,34 @@
+[package]
+name = "wsm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified CLI (wsm) for the Cross-Platform macOS Subsystem on Windows and Linux"
+
+[[bin]]
+name = "wsm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+directories.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+wsm-compositor.workspace = true
+wsm-core.workspace = true
+wsm-daemon.workspace = true
+wsm-gpu.workspace = true
+wsm-hypervisor.workspace = true
+wsm-integration.workspace = true
+wsm-proto.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "wsm-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform seamless window compositor (Win32/DWM, Wayland/X11, Headless) and input router for WSM-RS"
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+tracing.workspace = true
+wsm-core.workspace = true
+wsm-gpu.workspace = true
+wsm-proto.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true

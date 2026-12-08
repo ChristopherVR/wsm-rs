@@ -1,0 +1,24 @@
+[package]
+name = "wsm-integration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform Windows/Linux host OS integration: .app/.dmg/.pkg/.icns parsing, shortcuts, clipboard, audio, FS path bridge, and OpenCore generator"
+
+[dependencies]
+anyhow.workspace = true
+directories.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+plist.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wsm-core.workspace = true
+wsm-proto.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true

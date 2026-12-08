@@ -1,0 +1,4164 @@
+//! Native Win32 RFB 3.8 (VNC) framebuffer & seamless per-app window viewer.
+//! Implements proven zero-TCC rootless windowing patterns inspired by `mxhm11cr/WSM`:
+//! - D3D11 + DXGI Flip-Sequential + DirectComposition GPU presentation (`Present1` dirty rects,
+//!   `WS_EX_NOREDIRECTIONBITMAP`, geometric premultiplied-alpha rounded corners, automatic GDI fallback)
+//! - Floating hover macOS menu bar strip above the active app window + non-activating topmost
+//!   dropdown & context menu popups (`layer >= 20`)
+//! - Pixel-classifier HTCAPTION + Win32 DragDetect native moves (zero macOS internal drag-away)
+//! - Dynamic traffic-light RGB centroid detection (HTCLOSE / HTMINBUTTON / HTMAXBUTTON)
+//! - WM_SIZING live HID edge-dragging inside macOS + 1:1 non-stretching anchor_right layout
+//! - Per-window occlusion masking (clean pixel cache + higher-z cover rects)
+//! - Input hardening (held key/button flush on WM_KILLFOCUS, auto-repeat & AltGr filters)
+//! - Two-way drag & drop (Windows Explorer -> macOS via WM_DROPFILES, macOS -> Windows via CF_HDROP)
+
+#[derive(Debug, Clone)]
+pub struct ViewerOptions {
+    pub vnc_addr: String,
+    pub agent_addr: Option<String>,
+    pub title: String,
+    pub windows_frame: bool,
+    /// When set, runs in Seamless App-Only Mode for this macOS app (no wallpaper, no Dock).
+    pub seamless_app: Option<String>,
+    pub seamless_url: Option<String>,
+    /// When set, binds strictly to this specific macOS CGWindowID (used for popped-out child windows
+    /// such as Safari Web Inspector, Settings, or secondary windows).
+    pub window_id: Option<u32>,
+}
+
+pub fn run_native_vnc_viewer(addr: &str, title: &str, windows_frame: bool) -> anyhow::Result<()> {
+    run_viewer_with_options(ViewerOptions {
+        vnc_addr: addr.to_string(),
+        agent_addr: Some("127.0.0.1:47901".to_string()),
+        title: title.to_string(),
+        windows_frame,
+        seamless_app: None,
+        seamless_url: None,
+        window_id: None,
+    })
+}
+
+pub fn run_seamless_app_viewer(
+    vnc_addr: &str,
+    agent_addr: &str,
+    app_name: &str,
+    url: Option<&str>,
+    windows_frame: bool,
+    window_id: Option<u32>,
+) -> anyhow::Result<()> {
+    run_viewer_with_options(ViewerOptions {
+        vnc_addr: vnc_addr.to_string(),
+        agent_addr: Some(agent_addr.to_string()),
+        title: format!("{app_name} (macOS)"),
+        windows_frame,
+        seamless_app: Some(app_name.to_string()),
+        seamless_url: url.map(|s| s.to_string()),
+        window_id,
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
+    use std::collections::{HashMap, HashSet};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, bail};
+    use crossbeam_channel::{Sender, unbounded};
+    use flate2::{Decompress, FlushDecompress};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateBitmap, CreateSolidBrush,
+        DIB_RGB_COLORS, DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW, HALFTONE,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SRCCOPY,
+        ScreenToClient, SetBrushOrgEx, SetDIBitsToDevice, SetStretchBltMode, StretchDIBits,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        DragDetect, GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_LBUTTON, VK_MENU,
+        VK_SHIFT,
+    };
+    use windows::Win32::UI::Shell::{
+        DragAcceptFiles, DragFinish, DragQueryFileW, HDROP,
+        SetCurrentProcessExplicitAppUserModelID,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CS_DBLCLKS, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetForegroundWindow,
+        GetMessageTime, GetSystemMetrics, GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
+        HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT,
+        HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS,
+        IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
+        MA_NOACTIVATE, MINMAXINFO, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, RegisterClassW,
+        SC_CLOSE, SC_SIZE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+        SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongW,
+        SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+        WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WNDCLASSW, WM_ACTIVATE, WM_CAPTURECHANGED,
+        WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
+        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
+        WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDBLCLK,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW,
+        WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
+    use windows::core::HSTRING;
+
+    use crate::agent_client::AgentClient;
+    use crate::dcomp::{DCompDevice, DCompSurface, apply_opaque_and_round_corners};
+
+    // Enable Per-Monitor DPI v2 BEFORE creating any window so Windows never blurry-scales pixels
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    // Request 1 ms Windows multimedia timer resolution for smooth 60 Hz VNC streaming & input pacing
+    struct WinmmTimerGuard;
+    impl Drop for WinmmTimerGuard {
+        fn drop(&mut self) {
+            unsafe {
+                winmm_time_end_period(1);
+            }
+        }
+    }
+    unsafe {
+        winmm_time_begin_period(1);
+    }
+    let _winmm_timer_guard = WinmmTimerGuard;
+
+    let agent = opts.agent_addr.as_deref().map(AgentClient::new);
+    let is_seamless = opts.seamless_app.is_some();
+    let is_child_viewer = opts.window_id.is_some();
+
+    // In Seamless App-Only Mode, ask orchard-agent to attach to a specific child window_id
+    // OR launch/focus the primary app window and get its exact bounds + CGWindowID.
+    let mut tracked_win_id: Option<u32> = opts.window_id;
+    let mut tracked_owner: Option<String> = None;
+    let initial_crop: Option<(i32, i32, u32, u32)> =
+        if let (Some(app_name), Some(ag)) = (&opts.seamless_app, &agent) {
+            if let Some(wid) = opts.window_id {
+                match ag.get_window_by_id(wid) {
+                    Ok(Some(win)) => {
+                        tracked_owner = Some(win.owner.clone());
+                        Some((win.x.max(0), win.y.max(0), win.w.max(200), win.h.max(120)))
+                    }
+                    _ => return Ok(()),
+                }
+            } else {
+                match ag.launch_app(app_name, opts.seamless_url.as_deref()) {
+                    Ok(Some(win)) => {
+                        tracked_win_id = Some(win.id);
+                        tracked_owner = Some(win.owner.clone());
+                        Some((win.x.max(0), win.y.max(0), win.w.max(200), win.h.max(120)))
+                    }
+                    Ok(None) => {
+                        let mut found = None;
+                        for _ in 0..20 {
+                            std::thread::sleep(Duration::from_millis(250));
+                            if let Ok(Some(win)) = ag.get_window(app_name) {
+                                tracked_win_id = Some(win.id);
+                                tracked_owner = Some(win.owner.clone());
+                                found = Some((
+                                    win.x.max(0),
+                                    win.y.max(0),
+                                    win.w.max(200),
+                                    win.h.max(120),
+                                ));
+                                break;
+                            }
+                        }
+                        found
+                    }
+                    Err(e) => {
+                        bail!("Failed to launch '{app_name}': {e}");
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+    // Connect to QEMU loopback RFB/VNC server with TCP_NODELAY
+    let mut stream = None;
+    for _ in 0..40 {
+        if let Ok(s) = TcpStream::connect(&opts.vnc_addr) {
+            let _ = s.set_nodelay(true);
+            stream = Some(s);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let mut stream = stream.with_context(|| {
+        format!(
+            "could not connect to QEMU display at {}. Ensure the VM is running.",
+            opts.vnc_addr
+        )
+    })?;
+
+    // 1. RFB 3.8 Handshake
+    let mut ver = [0u8; 12];
+    stream.read_exact(&mut ver)?;
+    stream.write_all(b"RFB 003.008\n")?;
+
+    let mut sec_count = [0u8; 1];
+    stream.read_exact(&mut sec_count)?;
+    if sec_count[0] == 0 {
+        bail!("VNC server rejected connection");
+    }
+    let mut sec_types = vec![0u8; sec_count[0] as usize];
+    stream.read_exact(&mut sec_types)?;
+    stream.write_all(&[1u8])?;
+    let mut sec_result = [0u8; 4];
+    stream.read_exact(&mut sec_result)?;
+    if u32::from_be_bytes(sec_result) != 0 {
+        bail!("VNC security handshake failed");
+    }
+
+    // ClientInit (shared = 1)
+    stream.write_all(&[1u8])?;
+
+    // ServerInit
+    let mut init_hdr = [0u8; 24];
+    stream.read_exact(&mut init_hdr)?;
+    let init_w = u16::from_be_bytes([init_hdr[0], init_hdr[1]]) as u32;
+    let init_h = u16::from_be_bytes([init_hdr[2], init_hdr[3]]) as u32;
+    let name_len =
+        u32::from_be_bytes([init_hdr[20], init_hdr[21], init_hdr[22], init_hdr[23]]) as usize;
+    let mut name_buf = vec![0u8; name_len];
+    stream.read_exact(&mut name_buf)?;
+
+    // SetPixelFormat: 32bpp little-endian BGRA
+    let set_pf: [u8; 20] = [
+        0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
+    ];
+    stream.write_all(&set_pf)?;
+
+    // SetEncodings: CopyRect (1), Raw (0), DesktopSize (-223)
+    let mut set_enc = vec![2u8, 0, 0, 3];
+    set_enc.extend_from_slice(&1i32.to_be_bytes());
+    set_enc.extend_from_slice(&0i32.to_be_bytes());
+    set_enc.extend_from_slice(&(-223i32).to_be_bytes());
+    stream.write_all(&set_enc)?;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct CropRect {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct CoverRect {
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct PopupWin {
+        id: u32,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        menubar_child: bool,
+    }
+
+    struct FrameState {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        crop: Option<CropRect>,
+        // Latest cropped pixels (BGRA) for pixel-classifier hit_caption + traffic light detection
+        last_crop_w: u32,
+        last_crop_h: u32,
+        last_crop_px: Vec<u8>,
+        // Last settled unoccluded crop for masking higher-z overlapping windows
+        clean_w: u32,
+        clean_h: u32,
+        clean_px: Vec<u8>,
+        cover_rects: Vec<CoverRect>,
+        stack_changed_at: Instant,
+        // Dynamically detected traffic-light centroids (yellow minimize, green zoom)
+        traffic_min: Option<(i32, i32)>,
+        traffic_zoom: Option<(i32, i32)>,
+        // Auto-detected macOS menu bar strip bounds (x0..x1, height h)
+        menubar_x0: u32,
+        menubar_x1: u32,
+        menubar_h: u32,
+        menubar_dirty: bool,
+        // Active macOS dropdown/context menu popups (layer >= 20)
+        active_popups: Vec<PopupWin>,
+        // Live edge-resize state (WSM pattern: real HID edge-drag + anchor_right, zero stretch)
+        in_size_move: bool,
+        pre_move_size: (i32, i32),
+        sizing_edge: i32,
+        anchor_right: bool,
+        resize_start_crop: Option<CropRect>,
+        resize_start_win: (i32, i32),
+        resize_last_ptr: (u16, u16),
+        resize_target_win: Option<(i32, i32)>,
+        resize_ended_at: Option<Instant>,
+        last_nc_hover_at: Instant,
+        dirty: bool,
+        closed: bool,
+    }
+
+    enum InputEv {
+        Pointer { mask: u8, x: u16, y: u16 },
+        Key { down: bool, keysym: u32 },
+        DelayMs(u64),
+    }
+
+    struct ViewerShared {
+        fb: Arc<Mutex<FrameState>>,
+        input_tx: Sender<InputEv>,
+        held_keys: Mutex<HashSet<u32>>,
+        held_buttons: AtomicU8,
+        last_ptr_xy: Mutex<(u16, u16)>,
+        // Guest origin (gx, gy) for each non-activating menu/popup overlay HWND
+        overlay_origins: Mutex<HashMap<isize, (i32, i32, bool)>>,
+        menubar_click_at: Mutex<Option<Instant>>,
+        is_seamless: bool,
+        borderless: bool,
+    }
+
+    impl ViewerShared {
+        fn send_key(&self, down: bool, keysym: u32) {
+            if let Ok(mut hk) = self.held_keys.lock() {
+                if down {
+                    hk.insert(keysym);
+                } else {
+                    hk.remove(&keysym);
+                }
+            }
+            let _ = self.input_tx.send(InputEv::Key { down, keysym });
+        }
+
+        fn send_ptr(&self, mask: u8, x: u16, y: u16) {
+            self.held_buttons.store(mask & 0x07, Ordering::Relaxed);
+            if let Ok(mut lp) = self.last_ptr_xy.lock() {
+                *lp = (x, y);
+            }
+            let _ = self.input_tx.send(InputEv::Pointer { mask, x, y });
+        }
+
+        fn flush_held_inputs(&self) {
+            let keys: Vec<u32> = self
+                .held_keys
+                .lock()
+                .map(|mut hk| hk.drain().collect())
+                .unwrap_or_default();
+            for ks in keys {
+                let _ = self.input_tx.send(InputEv::Key {
+                    down: false,
+                    keysym: ks,
+                });
+            }
+            let prev_btn = self.held_buttons.swap(0, Ordering::Relaxed);
+            if prev_btn != 0 {
+                let (lx, ly) = self.last_ptr_xy.lock().map(|p| *p).unwrap_or((100, 100));
+                let _ = self
+                    .input_tx
+                    .send(InputEv::Pointer { mask: 0, x: lx, y: ly });
+            }
+        }
+
+        fn map_client_point(
+            &self,
+            hwnd: HWND,
+            cx: i32,
+            cy: i32,
+            clamp_interior: bool,
+        ) -> Option<(u16, u16, i32, i32)> {
+            let mut cr = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+            let dst_w = (cr.right - cr.left).max(1);
+            let dst_h = (cr.bottom - cr.top).max(1);
+            let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+
+            let g = self.fb.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = g.crop {
+                let cw = c.w.max(1) as i32;
+                let ch = c.h.max(1) as i32;
+                let (rx, ry) = if zoomed && (dst_w != cw || dst_h != ch) {
+                    // Uniform aspect-preserving fullscreen viewport (matches DirectComposition layout)
+                    let scale = (dst_w as f64 / cw as f64).min(dst_h as f64 / ch as f64);
+                    let vw = cw as f64 * scale;
+                    let vh = ch as f64 * scale;
+                    let ox = (dst_w as f64 - vw) * 0.5;
+                    let oy = (dst_h as f64 - vh) * 0.5;
+                    let sx = (((cx as f64 - ox) / vw).clamp(0.0, 1.0) * cw as f64) as i32;
+                    let sy = (((cy as f64 - oy) / vh).clamp(0.0, 1.0) * ch as f64) as i32;
+                    (sx, sy)
+                } else {
+                    let ox = if g.anchor_right { dst_w - cw } else { 0 };
+                    (cx - ox, cy)
+                };
+                let pad = if clamp_interior { 3 } else { 0 };
+                let max_x = (cw - 1 - pad).max(pad);
+                let max_y = (ch - 1 - pad).max(pad);
+                let safe_rx = rx.clamp(pad, max_x);
+                let safe_ry = ry.clamp(pad, max_y);
+                let gx = (c.x as i32 + safe_rx).clamp(0, g.width as i32 - 1) as u16;
+                let gy = (c.y as i32 + safe_ry).clamp(0, g.height as i32 - 1) as u16;
+                Some((gx, gy, rx, ry))
+            } else {
+                let rx = ((cx as f64 / dst_w as f64).clamp(0.0, 1.0) * g.width as f64) as i32;
+                let ry = ((cy as f64 / dst_h as f64).clamp(0.0, 1.0) * g.height as f64) as i32;
+                Some((
+                    rx.clamp(0, g.width as i32 - 1) as u16,
+                    ry.clamp(0, g.height as i32 - 1) as u16,
+                    rx,
+                    ry,
+                ))
+            }
+        }
+
+        fn hit_caption(&self, rx: i32, ry: i32) -> i32 {
+            let g = match self.fb.try_lock() {
+                Ok(g) => g,
+                Err(_) => return 0,
+            };
+            let Some(c) = g.crop else {
+                return 0;
+            };
+            let cw = c.w as i32;
+            let ch = c.h as i32;
+            if rx < 0 || ry < 0 || rx >= cw || ry >= ch {
+                return 0;
+            }
+
+            if let Some((mx, my)) = g.traffic_min {
+                let dx = rx - mx;
+                let dy = ry - my;
+                if dx * dx + dy * dy <= 81 {
+                    return HTMINBUTTON as i32;
+                }
+                let rdx = rx - (mx - 20);
+                if rdx * rdx + dy * dy <= 81 {
+                    return HTCLOSE as i32;
+                }
+            } else if (8..=34).contains(&ry) {
+                if (6..=26).contains(&rx) {
+                    return HTCLOSE as i32;
+                } else if (28..=46).contains(&rx) {
+                    return HTMINBUTTON as i32;
+                }
+            }
+            if let Some((zx, zy)) = g.traffic_zoom {
+                let dx = rx - zx;
+                let dy = ry - zy;
+                if dx * dx + dy * dy <= 81 {
+                    return HTMAXBUTTON as i32;
+                }
+            } else if (8..=34).contains(&ry) && (48..=68).contains(&rx) {
+                return HTMAXBUTTON as i32;
+            }
+
+            if ry >= 56 || rx >= cw - 8 {
+                return 0;
+            }
+            // Empty top bezel and non-button space around the traffic lights (x < 76)
+            // always drag the Windows window cleanly so macOS never intercepts near-button drags.
+            if ry < 10 || rx < 76 {
+                return HTCAPTION as i32;
+            }
+
+            let fw = g.last_crop_w as i32;
+            let fh = g.last_crop_h as i32;
+            if fw <= 0 || fh <= 0 || g.last_crop_px.len() < (fw * fh * 4) as usize {
+                return 0;
+            }
+            let px = rx.clamp(0, fw - 1);
+            let py = ry.clamp(0, fh - 1);
+            let px_at = |xx: i32, yy: i32| -> &[u8] {
+                let off = ((yy * fw + xx) * 4) as usize;
+                &g.last_crop_px[off..off + 4]
+            };
+            let diff = |a: &[u8], b: &[u8]| -> i32 {
+                let db = (a[0] as i32 - b[0] as i32).abs();
+                let dg = (a[1] as i32 - b[1] as i32).abs();
+                let dr = (a[2] as i32 - b[2] as i32).abs();
+                db.max(dg).max(dr)
+            };
+
+            let mut smooth = true;
+            'outer: for dy in -5..=5 {
+                let yy = py + dy;
+                if yy < 0 || yy + 1 >= fh {
+                    continue;
+                }
+                for dx in -7..=7 {
+                    let xx = px + dx;
+                    if xx < 0 || xx + 1 >= fw {
+                        continue;
+                    }
+                    let q = px_at(xx, yy);
+                    if diff(q, px_at(xx + 1, yy)) > 8 || diff(q, px_at(xx, yy + 1)) > 8 {
+                        smooth = false;
+                        break 'outer;
+                    }
+                }
+            }
+            if smooth {
+                return HTCAPTION as i32;
+            }
+
+            let center = px_at(px, py);
+            let mut plain = 0i32;
+            let mut total = 0i32;
+            for dy in -5..=5 {
+                let yy = py + dy;
+                if yy < 0 || yy >= fh {
+                    continue;
+                }
+                for dx in -7..=7 {
+                    let xx = px + dx;
+                    if xx < 0 || xx >= fw {
+                        continue;
+                    }
+                    let q = px_at(xx, yy);
+                    total += 1;
+                    if diff(q, center) <= 6 {
+                        plain += 1;
+                        continue;
+                    }
+                    let grey = (q[0] as i32 - q[1] as i32).abs() <= 10
+                        && (q[1] as i32 - q[2] as i32).abs() <= 10;
+                    if !grey {
+                        return 0;
+                    }
+                }
+            }
+            if total > 0 && plain * 2 >= total {
+                HTCAPTION as i32
+            } else {
+                0
+            }
+        }
+    }
+
+    let init_crop_rect = initial_crop.map(|(x, y, w, h)| CropRect {
+        x: (x as u32).min(init_w.saturating_sub(1)),
+        y: (y as u32).min(init_h.saturating_sub(1)),
+        w: w.min(init_w),
+        h: h.min(init_h),
+    });
+
+    let fb = Arc::new(Mutex::new(FrameState {
+        width: init_w.max(640),
+        height: init_h.max(480),
+        pixels: vec![0u8; (init_w.max(640) as usize) * (init_h.max(480) as usize) * 4],
+        crop: init_crop_rect,
+        last_crop_w: 0,
+        last_crop_h: 0,
+        last_crop_px: Vec::new(),
+        clean_w: 0,
+        clean_h: 0,
+        clean_px: Vec::new(),
+        cover_rects: Vec::new(),
+        stack_changed_at: Instant::now(),
+        traffic_min: None,
+        traffic_zoom: None,
+        menubar_x0: 36,
+        menubar_x1: 560,
+        menubar_h: 25,
+        menubar_dirty: true,
+        active_popups: Vec::new(),
+        in_size_move: false,
+        pre_move_size: (0, 0),
+        sizing_edge: 0,
+        anchor_right: false,
+        resize_start_crop: None,
+        resize_start_win: (0, 0),
+        resize_last_ptr: (0, 0),
+        resize_target_win: None,
+        resize_ended_at: None,
+        last_nc_hover_at: Instant::now() - Duration::from_secs(1),
+        dirty: false,
+        closed: false,
+    }));
+
+    // Priority channels: input events ALWAYS transmit before frame requests
+    let (input_tx, input_rx) = unbounded::<InputEv>();
+    let (frame_tx, frame_rx) = unbounded::<bool>();
+
+    let shared = Arc::new(ViewerShared {
+        fb: Arc::clone(&fb),
+        input_tx: input_tx.clone(),
+        held_keys: Mutex::new(HashSet::new()),
+        held_buttons: AtomicU8::new(0),
+        last_ptr_xy: Mutex::new((0, 0)),
+        overlay_origins: Mutex::new(HashMap::new()),
+        menubar_click_at: Mutex::new(None),
+        is_seamless,
+        borderless: !opts.windows_frame,
+    });
+
+    let send_macos_chord = |tx: &Sender<InputEv>, keysyms: &[u32]| {
+        let _ = tx.send(InputEv::Key {
+            down: false,
+            keysym: 0xFFE3,
+        });
+        for (i, &ks) in keysyms.iter().enumerate() {
+            let _ = tx.send(InputEv::Key {
+                down: true,
+                keysym: ks,
+            });
+            if i + 1 < keysyms.len() {
+                let _ = tx.send(InputEv::DelayMs(10));
+            }
+        }
+        let _ = tx.send(InputEv::DelayMs(12));
+        for &ks in keysyms.iter().rev() {
+            let _ = tx.send(InputEv::Key {
+                down: false,
+                keysym: ks,
+            });
+        }
+    };
+
+    let mut writer_stream = stream.try_clone()?;
+    let fb_writer = Arc::clone(&fb);
+    let frame_tx_reader = frame_tx.clone();
+    std::thread::spawn(move || {
+        // Request full screen initially + incremental full screen afterwards: QEMU VNC only transmits
+        // changed rects, so this costs zero extra bandwidth while keeping the macOS menu bar strip
+        // (y=0..32) and any dropdown menu popups (layer 101) fresh at 60 FPS!
+        let (fw, fh) = {
+            let g = fb_writer.lock().unwrap_or_else(|e| e.into_inner());
+            (g.width as u16, g.height as u16)
+        };
+        let _ = writer_stream.write_all(&build_fb_update_req(false, 0, 0, fw, fh));
+
+        let mut last_frame_req = Instant::now() - Duration::from_millis(50);
+        loop {
+            if fb_writer.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                break;
+            }
+            let mut did_work = false;
+            let mut latest_ptr: Option<(u8, u16, u16)> = None;
+            while let Ok(ev) = input_rx.try_recv() {
+                did_work = true;
+                match ev {
+                    InputEv::Pointer { mask, x, y } => {
+                        if let Some((pm, px, py)) = latest_ptr {
+                            if pm != mask {
+                                if write_ptr(&mut writer_stream, pm, px, py).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        latest_ptr = Some((mask, x, y));
+                    }
+                    InputEv::Key { down, keysym } => {
+                        if let Some((m, px, py)) = latest_ptr.take() {
+                            if write_ptr(&mut writer_stream, m, px, py).is_err() {
+                                return;
+                            }
+                        }
+                        let mut pkt = [0u8; 8];
+                        pkt[0] = 4;
+                        pkt[1] = if down { 1 } else { 0 };
+                        pkt[4..8].copy_from_slice(&keysym.to_be_bytes());
+                        if writer_stream.write_all(&pkt).is_err() {
+                            return;
+                        }
+                    }
+                    InputEv::DelayMs(ms) => {
+                        if let Some((m, px, py)) = latest_ptr.take() {
+                            if write_ptr(&mut writer_stream, m, px, py).is_err() {
+                                return;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                }
+            }
+            if let Some((m, px, py)) = latest_ptr {
+                if write_ptr(&mut writer_stream, m, px, py).is_err() {
+                    return;
+                }
+            }
+
+            let mut req_inc: Option<bool> = None;
+            while let Ok(inc) = frame_rx.try_recv() {
+                did_work = true;
+                req_inc = Some(match req_inc {
+                    Some(false) => false,
+                    _ => inc,
+                });
+            }
+            if let Some(inc) = req_inc {
+                // Send incremental VNC requests immediately with zero artificial sleep
+                // so 60 Hz QEMU updates + 2 ms GPU-interrupt kicks stream at full frame rate.
+                let _ = last_frame_req;
+                last_frame_req = Instant::now();
+                let (fw, fh) = {
+                    let g = fb_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    (g.width as u16, g.height as u16)
+                };
+                if writer_stream
+                    .write_all(&build_fb_update_req(inc, 0, 0, fw, fh))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+
+            if !did_work {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+
+    // Reader thread: decodes Zlib (6), CopyRect (1), Raw (0), DesktopSize (-223)
+    // and auto-detects the macOS menu bar height + app menu text span (WSM pattern).
+    let fb_reader = Arc::clone(&fb);
+    std::thread::spawn(move || {
+        let mut zlib_dec = Decompress::new(true);
+        let mut msg_type = [0u8; 1];
+        while stream.read_exact(&mut msg_type).is_ok() {
+            match msg_type[0] {
+                0 => {
+                    let mut hdr = [0u8; 3];
+                    if stream.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    let num_rects = u16::from_be_bytes([hdr[1], hdr[2]]);
+                    let mut top_band_touched = false;
+                    for _ in 0..num_rects {
+                        let mut rh = [0u8; 12];
+                        if stream.read_exact(&mut rh).is_err() {
+                            return;
+                        }
+                        let rx = u16::from_be_bytes([rh[0], rh[1]]) as u32;
+                        let ry = u16::from_be_bytes([rh[2], rh[3]]) as u32;
+                        let rw = u16::from_be_bytes([rh[4], rh[5]]) as u32;
+                        let rh_px = u16::from_be_bytes([rh[6], rh[7]]) as u32;
+                        let enc = i32::from_be_bytes([rh[8], rh[9], rh[10], rh[11]]);
+                        if ry < 48 {
+                            top_band_touched = true;
+                        }
+
+                        if enc == -223 {
+                            let mut g = fb_reader.lock().unwrap_or_else(|e| e.into_inner());
+                            g.width = rw.max(1);
+                            g.height = rh_px.max(1);
+                            g.pixels = vec![0u8; (g.width as usize) * (g.height as usize) * 4];
+                            g.dirty = true;
+                            g.menubar_dirty = true;
+                        } else if enc == 1 {
+                            let mut src_xy = [0u8; 4];
+                            if stream.read_exact(&mut src_xy).is_err() {
+                                return;
+                            }
+                            let sx = u16::from_be_bytes([src_xy[0], src_xy[1]]) as usize;
+                            let sy = u16::from_be_bytes([src_xy[2], src_xy[3]]) as usize;
+                            let mut g = fb_reader.lock().unwrap_or_else(|e| e.into_inner());
+                            let fw = g.width as usize;
+                            let fh = g.height as usize;
+                            let w_px = (rw as usize)
+                                .min(fw.saturating_sub(rx as usize))
+                                .min(fw.saturating_sub(sx));
+                            let h_px = (rh_px as usize)
+                                .min(fh.saturating_sub(ry as usize))
+                                .min(fh.saturating_sub(sy));
+                            let mut tmp = vec![0u8; w_px * h_px * 4];
+                            for row in 0..h_px {
+                                let off = ((sy + row) * fw + sx) * 4;
+                                tmp[row * w_px * 4..(row + 1) * w_px * 4]
+                                    .copy_from_slice(&g.pixels[off..off + w_px * 4]);
+                            }
+                            for row in 0..h_px {
+                                let off = ((ry as usize + row) * fw + rx as usize) * 4;
+                                g.pixels[off..off + w_px * 4]
+                                    .copy_from_slice(&tmp[row * w_px * 4..(row + 1) * w_px * 4]);
+                            }
+                            g.dirty = true;
+                        } else if enc == 0 || enc == 6 {
+                            let byte_len = (rw as usize) * (rh_px as usize) * 4;
+                            let rect_buf = if enc == 0 {
+                                let mut buf = vec![0u8; byte_len];
+                                if stream.read_exact(&mut buf).is_err() {
+                                    return;
+                                }
+                                buf
+                            } else {
+                                let mut zlen_b = [0u8; 4];
+                                if stream.read_exact(&mut zlen_b).is_err() {
+                                    return;
+                                }
+                                let zlen = u32::from_be_bytes(zlen_b) as usize;
+                                let mut zbuf = vec![0u8; zlen];
+                                if stream.read_exact(&mut zbuf).is_err() {
+                                    return;
+                                }
+                                let mut out = vec![0u8; byte_len];
+                                let mut in_pos = 0usize;
+                                let mut out_pos = 0usize;
+                                while out_pos < byte_len && in_pos < zbuf.len() {
+                                    let before_in = zlib_dec.total_in();
+                                    let before_out = zlib_dec.total_out();
+                                    if zlib_dec
+                                        .decompress(
+                                            &zbuf[in_pos..],
+                                            &mut out[out_pos..],
+                                            FlushDecompress::Sync,
+                                        )
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    let di = (zlib_dec.total_in() - before_in) as usize;
+                                    let do_ = (zlib_dec.total_out() - before_out) as usize;
+                                    in_pos += di;
+                                    out_pos += do_;
+                                    if di == 0 && do_ == 0 {
+                                        break;
+                                    }
+                                }
+                                out
+                            };
+
+                            let mut g = fb_reader.lock().unwrap_or_else(|e| e.into_inner());
+                            let fw = g.width as usize;
+                            let fh = g.height as usize;
+                            for row in 0..(rh_px as usize) {
+                                let dst_y = (ry as usize) + row;
+                                if dst_y >= fh {
+                                    break;
+                                }
+                                let copy_w = (rw as usize).min(fw.saturating_sub(rx as usize));
+                                let src_off = row * (rw as usize) * 4;
+                                let dst_off = (dst_y * fw + (rx as usize)) * 4;
+                                let len = copy_w * 4;
+                                if dst_off + len <= g.pixels.len()
+                                    && src_off + len <= rect_buf.len()
+                                {
+                                    g.pixels[dst_off..dst_off + len]
+                                        .copy_from_slice(&rect_buf[src_off..src_off + len]);
+                                }
+                            }
+                            g.dirty = true;
+                        }
+                    }
+
+                    // Detect macOS menu bar height and app menu span (between Apple logo and status icons)
+                    if top_band_touched {
+                        let mut g = fb_reader.lock().unwrap_or_else(|e| e.into_inner());
+                        g.menubar_dirty = true;
+                        let fw = g.width as usize;
+                        let fh = g.height as usize;
+                        if fw > 200 && fh > 100 && g.pixels.len() >= fw * fh * 4 {
+                            let mid_off = (fw + fw / 2) * 4;
+                            let bg = [g.pixels[mid_off], g.pixels[mid_off + 1], g.pixels[mid_off + 2]];
+                            let same = |off: usize| -> bool {
+                                (g.pixels[off] as i32 - bg[0] as i32).abs() < 12
+                                    && (g.pixels[off + 1] as i32 - bg[1] as i32).abs() < 12
+                                    && (g.pixels[off + 2] as i32 - bg[2] as i32).abs() < 12
+                            };
+                            let mut bar_h = 0usize;
+                            while bar_h < fh.min(48) && same((bar_h * fw + fw / 2) * 4) {
+                                bar_h += 1;
+                            }
+                            if bar_h >= 18 {
+                                let mut runs: Vec<(usize, usize)> = Vec::new();
+                                let mut start: Option<usize> = None;
+                                for x in 0..(fw * 3 / 4) {
+                                    let mut ink = false;
+                                    for y in (bar_h / 6)..(bar_h * 5 / 6) {
+                                        let off = (y * fw + x) * 4;
+                                        if (g.pixels[off] as i32 - bg[0] as i32).abs() > 40
+                                            || (g.pixels[off + 1] as i32 - bg[1] as i32).abs() > 40
+                                            || (g.pixels[off + 2] as i32 - bg[2] as i32).abs() > 40
+                                        {
+                                            ink = true;
+                                            break;
+                                        }
+                                    }
+                                    if ink && start.is_none() {
+                                        start = Some(x);
+                                    } else if !ink {
+                                        if let Some(sx) = start.take() {
+                                            runs.push((sx, x - 1));
+                                        }
+                                    }
+                                }
+                                if runs.len() >= 2 && runs[0].0 < 60 {
+                                    let x0 = (runs[0].1 + 10).min(fw.saturating_sub(1));
+                                    let mut x1 = runs[1].1;
+                                    for r in &runs[2..] {
+                                        if r.0.saturating_sub(x1) >= 120 {
+                                            break;
+                                        }
+                                        x1 = r.1;
+                                    }
+                                    x1 = (x1 + 14).min(fw);
+                                    if x1 > x0 + 40 {
+                                        g.menubar_x0 = x0 as u32;
+                                        g.menubar_x1 = x1 as u32;
+                                        g.menubar_h = bar_h as u32;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let _ = frame_tx_reader.send(true);
+                }
+                2 => {}
+                3 => {
+                    let mut hdr = [0u8; 7];
+                    if stream.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    let len = u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]) as usize;
+                    let mut skip = vec![0u8; len];
+                    if stream.read_exact(&mut skip).is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        fb_reader.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+    });
+
+    // Keepalive heartbeat thread: notify `wsmd` every 15s while this viewer window is open so
+    // idle auto-pause never freezes an active macOS app or modal dialog (e.g. Apple ID sign-in).
+    {
+        let fb_hb = Arc::clone(&fb);
+        std::thread::spawn(move || {
+            let send_hb = || {
+                if let Ok(mut s) = TcpStream::connect_timeout(
+                    &"127.0.0.1:47900".parse().unwrap(),
+                    Duration::from_millis(400),
+                ) {
+                    let _ = s.set_write_timeout(Some(Duration::from_millis(400)));
+                    let _ = s.write_all(b"\"Heartbeat\"\n");
+                }
+            };
+            send_hb();
+            let mut ticks = 0u32;
+            while !fb_hb.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                std::thread::sleep(Duration::from_secs(1));
+                ticks += 1;
+                if ticks >= 15 {
+                    ticks = 0;
+                    send_hb();
+                }
+            }
+        });
+    }
+
+    // Track spawned child viewer processes (e.g. Web Inspector)
+    let child_procs: Arc<Mutex<Vec<std::process::Child>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Background seamless window geometry, occlusion, & popup menu tracker
+    if let (Some(app_name), Some(ag)) = (opts.seamless_app.clone(), agent.clone()) {
+        let fb_track = Arc::clone(&fb);
+        let shared_track = Arc::clone(&shared);
+        let frame_tx_track = frame_tx.clone();
+        let input_tx_track = input_tx.clone();
+        let child_procs_track = Arc::clone(&child_procs);
+        let mut current_wid = tracked_win_id;
+        let init_owner = tracked_owner.clone();
+        let win_frame_flag = opts.windows_frame;
+        std::thread::spawn(move || {
+            let mut missing_streak = 0u32;
+            let mut spawned_children: HashSet<u32> = HashSet::new();
+            let mut last_stack_sig = String::new();
+            let mut last_fs_escape = Instant::now() - Duration::from_secs(10);
+            let mut last_clamp_at = Instant::now() - Duration::from_secs(10);
+            let mut last_tile_at = Instant::now() - Duration::from_secs(10);
+            let mut app_lower = init_owner
+                .unwrap_or_else(|| app_name.clone())
+                .to_ascii_lowercase();
+
+            while !fb_track.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                let fast = {
+                    let g = fb_track.lock().unwrap_or_else(|e| e.into_inner());
+                    let menu_recent = shared_track
+                        .menubar_click_at
+                        .lock()
+                        .ok()
+                        .and_then(|t| *t)
+                        .map(|t| t.elapsed() < Duration::from_secs(4))
+                        .unwrap_or(false);
+                    g.in_size_move || !g.active_popups.is_empty() || menu_recent
+                };
+                std::thread::sleep(Duration::from_millis(if fast { 60 } else { 180 }));
+
+                let Ok(all_wins) = ag.list_all_windows() else {
+                    continue;
+                };
+
+                // Separate layer-0 app windows from layer >= 20 menu/popup windows
+                let normal_wins: Vec<_> = all_wins.iter().filter(|w| w.layer == 0).collect();
+
+                let my_pos = if let Some(wid) = current_wid {
+                    normal_wins.iter().position(|w| w.id == wid).or_else(|| {
+                        if !is_child_viewer {
+                            select_primary_window_index(&normal_wins, &app_lower)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    select_primary_window_index(&normal_wins, &app_lower)
+                };
+
+                if let Some(my_idx) = my_pos {
+                    missing_streak = 0;
+                    let win = normal_wins[my_idx];
+                    current_wid = Some(win.id);
+                    app_lower = win.owner.to_ascii_lowercase();
+
+                    let mut sig = String::with_capacity(normal_wins.len() * 24);
+                    for (i, w) in normal_wins.iter().enumerate() {
+                        use std::fmt::Write as _;
+                        let _ = write!(sig, "{}:{}:{},{},{},{};", w.id, i, w.x, w.y, w.w, w.h);
+                    }
+                    let stack_changed = sig != last_stack_sig;
+                    if stack_changed {
+                        last_stack_sig = sig;
+                    }
+
+                    // Higher-z occlusion cover rects: NEVER erase an attached same-app modal
+                    // dialog/sheet (e.g. App Store "Stay up to date with notifications", alerts,
+                    // Sign-In or Save sheets) out of its parent window!
+                    let mut covers = Vec::new();
+                    let my_x = win.x.max(0);
+                    let my_y = win.y.max(0);
+                    let my_w = win.w.max(120) as i32;
+                    let my_h = win.h.max(80) as i32;
+                    for higher in &normal_wins[..my_idx] {
+                        if higher.id == win.id {
+                            continue;
+                        }
+                        let same_app = higher.owner.eq_ignore_ascii_case(&win.owner);
+                        if same_app
+                            && classify_same_app_child(higher, win, true)
+                                != ChildWindowRole::DetachedWindow
+                        {
+                            continue;
+                        }
+                        let sh_side = 24;
+                        let sh_below = 38;
+                        let ox0 = (higher.x - sh_side - my_x).clamp(0, my_w);
+                        let oy0 = (higher.y - sh_side - my_y).clamp(0, my_h);
+                        let ox1 = (higher.x + higher.w as i32 + sh_side - my_x).clamp(0, my_w);
+                        let oy1 = (higher.y + higher.h as i32 + sh_below - my_y).clamp(0, my_h);
+                        if ox0 < ox1 && oy0 < oy1 {
+                            covers.push(CoverRect {
+                                x0: ox0 as u32,
+                                y0: oy0 as u32,
+                                x1: ox1 as u32,
+                                y1: oy1 as u32,
+                            });
+                        }
+                    }
+
+                    // Collect active dropdown / context menu popups (layer >= 20) AND any
+                    // oversized attached modal dialogs (OwnedOverlayModal) that extend beyond
+                    // the parent window's bounds so they stay glued on top of the parent window!
+                    let mut popups = Vec::new();
+                    if !is_child_viewer {
+                        let mb_h = fb_track
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .menubar_h as i32;
+                        let clicked_recently = shared_track
+                            .menubar_click_at
+                            .lock()
+                            .ok()
+                            .and_then(|t| *t)
+                            .map(|t| t.elapsed() < Duration::from_secs(3))
+                            .unwrap_or(false);
+                        let mut any_mb_child = false;
+                        for (w_idx, w) in all_wins.iter().enumerate() {
+                            if w.id == win.id || !w.owner.eq_ignore_ascii_case(&win.owner) {
+                                continue;
+                            }
+                            if w.layer >= 20 && w.w >= 40 && w.h >= 20 {
+                                let is_mb = w.y <= mb_h + 16 || any_mb_child || clicked_recently;
+                                if is_mb {
+                                    any_mb_child = true;
+                                }
+                                popups.push(PopupWin {
+                                    id: w.id,
+                                    x: w.x,
+                                    y: w.y,
+                                    w: w.w,
+                                    h: w.h,
+                                    menubar_child: is_mb,
+                                });
+                            } else if w.layer < 20 && w.w >= 80 && w.h >= 60 {
+                                let above_parent = all_wins
+                                    .iter()
+                                    .position(|p| p.id == win.id)
+                                    .map(|p_idx| w_idx < p_idx)
+                                    .unwrap_or(true);
+                                if classify_same_app_child(w, win, above_parent)
+                                    == ChildWindowRole::OwnedOverlayModal
+                                {
+                                    popups.push(PopupWin {
+                                        id: w.id,
+                                        x: w.x,
+                                        y: w.y,
+                                        w: w.w,
+                                        h: w.h,
+                                        menubar_child: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    let mut g = fb_track.lock().unwrap_or_else(|e| e.into_inner());
+                    let fw = g.width;
+                    let fh = g.height;
+
+                    // Accidental macOS Native Fullscreen Space auto-exit (Ctrl+Cmd+F)
+                    if win.x == 0
+                        && win.y == 0
+                        && win.w >= fw
+                        && win.h >= fh
+                        && last_fs_escape.elapsed() > Duration::from_secs(4)
+                    {
+                        last_fs_escape = Instant::now();
+                        for (down, ks) in [
+                            (true, 0xFFE3),
+                            (true, 0xFFEB),
+                            (true, b'f' as u32),
+                            (false, b'f' as u32),
+                            (false, 0xFFEB),
+                            (false, 0xFFE3),
+                        ] {
+                            let _ = input_tx_track.send(InputEv::Key { down, keysym: ks });
+                        }
+                    }
+
+                    // Self-healing off-screen anchor lock: if any macOS app ever drifts off-screen
+                    // (e.g. from an unexpected internal drag), keep the last clean crop and clamp it
+                    // back inside the guest display immediately so clipped/corrupted frames NEVER render!
+                    let off_screen = win.x < 0
+                        || win.y < 25
+                        || (win.x as u32 + win.w) > fw
+                        || (win.y as u32 + win.h) > fh;
+                    let should_clamp = off_screen
+                        && !g.in_size_move
+                        && !is_child_viewer
+                        && last_clamp_at.elapsed() > Duration::from_millis(400);
+
+                    let new_crop = CropRect {
+                        x: (win.x.max(0) as u32).min(fw.saturating_sub(1)),
+                        y: (win.y.max(0) as u32).min(fh.saturating_sub(1)),
+                        w: win.w.max(120).min(fw),
+                        h: win.h.max(80).min(fh),
+                    };
+                    let changed = g.crop != Some(new_crop);
+                    g.cover_rects = covers;
+                    g.active_popups = popups;
+                    if stack_changed {
+                        g.stack_changed_at = Instant::now();
+                    }
+                    if changed && !off_screen {
+                        g.crop = Some(new_crop);
+                        g.dirty = true;
+                        let _ = frame_tx_track.send(false);
+                    }
+                    drop(g);
+
+                    if should_clamp {
+                        last_clamp_at = Instant::now();
+                        let _ = ag.clamp_window(&app_name);
+                    }
+
+                    // Primary app window: spawn separate Windows windows ONLY for genuine detached
+                    // secondary windows (e.g. Safari Web Inspector, 2nd browser/IDE window), NEVER
+                    // for attached modal dialogs/sheets (which render in-place or as owned overlays)!
+                    if !is_child_viewer {
+                        let app_wins: Vec<_> = normal_wins
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, w)| {
+                                if !w.owner.eq_ignore_ascii_case(&app_lower) {
+                                    return false;
+                                }
+                                if w.id == win.id {
+                                    return true;
+                                }
+                                classify_same_app_child(w, win, *idx < my_idx)
+                                    == ChildWindowRole::DetachedWindow
+                            })
+                            .map(|(_, w)| *w)
+                            .collect();
+                        let active_ids: HashSet<u32> = app_wins.iter().map(|w| w.id).collect();
+                        spawned_children.retain(|id| active_ids.contains(id));
+
+                        let mut new_child_spawned = false;
+                        for child in &app_wins {
+                            if child.id == win.id {
+                                continue;
+                            }
+                            if spawned_children.insert(child.id) {
+                                new_child_spawned = true;
+                                if let Ok(exe) = std::env::current_exe() {
+                                    let mut cmd = std::process::Command::new(exe);
+                                    cmd.args([
+                                        "run",
+                                        &app_name,
+                                        "--window-id",
+                                        &child.id.to_string(),
+                                    ]);
+                                    if win_frame_flag {
+                                        cmd.arg("--win-frame");
+                                    }
+                                    if let Ok(proc_handle) = cmd.spawn() {
+                                        child_procs_track
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .push(proc_handle);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Check pairwise overlap across ALL app windows (not just primary vs child,
+                        // so Inspector #1 stacked on top of Inspector #2 is also caught!)
+                        let mut has_overlap = new_child_spawned && app_wins.len() >= 2;
+                        if !has_overlap {
+                            'ov: for i in 0..app_wins.len() {
+                                for j in (i + 1)..app_wins.len() {
+                                    let a = app_wins[i];
+                                    let b = app_wins[j];
+                                    if a.x < b.x + b.w as i32
+                                        && a.x + a.w as i32 > b.x
+                                        && a.y < b.y + b.h as i32
+                                        && a.y + a.h as i32 > b.y
+                                    {
+                                        has_overlap = true;
+                                        break 'ov;
+                                    }
+                                }
+                            }
+                        }
+
+                        let user_busy = {
+                            let g = fb_track.lock().unwrap_or_else(|e| e.into_inner());
+                            g.in_size_move
+                                || g.sizing_edge != 0
+                                || shared_track.held_buttons.load(Ordering::Relaxed) != 0
+                        };
+                        if has_overlap
+                            && !user_busy
+                            && (new_child_spawned || last_tile_at.elapsed() >= Duration::from_millis(1800))
+                        {
+                            last_tile_at = Instant::now();
+                            if let Ok(hid_moves) = ag.tile_app_windows(&app_name) {
+                                let max_x = (fw as i32).saturating_sub(1).max(1);
+                                let max_y = (fh as i32).saturating_sub(1).max(1);
+                                let hid_drag = |sx: i32, sy: i32, ex: i32, ey: i32, hover_ms: u64| {
+                                    let sxu = sx.clamp(0, max_x) as u16;
+                                    let syu = sy.clamp(25, max_y) as u16;
+                                    let exu = ex.clamp(0, max_x) as u16;
+                                    let eyu = ey.clamp(25, max_y) as u16;
+                                    let _ = input_tx_track.send(InputEv::Pointer { mask: 0, x: sxu, y: syu });
+                                    let _ = input_tx_track.send(InputEv::DelayMs(hover_ms));
+                                    let _ = input_tx_track.send(InputEv::Pointer { mask: 1, x: sxu, y: syu });
+                                    let _ = input_tx_track.send(InputEv::DelayMs(20));
+                                    let steps = 8;
+                                    for s in 1..=steps {
+                                        let ix = (sx + (ex - sx) * s / steps).clamp(0, max_x) as u16;
+                                        let iy = (sy + (ey - sy) * s / steps).clamp(25, max_y) as u16;
+                                        let _ = input_tx_track.send(InputEv::Pointer { mask: 1, x: ix, y: iy });
+                                        let _ = input_tx_track.send(InputEv::DelayMs(14));
+                                    }
+                                    let _ = input_tx_track.send(InputEv::DelayMs(25));
+                                    let _ = input_tx_track.send(InputEv::Pointer { mask: 0, x: exu, y: eyu });
+                                    let _ = input_tx_track.send(InputEv::DelayMs(90));
+                                };
+
+                                for m in &hid_moves {
+                                    let mut cur_x = m.fx;
+                                    let cur_y = m.fy;
+                                    let mut cur_w = m.fw;
+                                    let need_w = (m.fw - m.tw).abs() > 16;
+                                    let need_h = (m.fh - m.th).abs() > 16;
+                                    if need_w || need_h {
+                                        if !need_w {
+                                            // Height-only resize: bottom-center border is widest hit target
+                                            let sx = m.fx + m.fw / 2;
+                                            let sy = m.fy + m.fh - 1;
+                                            let ey = m.fy + m.th - 1;
+                                            hid_drag(sx, sy, sx, ey, 75);
+                                        } else if m.fx + m.fw >= max_x - 3 && m.tw < m.fw {
+                                            // Flush right edge + narrowing: drag bottom-left corner right/up
+                                            let sx = m.fx + 2;
+                                            let sy = m.fy + m.fh - 2;
+                                            let ex = m.fx + (m.fw - m.tw) + 2;
+                                            let ey = m.fy + m.th - 2;
+                                            hid_drag(sx, sy, ex, ey, 75);
+                                            cur_x = m.fx + (m.fw - m.tw);
+                                            cur_w = m.tw;
+                                        } else {
+                                            let sx = m.fx + m.fw - 2;
+                                            let sy = m.fy + m.fh - 2;
+                                            let ex = m.fx + m.tw - 2;
+                                            let ey = m.fy + m.th - 2;
+                                            hid_drag(sx, sy, ex, ey, 75);
+                                            cur_w = m.tw;
+                                        }
+                                    }
+                                    if (cur_x - m.tx).abs() > 16 || (cur_y - m.ty).abs() > 16 {
+                                        // Safe centered titlebar drag strip (y + 14)
+                                        let sx = cur_x + cur_w / 2;
+                                        let sy = cur_y + 14;
+                                        let ex = m.tx + m.tw / 2;
+                                        let ey = m.ty + 14;
+                                        hid_drag(sx, sy, ex, ey, 50);
+                                    }
+                                }
+                                if !hid_moves.is_empty() {
+                                    // Wait for VNC HID sequence to finish before next poll
+                                    std::thread::sleep(Duration::from_millis(
+                                        (hid_moves.len() as u64 * 450).min(1500),
+                                    ));
+                                    last_tile_at = Instant::now();
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    missing_streak += 1;
+                    let threshold = if is_child_viewer { 2 } else { 3 };
+                    if missing_streak >= threshold {
+                        fb_track.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    // Initialize shared D3D11 + DirectComposition GPU device (falls back cleanly to GDI if unavailable)
+    let dcomp_dev = DCompDevice::new();
+    let use_dcomp = dcomp_dev.is_some() && !opts.windows_frame;
+
+    // Helper: present a rectangular macOS framebuffer crop to an overlay HWND (menu bar or dropdown)
+    fn present_overlay_crop(
+        hwnd: HWND,
+        dcomp_dev: Option<&DCompDevice>,
+        dcomp_surf: &mut Option<DCompSurface>,
+        fb: &Arc<Mutex<FrameState>>,
+        gx: u32,
+        gy: u32,
+        gw: u32,
+        gh: u32,
+        radius: f64,
+        scratch: &mut Vec<u8>,
+    ) {
+        let (cw, ch) = {
+            let g = match fb.try_lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let fw = g.width as usize;
+            let fh = g.height as usize;
+            let cw = (gw as usize).min(fw.saturating_sub(gx as usize));
+            let ch = (gh as usize).min(fh.saturating_sub(gy as usize));
+            if cw == 0 || ch == 0 {
+                return;
+            }
+            let row_bytes = cw * 4;
+            let need = row_bytes * ch;
+            if scratch.len() != need {
+                scratch.resize(need, 0);
+            }
+            for row in 0..ch {
+                let src = ((gy as usize + row) * fw + gx as usize) * 4;
+                let dst = row * row_bytes;
+                if src + row_bytes <= g.pixels.len() && dst + row_bytes <= scratch.len() {
+                    scratch[dst..dst + row_bytes]
+                        .copy_from_slice(&g.pixels[src..src + row_bytes]);
+                }
+            }
+            (cw, ch)
+        };
+
+        if let Some(dev) = dcomp_dev {
+            apply_opaque_and_round_corners(scratch, cw, ch, radius);
+            if dcomp_surf.is_none() {
+                *dcomp_surf = dev.create_surface(hwnd, cw as u32, ch as u32);
+            }
+            if let Some(surf) = dcomp_surf.as_mut() {
+                if surf.present_bgra(dev, cw as u32, ch as u32, scratch, 0.0, 0.0, 1.0, 1.0) {
+                    return;
+                }
+            }
+        }
+
+        // GDI fallback for overlays
+        unsafe {
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: cw as i32,
+                    biHeight: -(ch as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let hdc = GetDC(Some(hwnd));
+            if !hdc.is_invalid() {
+                let _ = SetDIBitsToDevice(
+                    hdc,
+                    0,
+                    0,
+                    cw as u32,
+                    ch as u32,
+                    0,
+                    0,
+                    0,
+                    ch as u32,
+                    scratch.as_ptr() as *const _,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                );
+                let _ = ReleaseDC(Some(hwnd), hdc);
+            }
+        }
+    }
+
+    // Helper: present main window frame (D3D11/DirectComposition GPU path with premultiplied rounded
+    // corners & dirty-rect Present1, falling back automatically to 1:1 GDI if needed).
+    fn blit_viewer_frame(
+        hwnd: HWND,
+        shared: &ViewerShared,
+        dcomp_dev: Option<&DCompDevice>,
+        dcomp_surf: &mut Option<DCompSurface>,
+        scratch: &mut Vec<u8>,
+        force: bool,
+    ) -> bool {
+        let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+        let (src_w, src_h, anchor_right, edge_bg) = {
+            let mut g = match shared.fb.try_lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            if !force && !g.dirty {
+                return false;
+            }
+            g.dirty = false;
+            let anchor_r = g.anchor_right;
+
+            if let Some(c) = g.crop {
+                let fw = g.width as usize;
+                let cw = (c.w as usize).min(fw.saturating_sub(c.x as usize));
+                let ch = (c.h as usize).min((g.height as usize).saturating_sub(c.y as usize));
+                if cw == 0 || ch == 0 {
+                    return false;
+                }
+                let row_bytes = cw * 4;
+                let need = row_bytes * ch;
+                if scratch.len() != need {
+                    scratch.resize(need, 0);
+                }
+                for row in 0..ch {
+                    let src = ((c.y as usize + row) * fw + c.x as usize) * 4;
+                    let dst = row * row_bytes;
+                    if src + row_bytes <= g.pixels.len() && dst + row_bytes <= scratch.len() {
+                        scratch[dst..dst + row_bytes]
+                            .copy_from_slice(&g.pixels[src..src + row_bytes]);
+                    }
+                }
+
+                // Per-window occlusion masking: use clean pixel cache when available, or fall back
+                // to the window's uncovered background color (WSM histogram pattern) so overlapping
+                // windows (like a detaching Web Inspector) NEVER bleed through even for 1 frame!
+                if !g.cover_rects.is_empty() {
+                    let have_clean = g.clean_w == cw as u32
+                        && g.clean_h == ch as u32
+                        && g.clean_px.len() == need;
+                    let mut fill = [236u8, 236, 236, 255];
+                    if !have_clean {
+                        let mut hist: HashMap<u32, u32> = HashMap::new();
+                        let step_y = (ch / 16).max(1);
+                        let start_y = 60.min(ch.saturating_sub(1));
+                        let mut row = start_y;
+                        while row < ch {
+                            let mut col = 0usize;
+                            while col < cw {
+                                let covered = g.cover_rects.iter().any(|rc| {
+                                    col >= rc.x0 as usize
+                                        && col < rc.x1 as usize
+                                        && row >= rc.y0 as usize
+                                        && row < rc.y1 as usize
+                                });
+                                if !covered {
+                                    let off = (row * cw + col) * 4;
+                                    let key = (scratch[off] as u32)
+                                        | ((scratch[off + 1] as u32) << 8)
+                                        | ((scratch[off + 2] as u32) << 16);
+                                    *hist.entry(key).or_insert(0) += 1;
+                                }
+                                col += 4;
+                            }
+                            row += step_y;
+                        }
+                        if let Some((&best_key, _)) = hist.iter().max_by_key(|&(_, &cnt)| cnt) {
+                            fill[0] = (best_key & 0xFF) as u8;
+                            fill[1] = ((best_key >> 8) & 0xFF) as u8;
+                            fill[2] = ((best_key >> 16) & 0xFF) as u8;
+                        }
+                    }
+                    for rc in &g.cover_rects {
+                        let x0 = (rc.x0 as usize).min(cw);
+                        let x1 = (rc.x1 as usize).min(cw);
+                        let y0 = (rc.y0 as usize).min(ch);
+                        let y1 = (rc.y1 as usize).min(ch);
+                        if x0 < x1 {
+                            let span = (x1 - x0) * 4;
+                            for row in y0..y1 {
+                                let off = (row * cw + x0) * 4;
+                                if have_clean {
+                                    scratch[off..off + span]
+                                        .copy_from_slice(&g.clean_px[off..off + span]);
+                                } else {
+                                    for px in scratch[off..off + span].chunks_exact_mut(4) {
+                                        px.copy_from_slice(&fill);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Update clean pixel cache once the macOS stack has settled (> 250ms)
+                let settled = g.stack_changed_at.elapsed() > Duration::from_millis(250);
+                if settled && g.cover_rects.is_empty() {
+                    g.clean_w = cw as u32;
+                    g.clean_h = ch as u32;
+                    g.clean_px.resize(need, 0);
+                    g.clean_px.copy_from_slice(scratch);
+                } else if g.clean_w != cw as u32 || g.clean_h != ch as u32 {
+                    g.clean_px.clear();
+                    g.clean_w = 0;
+                    g.clean_h = 0;
+                }
+
+                // Snapshot for WM_NCHITTEST pixel classifier
+                g.last_crop_w = cw as u32;
+                g.last_crop_h = ch as u32;
+                g.last_crop_px.resize(need, 0);
+                g.last_crop_px.copy_from_slice(scratch);
+
+                // Detect yellow (minimize) and green (zoom) traffic-light centroids in top-left 110x56
+                let scan_h = ch.min(56);
+                let scan_w = cw.min(110);
+                let (mut yx, mut yy, mut yn) = (0i64, 0i64, 0i64);
+                let (mut gx, mut gy, mut gn) = (0i64, 0i64, 0i64);
+                for ry in 0..scan_h {
+                    for rx in 0..scan_w {
+                        let off = (ry * cw + rx) * 4;
+                        let b = scratch[off] as i32;
+                        let gr = scratch[off + 1] as i32;
+                        let r = scratch[off + 2] as i32;
+                        if r > 220 && gr > 150 && gr < 215 && b < 110 {
+                            yx += rx as i64;
+                            yy += ry as i64;
+                            yn += 1;
+                        } else if gr > 160 && r < 130 && b < 130 {
+                            gx += rx as i64;
+                            gy += ry as i64;
+                            gn += 1;
+                        }
+                    }
+                }
+                if yn > 25 {
+                    g.traffic_min = Some(((yx / yn) as i32, (yy / yn) as i32));
+                }
+                if gn > 25 {
+                    g.traffic_zoom = Some(((gx / gn) as i32, (gy / gn) as i32));
+                }
+
+                let sx = cw.saturating_sub(16);
+                let sy = ch.saturating_sub(16);
+                let off = (sy * cw + sx) * 4;
+                let bg_col = if off + 3 < scratch.len() {
+                    COLORREF(
+                        (scratch[off + 2] as u32)
+                            | ((scratch[off + 1] as u32) << 8)
+                            | ((scratch[off] as u32) << 16),
+                    )
+                } else {
+                    COLORREF(0x00ECECEC)
+                };
+
+                (cw as i32, ch as i32, anchor_r, bg_col)
+            } else {
+                if g.pixels.is_empty() {
+                    return false;
+                }
+                scratch.resize(g.pixels.len(), 0);
+                scratch.copy_from_slice(&g.pixels);
+                (g.width as i32, g.height as i32, false, COLORREF(0x00181818))
+            }
+        };
+
+        let mut cr = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+        let dst_w = (cr.right - cr.left).max(1);
+        let dst_h = (cr.bottom - cr.top).max(1);
+
+        // 1. Hardware D3D11 + DXGI Flip-Sequential + DirectComposition GPU path!
+        if let Some(dev) = dcomp_dev {
+            let radius = if !shared.is_seamless || zoomed {
+                0.0
+            } else {
+                12.0
+            };
+            apply_opaque_and_round_corners(scratch, src_w as usize, src_h as usize, radius);
+
+            let (offset_x, offset_y, scale_x, scale_y) = if shared.is_seamless && !zoomed {
+                // Strict 1:1 non-stretching render (right-anchored on left-edge drags)
+                let ox = if anchor_right {
+                    (dst_w - src_w) as f32
+                } else {
+                    0.0
+                };
+                (ox, 0.0f32, 1.0f32, 1.0f32)
+            } else {
+                // Uniform aspect-preserving fullscreen scale (centered, razor-sharp 2x integer on 4K)
+                let scale = (dst_w as f32 / src_w as f32).min(dst_h as f32 / src_h as f32);
+                let vw = src_w as f32 * scale;
+                let vh = src_h as f32 * scale;
+                (
+                    (dst_w as f32 - vw) * 0.5,
+                    (dst_h as f32 - vh) * 0.5,
+                    scale,
+                    scale,
+                )
+            };
+
+            if dcomp_surf.is_none() {
+                *dcomp_surf = dev.create_surface(hwnd, src_w as u32, src_h as u32);
+            }
+            if let Some(surf) = dcomp_surf.as_mut() {
+                if surf.present_bgra(
+                    dev,
+                    src_w as u32,
+                    src_h as u32,
+                    scratch,
+                    offset_x,
+                    offset_y,
+                    scale_x,
+                    scale_y,
+                ) {
+                    return true;
+                }
+            }
+        }
+
+        // 2. GDI fallback path (when --win-frame is used or hardware D3D11 is unavailable)
+        unsafe {
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: src_w,
+                    biHeight: -src_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let hdc = GetDC(Some(hwnd));
+            if !hdc.is_invalid() {
+                if shared.is_seamless && !zoomed {
+                    let dst_x = if anchor_right { dst_w - src_w } else { 0 };
+                    let _ = SetDIBitsToDevice(
+                        hdc,
+                        dst_x,
+                        0,
+                        src_w as u32,
+                        src_h as u32,
+                        0,
+                        0,
+                        0,
+                        src_h as u32,
+                        scratch.as_ptr() as *const _,
+                        &bmi,
+                        DIB_RGB_COLORS,
+                    );
+                    if dst_w > src_w || dst_h > src_h {
+                        let brush = CreateSolidBrush(edge_bg);
+                        if dst_x > 0 {
+                            let r = RECT {
+                                left: 0,
+                                top: 0,
+                                right: dst_x,
+                                bottom: dst_h,
+                            };
+                            let _ = FillRect(hdc, &r, brush);
+                        }
+                        if dst_x + src_w < dst_w {
+                            let r = RECT {
+                                left: (dst_x + src_w).max(0),
+                                top: 0,
+                                right: dst_w,
+                                bottom: dst_h,
+                            };
+                            let _ = FillRect(hdc, &r, brush);
+                        }
+                        if src_h < dst_h {
+                            let r = RECT {
+                                left: 0,
+                                top: src_h,
+                                right: dst_w,
+                                bottom: dst_h,
+                            };
+                            let _ = FillRect(hdc, &r, brush);
+                        }
+                        let _ = DeleteObject(brush.into());
+                    }
+                } else if dst_w == src_w && dst_h == src_h {
+                    let _ = SetDIBitsToDevice(
+                        hdc,
+                        0,
+                        0,
+                        src_w as u32,
+                        src_h as u32,
+                        0,
+                        0,
+                        0,
+                        src_h as u32,
+                        scratch.as_ptr() as *const _,
+                        &bmi,
+                        DIB_RGB_COLORS,
+                    );
+                } else {
+                    let _ = SetStretchBltMode(hdc, HALFTONE);
+                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                    let _ = StretchDIBits(
+                        hdc,
+                        0,
+                        0,
+                        dst_w,
+                        dst_h,
+                        0,
+                        0,
+                        src_w,
+                        src_h,
+                        Some(scratch.as_ptr() as *const _),
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
+                let _ = ReleaseDC(Some(hwnd), hdc);
+            }
+        }
+        true
+    }
+
+    // 2. Native Win32 Windows on Foreground Thread
+    static CLOSED_FLAG: AtomicBool = AtomicBool::new(false);
+    static WINDOW_SHOWN_FLAG: AtomicBool = AtomicBool::new(false);
+    static NEEDS_REPAINT: AtomicBool = AtomicBool::new(false);
+    static NEEDS_FOCUS: AtomicBool = AtomicBool::new(false);
+    static PROG_RESIZE_W: AtomicI32 = AtomicI32::new(0);
+    static PROG_RESIZE_H: AtomicI32 = AtomicI32::new(0);
+    static ACTIVE_VIEWER: Mutex<Option<Arc<ViewerShared>>> = Mutex::new(None);
+    static MODAL_PAINT_FN: Mutex<Option<Box<dyn Fn(HWND, bool) + Send>>> = Mutex::new(None);
+
+    CLOSED_FLAG.store(false, Ordering::SeqCst);
+    WINDOW_SHOWN_FLAG.store(false, Ordering::SeqCst);
+    NEEDS_REPAINT.store(false, Ordering::SeqCst);
+    NEEDS_FOCUS.store(false, Ordering::SeqCst);
+    PROG_RESIZE_W.store(0, Ordering::SeqCst);
+    PROG_RESIZE_H.store(0, Ordering::SeqCst);
+    *ACTIVE_VIEWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&shared));
+
+    // Overlay window proc (non-activating topmost macOS menu bar strip & dropdown menu popups)
+    unsafe extern "system" fn overlay_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        std::panic::catch_unwind(|| unsafe {
+            match msg {
+                WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+                WM_ERASEBKGND => LRESULT(1),
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
+                    LRESULT(0)
+                }
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
+                    let shared_opt = ACTIVE_VIEWER
+                        .try_lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().cloned());
+                    if let Some(s) = shared_opt {
+                        let origin = s
+                            .overlay_origins
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&(hwnd.0 as isize)).copied());
+                        if let Some((ox, oy, is_menubar)) = origin {
+                            let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+                            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                            let (fw, fh) = s
+                                .fb
+                                .lock()
+                                .map(|g| (g.width as i32, g.height as i32))
+                                .unwrap_or((1920, 1080));
+                            let gx = (ox + cx).clamp(0, fw - 1) as u16;
+                            let gy = (oy + cy).clamp(0, fh - 1) as u16;
+                            let mut mask = s.held_buttons.load(Ordering::Relaxed);
+                            if msg == WM_LBUTTONDOWN {
+                                mask |= 1;
+                                if is_menubar {
+                                    if let Ok(mut t) = s.menubar_click_at.lock() {
+                                        *t = Some(Instant::now());
+                                    }
+                                }
+                            } else if msg == WM_LBUTTONUP {
+                                mask &= !1;
+                            } else if msg == WM_RBUTTONDOWN {
+                                mask |= 4;
+                            } else if msg == WM_RBUTTONUP {
+                                mask &= !4;
+                            }
+                            s.send_ptr(mask, gx, gy);
+                        }
+                    }
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        })
+        .unwrap_or(LRESULT(0))
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        std::panic::catch_unwind(|| unsafe { wnd_proc_inner(hwnd, msg, wparam, lparam) })
+            .unwrap_or(LRESULT(0))
+    }
+
+    unsafe fn wnd_proc_inner(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let shared_opt = ACTIVE_VIEWER
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned());
+
+        match msg {
+            WM_GETMINMAXINFO => {
+                if shared_opt.as_ref().map(|s| s.borderless).unwrap_or(false) && lparam.0 != 0 {
+                    let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
+                        let work = mi.rcWork;
+                        let mon_r = mi.rcMonitor;
+                        mmi.ptMaxPosition.x = work.left - mon_r.left;
+                        mmi.ptMaxPosition.y = work.top - mon_r.top;
+                        mmi.ptMaxSize.x = work.right - work.left;
+                        mmi.ptMaxSize.y = work.bottom - work.top;
+                        mmi.ptMinTrackSize.x = 320;
+                        mmi.ptMinTrackSize.y = 200;
+                        if let Some(s) = &shared_opt {
+                            if s.is_seamless {
+                                if let Ok(g) = s.fb.try_lock() {
+                                    let max_w = (g.width as i32).max(640);
+                                    let max_h = (g.height.saturating_sub(g.menubar_h) as i32).max(480);
+                                    mmi.ptMaxTrackSize.x = max_w;
+                                    mmi.ptMaxTrackSize.y = max_h;
+                                }
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) != 0 {
+                    NEEDS_FOCUS.store(true, Ordering::Relaxed);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_KILLFOCUS => {
+                if let Some(s) = &shared_opt {
+                    s.flush_held_inputs();
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_NCCALCSIZE => {
+                if shared_opt.as_ref().map(|s| s.borderless).unwrap_or(false) && wparam.0 != 0 {
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_DPICHANGED => {
+                // Keep 1:1 macOS pixel size when moving between monitors of different DPI scales
+                // (e.g. 4K 150% primary <-> 1080p 100% secondary) so layout never distorts or clips.
+                if shared_opt.as_ref().map(|s| s.is_seamless).unwrap_or(false) {
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_NCHITTEST => {
+                let Some(s) = &shared_opt else {
+                    return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                };
+                if !s.borderless {
+                    return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                }
+
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+                let mut cr = RECT::default();
+                let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+                let cw = (cr.right - cr.left).max(1);
+                let ch = (cr.bottom - cr.top).max(1);
+                let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+
+                if !zoomed {
+                    let band = 10;
+                    let corner = 16;
+                    let l = pt.x < band;
+                    let r = pt.x >= cw - band;
+                    let b = pt.y >= ch - band && pt.y > 52;
+                    let cl = pt.x < corner;
+                    let cr_edge = pt.x >= cw - corner;
+                    let cb = pt.y >= ch - corner && pt.y > 52;
+                    if cb && cl {
+                        return LRESULT(HTBOTTOMLEFT as isize);
+                    }
+                    if cb && cr_edge {
+                        return LRESULT(HTBOTTOMRIGHT as isize);
+                    }
+                    if b {
+                        return LRESULT(HTBOTTOM as isize);
+                    }
+                    if pt.y > 52 && l {
+                        return LRESULT(HTLEFT as isize);
+                    }
+                    if pt.y > 52 && r {
+                        return LRESULT(HTRIGHT as isize);
+                    }
+                }
+
+                let alt_down =
+                    unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+                if alt_down && !zoomed {
+                    return LRESULT(HTCAPTION as isize);
+                }
+
+                if s.is_seamless {
+                    if let Some((_, _, rx, ry)) = s.map_client_point(hwnd, pt.x, pt.y, false) {
+                        let ht = s.hit_caption(rx, ry);
+                        if ht != 0 {
+                            return LRESULT(ht as isize);
+                        }
+                    }
+                    return LRESULT(HTCLIENT as isize);
+                }
+
+                if !zoomed
+                    && pt.y >= 0
+                    && pt.y < 24
+                    && pt.x > (cw * 35 / 100)
+                    && pt.x < (cw * 75 / 100)
+                {
+                    return LRESULT(HTCAPTION as isize);
+                }
+                LRESULT(HTCLIENT as isize)
+            }
+            WM_SETCURSOR => {
+                // Borderless WS_POPUP windows omit WS_THICKFRAME at rest, so DefWindowProcW
+                // leaves the arrow cursor on resize edges unless we set the native resize cursor.
+                let ht = (lparam.0 & 0xFFFF) as u32;
+                let cur_id = match ht {
+                    HTLEFT | HTRIGHT => Some(IDC_SIZEWE),
+                    HTBOTTOM => Some(IDC_SIZENS),
+                    HTBOTTOMLEFT => Some(IDC_SIZENESW),
+                    HTBOTTOMRIGHT => Some(IDC_SIZENWSE),
+                    _ => None,
+                };
+                if let Some(id) = cur_id {
+                    if let Ok(cur) = unsafe { LoadCursorW(None, id) } {
+                        unsafe { SetCursor(Some(cur)) };
+                        return LRESULT(1);
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_NCMOUSEMOVE => {
+                // Pre-hover the matching macOS window edge BEFORE the user clicks down so macOS
+                // WindowServer immediately enters resize-border mode with zero lag/resistance!
+                let ht = wparam.0 as u32;
+                if ht == HTLEFT
+                    || ht == HTRIGHT
+                    || ht == HTBOTTOM
+                    || ht == HTBOTTOMLEFT
+                    || ht == HTBOTTOMRIGHT
+                {
+                    if let Some(s) = &shared_opt {
+                        if s.is_seamless {
+                            let hover_pt = if let Ok(mut g) = s.fb.try_lock() {
+                                if !g.in_size_move
+                                    && g.last_nc_hover_at.elapsed() >= Duration::from_millis(40)
+                                {
+                                    g.last_nc_hover_at = Instant::now();
+                                    g.crop.map(|c| {
+                                        let is_l = ht == HTLEFT || ht == HTBOTTOMLEFT;
+                                        let is_r = ht == HTRIGHT || ht == HTBOTTOMRIGHT;
+                                        let is_b = ht == HTBOTTOM
+                                            || ht == HTBOTTOMLEFT
+                                            || ht == HTBOTTOMRIGHT;
+                                        let gx = if is_l {
+                                            c.x as i32 + if is_b { 2 } else { 0 }
+                                        } else if is_r {
+                                            (c.x + c.w).saturating_sub(if is_b { 2 } else { 1 }) as i32
+                                        } else {
+                                            (c.x + c.w / 2) as i32
+                                        };
+                                        let gy = if is_b {
+                                            (c.y + c.h)
+                                                .saturating_sub(if is_l || is_r { 2 } else { 1 })
+                                                as i32
+                                        } else {
+                                            (c.y + c.h / 2) as i32
+                                        };
+                                        (
+                                            gx.clamp(0, g.width as i32 - 1) as u16,
+                                            gy.clamp(25, g.height as i32 - 1) as u16,
+                                        )
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some((gx, gy)) = hover_pt {
+                                s.send_ptr(0, gx, gy);
+                            }
+                        }
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_NCLBUTTONDOWN => {
+                let ht = wparam.0 as u32;
+                if ht == HTCLOSE {
+                    CLOSED_FLAG.store(true, Ordering::SeqCst);
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    return LRESULT(0);
+                }
+                if ht == HTMINBUTTON {
+                    let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+                    return LRESULT(0);
+                }
+                if ht == HTMAXBUTTON {
+                    let cmd = if unsafe { IsZoomed(hwnd).as_bool() } {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    };
+                    let _ = unsafe { ShowWindow(hwnd, cmd) };
+                    return LRESULT(0);
+                }
+                if ht == HTLEFT
+                    || ht == HTRIGHT
+                    || ht == HTBOTTOM
+                    || ht == HTBOTTOMLEFT
+                    || ht == HTBOTTOMRIGHT
+                {
+                    // Enable WS_THICKFRAME strictly for the duration of the native SC_SIZE loop
+                    // (without SWP_FRAMECHANGED so DWM never flashes a border), then strip it again
+                    // so normal window drags never trigger tall 4K Aero Snap transparent voids.
+                    let prev_style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+                    let added_thick = (prev_style & WS_THICKFRAME.0 as i32) == 0;
+                    if added_thick {
+                        unsafe {
+                            SetWindowLongW(hwnd, GWL_STYLE, prev_style | WS_THICKFRAME.0 as i32);
+                        }
+                    }
+                    let _ = unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_SYSCOMMAND,
+                            Some(WPARAM(SC_SIZE as usize + (ht as usize - 9))),
+                            Some(lparam),
+                        )
+                    };
+                    if added_thick {
+                        unsafe {
+                            SetWindowLongW(hwnd, GWL_STYLE, prev_style);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                if ht == HTCAPTION {
+                    if let Some(s) = &shared_opt {
+                        if s.is_seamless {
+                            // Zero-macOS-drag HTCAPTION handler:
+                            // NEVER send LBUTTONDOWN to macOS before DragDetect decides!
+                            // - Drag: macOS receives ZERO pointer events; Windows moves natively!
+                            // - Pure click (< 4px): replay crisp click (down + up) to macOS!
+                            let pt = POINT {
+                                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                            };
+                            let dragged = unsafe { DragDetect(hwnd, pt).as_bool() };
+                            let still_down = unsafe {
+                                (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                            };
+                            if dragged && still_down {
+                                // Borderless WS_POPUP windows need explicit restore when dragging
+                                // from a maximized state (like native Aero drag-to-unmaximize).
+                                if unsafe { IsZoomed(hwnd).as_bool() } {
+                                    let mut cur = POINT::default();
+                                    let _ = unsafe { GetCursorPos(&mut cur) };
+                                    let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+                                    let mut wr = RECT::default();
+                                    let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+                                    let rw = (wr.right - wr.left).max(320);
+                                    let nx = cur.x - rw / 2;
+                                    let ny = (cur.y - 18).max(0);
+                                    let _ = unsafe {
+                                        SetWindowPos(
+                                            hwnd,
+                                            None,
+                                            nx,
+                                            ny,
+                                            0,
+                                            0,
+                                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                        )
+                                    };
+                                    let _ = unsafe {
+                                        SendMessageW(
+                                            hwnd,
+                                            WM_SYSCOMMAND,
+                                            Some(WPARAM(0xF012)),
+                                            Some(LPARAM(0)),
+                                        )
+                                    };
+                                    return LRESULT(0);
+                                }
+                                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                            }
+                            let mut cpt = pt;
+                            let _ = unsafe { ScreenToClient(hwnd, &mut cpt) };
+                            if let Some((gx, gy, _, _)) =
+                                s.map_client_point(hwnd, cpt.x, cpt.y, true)
+                            {
+                                s.send_ptr(1, gx, gy);
+                                s.send_ptr(0, gx, gy);
+                            }
+                            return LRESULT(0);
+                        }
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_NCLBUTTONUP => {
+                let ht = wparam.0 as u32;
+                if ht == HTCLOSE || ht == HTMINBUTTON || ht == HTMAXBUTTON {
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_NCLBUTTONDBLCLK => {
+                if wparam.0 == HTCAPTION as usize {
+                    let cmd = if unsafe { IsZoomed(hwnd).as_bool() } {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    };
+                    let _ = unsafe { ShowWindow(hwnd, cmd) };
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_ENTERSIZEMOVE => {
+                let mut cr = RECT::default();
+                let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+                let cw = (cr.right - cr.left).max(1);
+                let ch = (cr.bottom - cr.top).max(1);
+                if let Some(s) = &shared_opt {
+                    if let Ok(mut g) = s.fb.lock() {
+                        g.in_size_move = true;
+                        g.pre_move_size = (cw, ch);
+                    }
+                }
+                let _ = unsafe { SetTimer(Some(hwnd), 1, 16, None) };
+                LRESULT(0)
+            }
+            WM_SIZING => {
+                if let Some(s) = &shared_opt {
+                    if s.is_seamless && lparam.0 != 0 {
+                        let r = unsafe { &*(lparam.0 as *const RECT) };
+                        let edge = wparam.0 as i32;
+                        let is_left = edge == WMSZ_LEFT as i32 || edge == WMSZ_BOTTOMLEFT as i32;
+                        let is_right = edge == WMSZ_RIGHT as i32 || edge == WMSZ_BOTTOMRIGHT as i32;
+                        let is_bottom = edge == WMSZ_BOTTOM as i32
+                            || edge == WMSZ_BOTTOMLEFT as i32
+                            || edge == WMSZ_BOTTOMRIGHT as i32;
+
+                        if is_left || is_right || is_bottom {
+                            let new_w = (r.right - r.left).max(160);
+                            let new_h = (r.bottom - r.top).max(120);
+                            let mut phase0_grab: Option<(u16, u16)> = None;
+                            let mut drag_target: Option<(u16, u16)> = None;
+
+                            if let Ok(mut g) = s.fb.lock() {
+                                g.anchor_right = is_left;
+                                if g.sizing_edge == 0 {
+                                    if let Some(c) = g.crop {
+                                        let mut wr = RECT::default();
+                                        let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+                                        let cur_w = (wr.right - wr.left).max(1);
+                                        let cur_h = (wr.bottom - wr.top).max(1);
+                                        g.sizing_edge = edge;
+                                        g.resize_start_crop = Some(c);
+                                        g.resize_start_win = (cur_w, cur_h);
+                                        let gx = if is_left {
+                                            c.x as i32 + if is_bottom { 2 } else { 0 }
+                                        } else if is_right {
+                                            (c.x + c.w).saturating_sub(if is_bottom { 2 } else { 1 }) as i32
+                                        } else {
+                                            (c.x + c.w / 2) as i32
+                                        };
+                                        let gy = if is_bottom {
+                                            (c.y + c.h).saturating_sub(if is_left || is_right { 2 } else { 1 }) as i32
+                                        } else {
+                                            (c.y + c.h / 2) as i32
+                                        };
+                                        let gxu = gx.clamp(0, g.width as i32 - 1) as u16;
+                                        let gyu = gy.clamp(25, g.height as i32 - 1) as u16;
+                                        phase0_grab = Some((gxu, gyu));
+                                    }
+                                }
+                                if let Some(sc) = g.resize_start_crop {
+                                    let dw = new_w - g.resize_start_win.0;
+                                    let dh = new_h - g.resize_start_win.1;
+                                    let tx = if is_left {
+                                        sc.x as i32 - dw + if is_bottom { 2 } else { 0 }
+                                    } else if is_right {
+                                        sc.x as i32 + sc.w as i32 - if is_bottom { 2 } else { 1 } + dw
+                                    } else {
+                                        (sc.x + sc.w / 2) as i32
+                                    };
+                                    let ty = if is_bottom {
+                                        sc.y as i32 + sc.h as i32 - if is_left || is_right { 2 } else { 1 } + dh
+                                    } else {
+                                        (sc.y + sc.h / 2) as i32
+                                    };
+                                    let txu = tx.clamp(0, g.width as i32 - 1) as u16;
+                                    let tyu = ty.clamp(25, g.height as i32 - 1) as u16;
+                                    g.resize_last_ptr = (txu, tyu);
+                                    drag_target = Some((txu, tyu));
+                                }
+                            }
+
+                            if let Some((gx, gy)) = phase0_grab {
+                                // WM_NCMOUSEMOVE already pre-hovered the edge, so only a tiny 15ms
+                                // settle is needed before pressing down (eliminates drag lag/resistance).
+                                s.send_ptr(0, gx, gy);
+                                let _ = s.input_tx.send(InputEv::DelayMs(15));
+                                s.send_ptr(1, gx, gy);
+                            }
+                            if let Some((tx, ty)) = drag_target {
+                                s.send_ptr(1, tx, ty);
+                            }
+                        }
+                    }
+                }
+                if let Ok(guard) = MODAL_PAINT_FN.try_lock() {
+                    if let Some(paint) = guard.as_ref() {
+                        paint(hwnd, true);
+                    }
+                }
+                LRESULT(1)
+            }
+            WM_EXITSIZEMOVE => {
+                let _ = unsafe { KillTimer(Some(hwnd), 1) };
+                let mut cr = RECT::default();
+                let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+                let target_w = (cr.right - cr.left).max(160);
+                let target_h = (cr.bottom - cr.top).max(120);
+                if let Some(s) = &shared_opt {
+                    let (release_pt, aero_snapped) = if let Ok(mut g) = s.fb.lock() {
+                        g.in_size_move = false;
+                        g.anchor_right = false;
+                        if g.sizing_edge != 0 {
+                            g.sizing_edge = 0;
+                            g.resize_start_crop = None;
+                            g.resize_target_win = Some((target_w, target_h));
+                            g.resize_ended_at = Some(Instant::now());
+                            (Some(g.resize_last_ptr), false)
+                        } else {
+                            // Window was moved (not edge-resized): if Windows Aero Snap / drag-maximize
+                            // changed the client dimensions, sync macOS to the snapped size!
+                            let snapped = (target_w - g.pre_move_size.0).abs() > 4
+                                || (target_h - g.pre_move_size.1).abs() > 4;
+                            (None, snapped)
+                        }
+                    } else {
+                        (None, false)
+                    };
+                    if let Some((rx, ry)) = release_pt {
+                        s.send_ptr(0, rx, ry);
+                    }
+                    if aero_snapped {
+                        PROG_RESIZE_W.store(target_w, Ordering::SeqCst);
+                        PROG_RESIZE_H.store(target_h, Ordering::SeqCst);
+                    }
+                }
+                NEEDS_REPAINT.store(true, Ordering::Relaxed);
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                if WINDOW_SHOWN_FLAG.load(Ordering::Relaxed) && (wparam.0 == 0 || wparam.0 == 2) {
+                    let nw = (lparam.0 & 0xFFFF) as i32;
+                    let nh = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                    if nw > 100 && nh > 80 {
+                        let in_drag = shared_opt
+                            .as_ref()
+                            .and_then(|s| s.fb.try_lock().ok())
+                            .map(|g| g.in_size_move || g.sizing_edge != 0)
+                            .unwrap_or(false);
+                        if !in_drag {
+                            PROG_RESIZE_W.store(nw, Ordering::SeqCst);
+                            PROG_RESIZE_H.store(nh, Ordering::SeqCst);
+                        }
+                        if let Ok(guard) = MODAL_PAINT_FN.try_lock() {
+                            if let Some(paint) = guard.as_ref() {
+                                paint(hwnd, true);
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if let Ok(guard) = MODAL_PAINT_FN.try_lock() {
+                    if let Some(paint) = guard.as_ref() {
+                        paint(hwnd, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                unsafe {
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                NEEDS_REPAINT.store(true, Ordering::Relaxed);
+                LRESULT(0)
+            }
+            WM_SYSCOMMAND => {
+                if (wparam.0 & 0xFFF0) == (SC_CLOSE as usize) {
+                    CLOSED_FLAG.store(true, Ordering::SeqCst);
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_CLOSE => {
+                CLOSED_FLAG.store(true, Ordering::SeqCst);
+                let _ = unsafe { DestroyWindow(hwnd) };
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                CLOSED_FLAG.store(true, Ordering::SeqCst);
+                let _ = unsafe { KillTimer(Some(hwnd), 1) };
+                if let Some(s) = &shared_opt {
+                    s.flush_held_inputs();
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    // Distinct Windows 11 AppUserModelID per macOS app
+    let app_model_id = if let Some(app_name) = &opts.seamless_app {
+        let clean: String = app_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        format!("Orchard.macOS.App.{clean}")
+    } else {
+        "Orchard.macOS.Desktop".to_string()
+    };
+    unsafe {
+        let aumid = HSTRING::from(app_model_id.as_str());
+        let _ = SetCurrentProcessExplicitAppUserModelID(&aumid);
+    }
+
+    let fetched_icon = match (&opts.seamless_app, &agent) {
+        (Some(app_name), Some(ag)) => ag.get_app_icon_bgra(app_name, 64),
+        (None, Some(ag)) => ag
+            .get_app_icon_bgra("Finder", 64)
+            .or_else(|| ag.get_app_icon_bgra("/System/Library/CoreServices/Finder.app", 64)),
+        _ => None,
+    };
+
+    let app_icon = unsafe {
+        let (size, bgra) = if let Some((sz, pixels)) = fetched_icon {
+            (sz as usize, pixels)
+        } else {
+            let size = 32usize;
+            let mut bgra = vec![0u8; size * size * 4];
+            for y in 0..size {
+                for x in 0..size {
+                    let idx = (y * size + x) * 4;
+                    let dx = (x as f32 - 15.5).abs();
+                    let dy = (y as f32 - 15.5).abs();
+                    let corner = (dx - 10.0).max(0.0).hypot((dy - 10.0).max(0.0));
+                    if corner <= 5.5 {
+                        let t = y as f32 / size as f32;
+                        let r = (36.0 + t * 24.0) as u8;
+                        let g = (44.0 + t * 32.0) as u8;
+                        let b = (78.0 + t * 72.0) as u8;
+                        bgra[idx..idx + 4].copy_from_slice(&[b, g, r, 0xFF]);
+                    }
+                }
+            }
+            (size, bgra)
+        };
+        let color_bmp =
+            CreateBitmap(size as i32, size as i32, 1, 32, Some(bgra.as_ptr() as *const _));
+        let mask_bits = vec![0u8; (size * size) / 8];
+        let mask_bmp =
+            CreateBitmap(size as i32, size as i32, 1, 1, Some(mask_bits.as_ptr() as *const _));
+        let info = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&info).ok();
+        let _ = DeleteObject(color_bmp.into());
+        let _ = DeleteObject(mask_bmp.into());
+        icon
+    };
+
+    let class_str = if let Some(app_name) = &opts.seamless_app {
+        let clean: String = app_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        format!("OrchardMacOsApp_{clean}")
+    } else {
+        "OrchardMacOsNativeViewer".to_string()
+    };
+    let class_name = HSTRING::from(class_str.as_str());
+    let overlay_class = HSTRING::from("OrchardMacOsMenuOverlay");
+    let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    unsafe {
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance.into(),
+            hIcon: app_icon.unwrap_or_default(),
+            hCursor: cursor,
+            lpszClassName: windows::core::PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let ovc = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(overlay_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: cursor,
+            lpszClassName: windows::core::PCWSTR(overlay_class.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&ovc);
+    }
+
+    let title_h = HSTRING::from(opts.title.as_str());
+    // Match mxhm11cr/WSM: omit WS_THICKFRAME on WS_EX_NOREDIRECTIONBITMAP borderless popups
+    // (our WM_NCHITTEST + SC_SIZE handles edge resizing directly without DWM frame glitches
+    // or tall Aero Snap transparent voids on 4K displays).
+    let style = if opts.windows_frame {
+        WS_OVERLAPPEDWINDOW
+    } else if use_dcomp && is_seamless {
+        WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+    } else {
+        WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+    };
+    let ex_style = if use_dcomp {
+        WS_EX_NOREDIRECTIONBITMAP
+    } else {
+        WINDOW_EX_STYLE(0)
+    };
+    let (screen_w, screen_h) =
+        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let (win_w, win_h) = if let Some(c) = init_crop_rect {
+        (
+            (c.w as i32).clamp(240, (screen_w - 40).max(240)),
+            (c.h as i32).clamp(160, (screen_h - 40).max(160)),
+        )
+    } else {
+        (
+            (init_w as i32).clamp(1024, (screen_w - 80).max(1024)),
+            (init_h as i32).clamp(640, (screen_h - 80).max(640)),
+        )
+    };
+    let win_x = ((screen_w - win_w) / 2).max(0);
+    let win_y = ((screen_h - win_h) / 2).max(0);
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            &class_name,
+            &title_h,
+            style,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+    }?;
+    unsafe {
+        DragAcceptFiles(hwnd, true);
+        if let Some(ic) = app_icon {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(ic.0 as isize)),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(ic.0 as isize)),
+            );
+        }
+        if use_dcomp {
+            // WSM DirectComposition pattern: corners come from our premultiplied-alpha pixels,
+            // so disable Windows' own hard frame rounding and border line.
+            let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &pref as *const _ as *const _,
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+            let border_none: u32 = 0xFFFFFFFE; // DWMWA_COLOR_NONE
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_none as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+        } else {
+            let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &pref as *const _ as *const _,
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+        }
+    }
+
+    // Wrap DCompDevice + main DCompSurface in a thread-safe holder so both the main loop and
+    // modal WM_SIZING / WM_TIMER callbacks present through the exact same GPU swap chain!
+    struct MainPresenter {
+        dev: Option<DCompDevice>,
+        main_surf: Option<DCompSurface>,
+        scratch: Vec<u8>,
+    }
+    // SAFETY: D3D11 device has SetMultithreadProtected(true) and presentation only occurs on the Win32 thread.
+    unsafe impl Send for MainPresenter {}
+
+    let main_presenter = Arc::new(Mutex::new(MainPresenter {
+        dev: dcomp_dev,
+        main_surf: None,
+        scratch: Vec::new(),
+    }));
+    {
+        let pres_modal = Arc::clone(&main_presenter);
+        let shared_modal = Arc::clone(&shared);
+        *MODAL_PAINT_FN.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |h: HWND, force: bool| {
+                if let Ok(mut p) = pres_modal.try_lock() {
+                    let MainPresenter {
+                        dev,
+                        main_surf,
+                        scratch,
+                    } = &mut *p;
+                    blit_viewer_frame(h, &shared_modal, dev.as_ref(), main_surf, scratch, force);
+                }
+            }));
+    }
+
+    // Dedicated non-blocking programmatic resize (Maximize/Restore/Snap) & focus worker
+    enum AgentAction {
+        Resize(u32, u32),
+        Focus,
+    }
+    let (agent_tx, agent_rx) = unbounded::<AgentAction>();
+    if let (Some(app_name), Some(ag)) = (opts.seamless_app.clone(), agent.clone()) {
+        let fb_act = Arc::clone(&fb);
+        let frame_tx_act = frame_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(first) = agent_rx.recv() {
+                if fb_act.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                    break;
+                }
+                let mut latest_resize: Option<(u32, u32)> = None;
+                let mut want_focus = false;
+                let mut handle_ev = |ev: AgentAction| match ev {
+                    AgentAction::Resize(w, h) => latest_resize = Some((w, h)),
+                    AgentAction::Focus => want_focus = true,
+                };
+                handle_ev(first);
+                while let Ok(more) = agent_rx.try_recv() {
+                    handle_ev(more);
+                }
+                if want_focus && !is_child_viewer {
+                    let _ = ag.focus_app(&app_name);
+                }
+                if let Some((rw, rh)) = latest_resize {
+                    if !is_child_viewer {
+                        if let Ok(Some(win)) = ag.resize_window(&app_name, rw, rh) {
+                            let mut g = fb_act.lock().unwrap_or_else(|e| e.into_inner());
+                            let fw = g.width;
+                            let fh = g.height;
+                            g.crop = Some(CropRect {
+                                x: (win.x.max(0) as u32).min(fw.saturating_sub(1)),
+                                y: (win.y.max(0) as u32).min(fh.saturating_sub(1)),
+                                w: win.w.max(120).min(fw),
+                                h: win.h.max(80).min(fh),
+                            });
+                            g.dirty = true;
+                            let _ = frame_tx_act.send(false);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Shared two-way Windows <-> macOS text clipboard state: (last_win_seq, last_mac_count, last_text)
+    let clip_sync: Arc<Mutex<(u32, i64, String)>> = Arc::new(Mutex::new((0, -1, String::new())));
+
+    // Background two-way Windows <-> macOS clipboard sync (text every 350ms + exported files every 3s)
+    if !is_child_viewer {
+        if let Some(ag_exp) = agent.clone() {
+            let fb_exp = Arc::clone(&fb);
+            let clip_bg = Arc::clone(&clip_sync);
+            std::thread::spawn(move || {
+                // Initial handshake: seed macOS clipboard if Windows has text, otherwise record baseline
+                let init_win_seq = windows_clipboard_seq();
+                if let Some(wtxt) = read_windows_clipboard_text() {
+                    if !wtxt.is_empty() {
+                        if let Ok(mc) = ag_exp.set_clipboard_text(&wtxt) {
+                            if let Ok(mut st) = clip_bg.lock() {
+                                *st = (init_win_seq, mc, wtxt);
+                            }
+                        }
+                    }
+                } else if let Ok((mc, mtxt)) = ag_exp.get_clipboard_text() {
+                    if let Ok(mut st) = clip_bg.lock() {
+                        *st = (init_win_seq, mc, mtxt);
+                    }
+                }
+
+                let mut last_file_poll = Instant::now() - Duration::from_secs(5);
+                while !fb_exp.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                    std::thread::sleep(Duration::from_millis(350));
+
+                    // 1. Windows -> macOS text change detection (lock-free sequence check)
+                    let cur_win_seq = windows_clipboard_seq();
+                    let (prev_win_seq, prev_mac_cnt, prev_txt) = clip_bg
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or((0, -1, String::new()));
+
+                    if cur_win_seq != prev_win_seq {
+                        if let Some(wtxt) = read_windows_clipboard_text() {
+                            if !wtxt.is_empty() && wtxt != prev_txt {
+                                if let Ok(new_mc) = ag_exp.set_clipboard_text(&wtxt) {
+                                    if let Ok(mut st) = clip_bg.lock() {
+                                        *st = (cur_win_seq, new_mc, wtxt);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Ok(mut st) = clip_bg.lock() {
+                            st.0 = cur_win_seq;
+                        }
+                    }
+
+                    // 2. macOS -> Windows text change detection
+                    if let Ok((mc, mtxt)) = ag_exp.get_clipboard_text() {
+                        if mc != prev_mac_cnt {
+                            if !mtxt.is_empty() && mtxt != prev_txt {
+                                if write_windows_clipboard_text(&mtxt) {
+                                    let new_seq = windows_clipboard_seq();
+                                    if let Ok(mut st) = clip_bg.lock() {
+                                        *st = (new_seq, mc, mtxt);
+                                    }
+                                }
+                            } else if let Ok(mut st) = clip_bg.lock() {
+                                st.1 = mc;
+                            }
+                        }
+                    }
+
+                    // 3. macOS -> Windows exported file clipboard (every 3s)
+                    if last_file_poll.elapsed() >= Duration::from_secs(3) {
+                        last_file_poll = Instant::now();
+                        if let Ok(files) = ag_exp.get_clipboard_files() {
+                            if !files.is_empty() {
+                                stage_macos_files_to_windows_clipboard(&files);
+                                if let Ok(mut st) = clip_bg.lock() {
+                                    st.0 = windows_clipboard_seq();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    // Floating Hover macOS Menu Bar Strip & Non-Activating Dropdown Popup Overlay Manager
+    struct OverlayWin {
+        hwnd: HWND,
+        surf: Option<DCompSurface>,
+        rect: (i32, i32, i32, i32),
+        visible: bool,
+    }
+    let create_overlay_hwnd = |x: i32, y: i32, w: i32, h: i32| -> Option<HWND> {
+        let mut ov_ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+        if use_dcomp {
+            ov_ex |= WS_EX_NOREDIRECTIONBITMAP;
+        }
+        let h = unsafe {
+            CreateWindowExW(
+                ov_ex,
+                &overlay_class,
+                &HSTRING::from("macOS Menu"),
+                WS_POPUP,
+                x,
+                y,
+                w.max(16),
+                h.max(16),
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .ok()?
+        };
+        unsafe {
+            let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &pref as *const _ as *const _,
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+            let border_none: u32 = 0xFFFFFFFE;
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_BORDER_COLOR,
+                &border_none as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+        Some(h)
+    };
+
+    let mut menubar_ov: Option<OverlayWin> = None;
+    let mut menubar_hover_until: Option<Instant> = None;
+    let mut menubar_edge_since: Option<Instant> = None;
+    let mut menubar_edge_last: Option<Instant> = None;
+    let mut popup_ovs: HashMap<u32, OverlayWin> = HashMap::new();
+    let mut overlay_scratch: Vec<u8> = Vec::new();
+    let mut last_overlay_tick = Instant::now() - Duration::from_millis(50);
+
+    let mut btn_mask: u8 = 0;
+    let mut window_shown = false;
+    let mut last_prog_size: (i32, i32) = (win_w, win_h);
+    let mut applying_snap = false;
+    let mut resize_cooldown_until: Option<Instant> = None;
+    // Ironclad top-bar deferred press shield (0 <= ry < 56):
+    // Holds LBUTTONDOWN on ANY HTCLIENT pixel in the macOS titlebar/toolbar until we know
+    // whether the user is clicking (< 4px) or dragging (>= 4px -> native Windows SC_MOVE 0xF012
+    // without macOS EVER receiving LBUTTONDOWN!).
+    // Fields: (start_cx, start_cy, guest_gx, guest_gy, in_url_text)
+    let mut pending_topbar_press: Option<(i32, i32, u16, u16, bool)> = None;
+    let mut url_bar_focused_at: Option<Instant> = None;
+
+    while !CLOSED_FLAG.load(Ordering::SeqCst) {
+        if fb.lock().unwrap_or_else(|e| e.into_inner()).closed {
+            break;
+        }
+
+        if NEEDS_FOCUS.swap(false, Ordering::Relaxed) {
+            let _ = agent_tx.send(AgentAction::Focus);
+        }
+
+        // Programmatic resizes (Maximize / Restore / Snap)
+        let pw = PROG_RESIZE_W.swap(0, Ordering::SeqCst);
+        let ph = PROG_RESIZE_H.swap(0, Ordering::SeqCst);
+        if !applying_snap && pw > 0 && ph > 0 && (pw != last_prog_size.0 || ph != last_prog_size.1) {
+            last_prog_size = (pw, ph);
+            resize_cooldown_until = Some(Instant::now() + Duration::from_millis(1200));
+            NEEDS_REPAINT.store(true, Ordering::Relaxed);
+            let _ = agent_tx.send(AgentAction::Resize(pw as u32, ph as u32));
+        }
+        applying_snap = false;
+
+        // Post-edge-resize sync (~180ms after WM_EXITSIZEMOVE):
+        // If HID edge-drag already resized macOS close to the user's target, keep it 1:1.
+        // If macOS didn't reach the target (e.g. fast drag or past screen edge), cleanly apply
+        // the user's requested size via the agent instead of fighting them and snapping back!
+        if is_seamless && unsafe { !IsZoomed(hwnd).as_bool() } {
+            let settle_info = {
+                let mut g = fb.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.in_size_move {
+                    if let Some(ended) = g.resize_ended_at {
+                        if ended.elapsed() >= Duration::from_millis(180) {
+                            g.resize_ended_at = None;
+                            let target = g.resize_target_win.take();
+                            let crop = g.crop.map(|c| (c.w as i32, c.h as i32));
+                            Some((target, crop, g.width as i32, (g.height.saturating_sub(g.menubar_h)) as i32))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((Some((tw, th)), Some((cw, ch)), max_w, max_h)) = settle_info {
+                let clamped_tw = tw.clamp(320, max_w);
+                let clamped_th = th.clamp(200, max_h);
+                if (cw - clamped_tw).abs() > 14 || (ch - clamped_th).abs() > 14 {
+                    if !is_child_viewer {
+                        last_prog_size = (clamped_tw, clamped_th);
+                        resize_cooldown_until = Some(Instant::now() + Duration::from_millis(1200));
+                        let _ = agent_tx.send(AgentAction::Resize(clamped_tw as u32, clamped_th as u32));
+                    } else {
+                        resize_cooldown_until = Some(Instant::now() + Duration::from_millis(600));
+                    }
+                }
+                // Only adjust Windows window if user dragged larger than the macOS guest display
+                if tw > max_w + 4 || th > max_h + 4 {
+                    applying_snap = true;
+                    last_prog_size = (clamped_tw, clamped_th);
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            clamped_tw,
+                            clamped_th,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                        )
+                    };
+                    NEEDS_REPAINT.store(true, Ordering::Relaxed);
+                }
+            } else if window_shown
+                && resize_cooldown_until
+                    .map(|t| Instant::now() >= t)
+                    .unwrap_or(true)
+            {
+                // Keep Windows HWND 1:1 locked to macOS's settled window size whenever macOS
+                // itself resizes/tiles the window (e.g. tiling Safari next to Web Inspector,
+                // or enforcing an app minimum size), avoiding transparent dead margins or clipping!
+                let sync_dims = {
+                    let g = fb.lock().unwrap_or_else(|e| e.into_inner());
+                    if !g.in_size_move
+                        && g.sizing_edge == 0
+                        && g.resize_ended_at.is_none()
+                        && g.stack_changed_at.elapsed() >= Duration::from_millis(350)
+                    {
+                        g.crop.map(|c| (c.w as i32, c.h as i32))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((cw, ch)) = sync_dims {
+                    let mut cr = RECT::default();
+                    let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+                    let cur_w = cr.right - cr.left;
+                    let cur_h = cr.bottom - cr.top;
+                    if (cur_w - cw).abs() > 4 || (cur_h - ch).abs() > 4 {
+                        applying_snap = true;
+                        last_prog_size = (cw, ch);
+                        let _ = unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                None,
+                                0,
+                                0,
+                                cw,
+                                ch,
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                            )
+                        };
+                        NEEDS_REPAINT.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        // Pump Win32 messages (both main HWND and overlay HWNDs!)
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                // Only intercept client input messages aimed at our MAIN app window;
+                // overlay HWNDs handle their own input inside `overlay_wnd_proc`!
+                if msg.hwnd == hwnd {
+                    match msg.message {
+                        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP
+                        | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP => {
+                            let cx = (msg.lParam.0 & 0xFFFF) as i16 as i32;
+                            let cy = ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+                            // Double-clicking empty titlebar caption toggles Windows maximize;
+                            // ALL other double-clicks (Finder folders, drives, files, text) MUST
+                            // forward straight to macOS as LBUTTONDOWN so double-clicking works on
+                            // the very first try!
+                            if msg.message == WM_LBUTTONDBLCLK && is_seamless {
+                                if let Some((_, _, rx, ry)) =
+                                    shared.map_client_point(hwnd, cx, cy, false)
+                                {
+                                    if shared.hit_caption(rx, ry) == HTCAPTION as i32 {
+                                        let cmd = if IsZoomed(hwnd).as_bool() {
+                                            SW_RESTORE
+                                        } else {
+                                            SW_MAXIMIZE
+                                        };
+                                        let _ = ShowWindow(hwnd, cmd);
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            let is_l_down =
+                                msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK;
+                            let is_r_down =
+                                msg.message == WM_RBUTTONDOWN || msg.message == WM_RBUTTONDBLCLK;
+
+                            // Layer 2: Ironclad Top-Bar Deferred-Click Shield (0 <= ry < 56) for
+                            // ALL seamless HTCLIENT pixels (URL bar border, icons, margins, etc.).
+                            // Guarantees macOS NEVER receives a titlebar drag from ANY pixel!
+                            if is_seamless {
+                                if let Some((gx, gy, rx, ry)) =
+                                    shared.map_client_point(hwnd, cx, cy, true)
+                                {
+                                    let crop_w = fb
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .crop
+                                        .map(|c| c.w as i32)
+                                        .unwrap_or(1200);
+                                    let in_url_text = (17..=36).contains(&ry)
+                                        && rx > (crop_w * 25 / 100)
+                                        && rx < (crop_w * 75 / 100);
+
+                                    if msg.message == WM_LBUTTONDOWN {
+                                        if ry < 56 {
+                                            let _ = SetCapture(hwnd);
+                                            pending_topbar_press =
+                                                Some((cx, cy, gx, gy, in_url_text));
+                                            continue;
+                                        } else {
+                                            pending_topbar_press = None;
+                                            url_bar_focused_at = None;
+                                        }
+                                    } else if msg.message == WM_MOUSEMOVE {
+                                        if (msg.wParam.0 & 0x0001) == 0 && pending_topbar_press.is_some() {
+                                            pending_topbar_press = None;
+                                            let _ = ReleaseCapture();
+                                        }
+                                        if let Some((sx, sy, sgx, sgy, started_in_url)) =
+                                            pending_topbar_press
+                                        {
+                                            let dx = (cx - sx).abs();
+                                            let dy = (cy - sy).abs();
+                                            let url_was_focused = url_bar_focused_at
+                                                .map(|t| t.elapsed() < Duration::from_secs(30))
+                                                .unwrap_or(false);
+                                            if started_in_url
+                                                && url_was_focused
+                                                && dx >= 5
+                                                && dy <= 4
+                                            {
+                                                // Pure horizontal text highlight inside focused URL bar
+                                                pending_topbar_press = None;
+                                                btn_mask |= 1;
+                                                shared.send_ptr(btn_mask, sgx, sgy);
+                                                shared.send_ptr(btn_mask, gx, gy);
+                                                continue;
+                                            } else if dx >= 4 || dy >= 4 {
+                                                // Window drag: macOS NEVER received LBUTTONDOWN ->
+                                                // start native Windows move (SC_MOVE | HTCAPTION = 0xF012)
+                                                pending_topbar_press = None;
+                                                let _ = ReleaseCapture();
+                                                if IsZoomed(hwnd).as_bool() {
+                                                    let mut cur = POINT::default();
+                                                    let _ = GetCursorPos(&mut cur);
+                                                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                                                    let mut wr = RECT::default();
+                                                    let _ = GetWindowRect(hwnd, &mut wr);
+                                                    let rw = (wr.right - wr.left).max(320);
+                                                    let _ = SetWindowPos(
+                                                        hwnd,
+                                                        None,
+                                                        cur.x - rw / 2,
+                                                        (cur.y - 18).max(0),
+                                                        0,
+                                                        0,
+                                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                                    );
+                                                }
+                                                let _ = SendMessageW(
+                                                    hwnd,
+                                                    WM_SYSCOMMAND,
+                                                    Some(WPARAM(0xF012)),
+                                                    Some(LPARAM(0)),
+                                                );
+                                                continue;
+                                            } else {
+                                                // Still inside 4px click deadzone: hold
+                                                continue;
+                                            }
+                                        }
+                                    } else if msg.message == WM_LBUTTONUP {
+                                        if let Some((_, _, sgx, sgy, was_url)) =
+                                            pending_topbar_press.take()
+                                        {
+                                            let _ = ReleaseCapture();
+                                            if was_url {
+                                                url_bar_focused_at = Some(Instant::now());
+                                            }
+                                            shared.send_ptr(btn_mask | 1, sgx, sgy);
+                                            shared.send_ptr(btn_mask & !1, sgx, sgy);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if is_l_down || is_r_down {
+                                let _ = SetCapture(hwnd);
+                            } else if msg.message == WM_LBUTTONUP || msg.message == WM_RBUTTONUP {
+                                let next_mask = if msg.message == WM_LBUTTONUP {
+                                    btn_mask & !1
+                                } else {
+                                    btn_mask & !4
+                                };
+                                if next_mask == 0 {
+                                    let _ = ReleaseCapture();
+                                }
+                            }
+
+                            if is_l_down {
+                                btn_mask |= 1;
+                            } else if msg.message == WM_LBUTTONUP {
+                                btn_mask &= !1;
+                            } else if is_r_down {
+                                btn_mask |= 4;
+                            } else if msg.message == WM_RBUTTONUP {
+                                btn_mask &= !4;
+                            }
+
+                            // Native macOS -> Windows Drag-Out (OLE DoDragDrop):
+                            // When dragging with Left Mouse Button held past the edge of the Orchard
+                            // window onto the Windows desktop/Explorer, pull the dragged file(s) from
+                            // macOS's drag pasteboard and hand straight into Win32 DoDragDrop!
+                            if msg.message == WM_MOUSEMOVE && (btn_mask & 1) != 0 {
+                                let mut cr = RECT::default();
+                                let _ = GetClientRect(hwnd, &mut cr);
+                                let cw = cr.right - cr.left;
+                                let ch = cr.bottom - cr.top;
+                                if cx < -6 || cy < -6 || cx > cw + 6 || cy > ch + 6 {
+                                    if let Some(ag) = &agent {
+                                        if let Ok(win_files) = ag.export_drag_files() {
+                                            if !win_files.is_empty() {
+                                                let _ = ReleaseCapture();
+                                                btn_mask &= !1;
+                                                // Cleanly cancel the macOS drag ghost (Escape + mouse-up)
+                                                let _ = input_tx.send(InputEv::Key {
+                                                    down: true,
+                                                    keysym: 0xFF1B,
+                                                });
+                                                let _ = input_tx.send(InputEv::Key {
+                                                    down: false,
+                                                    keysym: 0xFF1B,
+                                                });
+                                                if let Some((gx, gy, _, _)) =
+                                                    shared.map_client_point(hwnd, cx, cy, is_seamless)
+                                                {
+                                                    shared.send_ptr(0, gx, gy);
+                                                }
+                                                // Hand off directly into native Windows Explorer drag-and-drop!
+                                                let _ = crate::ole_drag::start_windows_file_drag(
+                                                    &win_files,
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some((gx, gy, _, _)) =
+                                shared.map_client_point(hwnd, cx, cy, is_seamless)
+                            {
+                                shared.send_ptr(btn_mask, gx, gy);
+                            }
+                        }
+                        WM_MOUSEWHEEL => {
+                            let delta = ((msg.wParam.0 >> 16) & 0xFFFF) as i16;
+                            let wheel_bit = if delta > 0 { 8u8 } else { 16u8 };
+                            let mut pt = POINT {
+                                x: (msg.lParam.0 & 0xFFFF) as i16 as i32,
+                                y: ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32,
+                            };
+                            let _ = ScreenToClient(hwnd, &mut pt);
+                            if let Some((gx, gy, _, _)) =
+                                shared.map_client_point(hwnd, pt.x, pt.y, is_seamless)
+                            {
+                                let _ = input_tx.send(InputEv::Pointer {
+                                    mask: btn_mask | wheel_bit,
+                                    x: gx,
+                                    y: gy,
+                                });
+                                let _ = input_tx.send(InputEv::Pointer {
+                                    mask: btn_mask,
+                                    x: gx,
+                                    y: gy,
+                                });
+                            }
+                        }
+                        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                            let down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
+                            let vk = msg.wParam.0 as u32;
+                            let is_repeat = down && ((msg.lParam.0 & (1 << 30)) != 0);
+
+                            if vk == VK_CONTROL.0 as u32 && (msg.lParam.0 & (1 << 24)) == 0 {
+                                let mut next = MSG::default();
+                                if PeekMessageW(
+                                    &mut next,
+                                    Some(hwnd),
+                                    WM_KEYFIRST,
+                                    WM_KEYLAST,
+                                    PM_NOREMOVE,
+                                )
+                                .as_bool()
+                                    && next.wParam.0 as u32 == VK_MENU.0 as u32
+                                    && (next.lParam.0 & (1 << 24)) != 0
+                                    && next.time == GetMessageTime() as u32
+                                {
+                                    continue;
+                                }
+                            }
+
+                            let ctrl_down =
+                                (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                            let shift_down =
+                                (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+
+                            let alt_down = (msg.lParam.0 & (1 << 29)) != 0;
+                            // F11 or Alt+Enter toggles host fullscreen/maximized mode (WSM parity).
+                            if vk == 0x7A || (vk == 0x0D && alt_down) {
+                                if down && !is_repeat {
+                                    let cmd = if IsZoomed(hwnd).as_bool() {
+                                        SW_RESTORE
+                                    } else {
+                                        SW_MAXIMIZE
+                                    };
+                                    let _ = ShowWindow(hwnd, cmd);
+                                }
+                                continue;
+                            }
+                            // Esc exits host fullscreen/maximized mode when zoomed (WSM parity).
+                            if vk == 0x1B && IsZoomed(hwnd).as_bool() {
+                                if down && !is_repeat {
+                                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                                }
+                                continue;
+                            }
+                            if vk == 0x7B || (ctrl_down && shift_down && vk == b'I' as u32) {
+                                if down && !is_repeat {
+                                    send_macos_chord(&input_tx, &[0xFFEB, 0xFFE9, b'i' as u32]);
+                                }
+                                continue;
+                            }
+                            if vk == 0x74 {
+                                if down && !is_repeat {
+                                    send_macos_chord(&input_tx, &[0xFFEB, b'r' as u32]);
+                                }
+                                continue;
+                            }
+                            if ctrl_down && (b'A' as u32..=b'Z' as u32).contains(&vk) {
+                                if down && !is_repeat {
+                                    let lower = (vk as u8).to_ascii_lowercase() as u32;
+                                    // Instant pre-paste sync on Ctrl+V so Windows clipboard is ALWAYS
+                                    // inside macOS NSPasteboard BEFORE Cmd+V arrives!
+                                    if lower == b'v' as u32 {
+                                        if let Some(ag) = &agent {
+                                            let seq = windows_clipboard_seq();
+                                            if let Some(wtxt) = read_windows_clipboard_text() {
+                                                let need_push = clip_sync
+                                                    .lock()
+                                                    .map(|g| g.0 != seq || g.2 != wtxt)
+                                                    .unwrap_or(true);
+                                                if need_push && !wtxt.is_empty() {
+                                                    if let Ok(new_mc) = ag.set_clipboard_text(&wtxt) {
+                                                        if let Ok(mut st) = clip_sync.lock() {
+                                                            *st = (seq, new_mc, wtxt);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if shift_down {
+                                        send_macos_chord(&input_tx, &[0xFFEB, 0xFFE1, lower]);
+                                    } else {
+                                        send_macos_chord(&input_tx, &[0xFFEB, lower]);
+                                    }
+
+                                    // Instant post-copy sync on Ctrl+C / Ctrl+X so macOS clipboard
+                                    // lands in Windows clipboard within ~90ms!
+                                    if lower == b'c' as u32 || lower == b'x' as u32 {
+                                        if let Some(ag_c) = agent.clone() {
+                                            let clip_c = Arc::clone(&clip_sync);
+                                            std::thread::spawn(move || {
+                                                for delay_ms in [90u64, 180u64] {
+                                                    std::thread::sleep(Duration::from_millis(delay_ms));
+                                                    if let Ok((mc, mtxt)) = ag_c.get_clipboard_text() {
+                                                        let changed = clip_c
+                                                            .lock()
+                                                            .map(|g| g.1 != mc && !mtxt.is_empty() && g.2 != mtxt)
+                                                            .unwrap_or(false);
+                                                        if changed {
+                                                            if write_windows_clipboard_text(&mtxt) {
+                                                                let new_seq = windows_clipboard_seq();
+                                                                if let Ok(mut st) = clip_c.lock() {
+                                                                    *st = (new_seq, mc, mtxt);
+                                                                }
+                                                            }
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+
+                            if let Some(ks) = vk_to_x11_keysym(vk) {
+                                if is_repeat
+                                    && shared
+                                        .held_keys
+                                        .lock()
+                                        .map(|hk| hk.contains(&ks))
+                                        .unwrap_or(false)
+                                {
+                                    continue;
+                                }
+                                shared.send_key(down, ks);
+                            }
+                        }
+                        WM_CHAR => {
+                            let ch = msg.wParam.0 as u32;
+                            if (0x20..=0x7E).contains(&ch) {
+                                let _ = input_tx.send(InputEv::Key {
+                                    down: true,
+                                    keysym: ch,
+                                });
+                                let _ = input_tx.send(InputEv::Key {
+                                    down: false,
+                                    keysym: ch,
+                                });
+                            }
+                        }
+                        WM_DROPFILES => {
+                            let hdrop = HDROP(msg.wParam.0 as *mut _);
+                            let count = DragQueryFileW(hdrop, u32::MAX, None);
+                            let mut dropped = Vec::new();
+                            for i in 0..count {
+                                let len = DragQueryFileW(hdrop, i, None);
+                                if len > 0 {
+                                    let mut buf = vec![0u16; (len + 1) as usize];
+                                    DragQueryFileW(hdrop, i, Some(&mut buf));
+                                    let path = String::from_utf16_lossy(&buf[..len as usize]);
+                                    dropped.push(path);
+                                }
+                            }
+                            DragFinish(hdrop);
+                            if !dropped.is_empty() {
+                                let app_clone = opts.seamless_app.clone();
+                                let ag_clone = agent.clone();
+                                std::thread::spawn(move || {
+                                    handle_host_to_macos_drop(
+                                        &dropped,
+                                        app_clone.as_deref(),
+                                        ag_clone.as_ref(),
+                                    );
+                                });
+                            }
+                        }
+                        WM_KILLFOCUS | WM_CAPTURECHANGED => {
+                            pending_topbar_press = None;
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        // Present main window via D3D11/DirectComposition (or GDI fallback)
+        let force_repaint = NEEDS_REPAINT.swap(false, Ordering::Relaxed);
+        let blitted = if let Ok(mut p) = main_presenter.lock() {
+            let MainPresenter {
+                dev,
+                main_surf,
+                scratch,
+            } = &mut *p;
+            blit_viewer_frame(hwnd, &shared, dev.as_ref(), main_surf, scratch, force_repaint)
+        } else {
+            false
+        };
+        if blitted && !window_shown {
+            window_shown = true;
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            // Clear any startup WM_SIZE so launching an app NEVER triggers an odd initial resize!
+            PROG_RESIZE_W.store(0, Ordering::SeqCst);
+            PROG_RESIZE_H.store(0, Ordering::SeqCst);
+            let mut cr = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+            last_prog_size = ((cr.right - cr.left).max(1), (cr.bottom - cr.top).max(1));
+            WINDOW_SHOWN_FLAG.store(true, Ordering::SeqCst);
+        }
+
+        // Update Floating Hover macOS Menu Bar Strip & Non-Activating Dropdown Menu Popups (~30 Hz)
+        if is_seamless
+            && !is_child_viewer
+            && window_shown
+            && last_overlay_tick.elapsed() >= Duration::from_millis(32)
+        {
+            last_overlay_tick = Instant::now();
+            let (mb_x0, mb_x1, mb_h, popups, crop_opt, dragging_win) = {
+                let mut g = fb.lock().unwrap_or_else(|e| e.into_inner());
+                g.menubar_dirty = false;
+                (
+                    g.menubar_x0,
+                    g.menubar_x1,
+                    g.menubar_h,
+                    g.active_popups.clone(),
+                    g.crop,
+                    g.in_size_move,
+                )
+            };
+
+            // Hide floating menu bar immediately while the user is moving or resizing the window
+            if dragging_win {
+                if let Some(ov) = menubar_ov.as_mut() {
+                    if ov.visible {
+                        unsafe {
+                            let _ = ShowWindow(ov.hwnd, SW_HIDE);
+                        }
+                        ov.visible = false;
+                    }
+                }
+                menubar_hover_until = None;
+                continue;
+            }
+
+            let is_fg = unsafe { GetForegroundWindow() == hwnd };
+            let visible_and_open =
+                unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+            let mut wr = RECT::default();
+            let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+            let mut cur = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cur) };
+            let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = unsafe { GetMonitorInfoW(mon, &mut mi) };
+            let work = mi.rcWork;
+
+            let bar_h = mb_h.clamp(18, 44) as i32;
+            let bar_w = (mb_x1.saturating_sub(mb_x0) as i32)
+                .clamp(120, (wr.right - wr.left).max(120));
+            let room_above = wr.top - work.top >= bar_h;
+            let strip_left = wr.left;
+            let strip_top = if room_above { wr.top - bar_h } else { work.top };
+            let strip_right = strip_left + bar_w;
+            let strip_bottom = strip_top + bar_h;
+            let menubar_strip_pos = (strip_left, strip_top);
+
+            let shown_now = menubar_ov.as_ref().map(|o| o.visible).unwrap_or(false);
+            let mut over_space = visible_and_open
+                && (is_fg || shown_now)
+                && cur.x >= wr.left
+                && cur.x < wr.right
+                && if room_above {
+                    cur.y >= strip_top && cur.y < wr.top
+                } else {
+                    cur.y >= work.top && cur.y <= work.top + 1
+                };
+
+            // When maximized (no room above), require a 450ms top-edge dwell so moving quickly
+            // to Safari tabs or the URL bar never accidentally drops the menu bar over them!
+            if !room_above && over_space && !shown_now {
+                let now = Instant::now();
+                if menubar_edge_since.is_none()
+                    || menubar_edge_last
+                        .map(|t| now.duration_since(t) > Duration::from_millis(200))
+                        .unwrap_or(true)
+                {
+                    menubar_edge_since = Some(now);
+                }
+                menubar_edge_last = Some(now);
+                over_space = menubar_edge_since
+                    .map(|t| now.duration_since(t) >= Duration::from_millis(450))
+                    .unwrap_or(false);
+            } else if !over_space {
+                menubar_edge_since = None;
+            }
+
+            let over_bar = shown_now
+                && cur.x >= strip_left
+                && cur.x < strip_right
+                && cur.y >= strip_top
+                && cur.y < strip_bottom;
+            let has_mb_dropdown = popups.iter().any(|p| p.menubar_child);
+            let recent_click = shared
+                .menubar_click_at
+                .lock()
+                .ok()
+                .and_then(|t| *t)
+                .map(|t| t.elapsed() < Duration::from_millis(650))
+                .unwrap_or(false);
+
+            let now = Instant::now();
+            if over_space || over_bar || has_mb_dropdown || recent_click {
+                menubar_hover_until = Some(now + Duration::from_millis(250));
+            }
+            let want_bar = visible_and_open
+                && menubar_hover_until.map(|u| now <= u).unwrap_or(false);
+
+            if want_bar {
+                if menubar_ov.is_none() {
+                    if let Some(h) = create_overlay_hwnd(strip_left, strip_top, bar_w, bar_h) {
+                        menubar_ov = Some(OverlayWin {
+                            hwnd: h,
+                            surf: None,
+                            rect: (strip_left, strip_top, bar_w, bar_h),
+                            visible: false,
+                        });
+                    }
+                }
+                if let Some(ov) = menubar_ov.as_mut() {
+                    let target_rect = (strip_left, strip_top, bar_w, bar_h);
+                    if ov.rect != target_rect || !ov.visible {
+                        ov.rect = target_rect;
+                        unsafe {
+                            let _ = SetWindowPos(
+                                ov.hwnd,
+                                Some(HWND_TOPMOST),
+                                strip_left,
+                                strip_top,
+                                bar_w,
+                                bar_h,
+                                SWP_NOACTIVATE,
+                            );
+                            if !ov.visible {
+                                let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
+                                ov.visible = true;
+                            }
+                        }
+                    }
+                    if let Ok(mut map) = shared.overlay_origins.lock() {
+                        map.insert(ov.hwnd.0 as isize, (mb_x0 as i32, 0, true));
+                    }
+                    if let Ok(p) = main_presenter.lock() {
+                        present_overlay_crop(
+                            ov.hwnd,
+                            p.dev.as_ref(),
+                            &mut ov.surf,
+                            &fb,
+                            mb_x0,
+                            0,
+                            bar_w as u32,
+                            bar_h as u32,
+                            8.0,
+                            &mut overlay_scratch,
+                        );
+                    }
+                }
+            } else if let Some(ov) = menubar_ov.as_mut() {
+                if ov.visible {
+                    unsafe {
+                        let _ = ShowWindow(ov.hwnd, SW_HIDE);
+                    }
+                    ov.visible = false;
+                }
+            }
+
+            // Reconcile non-activating dropdown / context menu popups (layer >= 20)
+            let alive_popup_ids: HashSet<u32> = popups.iter().map(|p| p.id).collect();
+            let dead_ids: Vec<u32> = popup_ovs
+                .keys()
+                .filter(|id| !alive_popup_ids.contains(id))
+                .copied()
+                .collect();
+            for id in dead_ids {
+                if let Some(ov) = popup_ovs.remove(&id) {
+                    if let Ok(mut map) = shared.overlay_origins.lock() {
+                        map.remove(&(ov.hwnd.0 as isize));
+                    }
+                    unsafe {
+                        let _ = DestroyWindow(ov.hwnd);
+                    }
+                }
+            }
+
+            if visible_and_open && is_fg {
+                for pop in &popups {
+                    let (px, py) = if pop.menubar_child {
+                        (
+                            menubar_strip_pos.0 + (pop.x - mb_x0 as i32),
+                            menubar_strip_pos.1 + pop.y,
+                        )
+                    } else if let Some(c) = crop_opt {
+                        (wr.left + (pop.x - c.x as i32), wr.top + (pop.y - c.y as i32))
+                    } else {
+                        (pop.x, pop.y)
+                    };
+                    let pw_i = pop.w as i32;
+                    let ph_i = pop.h as i32;
+                    let entry = popup_ovs.entry(pop.id).or_insert_with(|| {
+                        let h = create_overlay_hwnd(px, py, pw_i, ph_i).unwrap_or_default();
+                        OverlayWin {
+                            hwnd: h,
+                            surf: None,
+                            rect: (px, py, pw_i, ph_i),
+                            visible: false,
+                        }
+                    });
+                    if entry.hwnd.0.is_null() {
+                        continue;
+                    }
+                    let target_rect = (px, py, pw_i, ph_i);
+                    if entry.rect != target_rect || !entry.visible {
+                        entry.rect = target_rect;
+                        unsafe {
+                            let _ = SetWindowPos(
+                                entry.hwnd,
+                                Some(HWND_TOPMOST),
+                                px,
+                                py,
+                                pw_i,
+                                ph_i,
+                                SWP_NOACTIVATE,
+                            );
+                            if !entry.visible {
+                                let _ = ShowWindow(entry.hwnd, SW_SHOWNOACTIVATE);
+                                entry.visible = true;
+                            }
+                        }
+                    }
+                    if let Ok(mut map) = shared.overlay_origins.lock() {
+                        map.insert(entry.hwnd.0 as isize, (pop.x, pop.y, false));
+                    }
+                    if let Ok(p) = main_presenter.lock() {
+                        present_overlay_crop(
+                            entry.hwnd,
+                            p.dev.as_ref(),
+                            &mut entry.surf,
+                            &fb,
+                            pop.x.max(0) as u32,
+                            pop.y.max(0) as u32,
+                            pop.w,
+                            pop.h,
+                            8.0,
+                            &mut overlay_scratch,
+                        );
+                    }
+                }
+            } else {
+                // Hide owned popups/overlays when the parent app window is minimized or in the
+                // background so they never float over unrelated Windows apps; clicking back on
+                // the parent app window immediately brings the overlay dialog back on top!
+                for ov in popup_ovs.values_mut() {
+                    if ov.visible {
+                        unsafe {
+                            let _ = ShowWindow(ov.hwnd, SW_HIDE);
+                        }
+                        ov.visible = false;
+                    }
+                }
+            }
+        }
+
+        if !blitted {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // Clean up floating menu bar & popup overlay windows immediately
+    if let Some(ov) = menubar_ov.take() {
+        unsafe {
+            let _ = DestroyWindow(ov.hwnd);
+        }
+    }
+    for (_, ov) in popup_ovs.drain() {
+        unsafe {
+            let _ = DestroyWindow(ov.hwnd);
+        }
+    }
+
+    let _ = unsafe { KillTimer(Some(hwnd), 1) };
+    shared.flush_held_inputs();
+    *MODAL_PAINT_FN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ACTIVE_VIEWER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+    // Terminate spawned child viewer windows IMMEDIATELY before closing macOS windows
+    if !is_child_viewer {
+        if let Ok(mut procs) = child_procs.lock() {
+            for mut p in procs.drain(..) {
+                let _ = p.kill();
+                let _ = p.wait();
+            }
+        }
+    }
+
+    if is_child_viewer {
+        let crop_opt = fb.lock().unwrap_or_else(|e| e.into_inner()).crop;
+        if let Some(c) = crop_opt {
+            // Click this specific child window's macOS red close button (x+14, y+14) so closing
+            // one Web Inspector never closes an unrelated Safari tab or another Inspector!
+            let close_x = (c.x + 14) as u16;
+            let close_y = (c.y + 14) as u16;
+            let _ = input_tx.send(InputEv::Pointer {
+                mask: 0,
+                x: close_x,
+                y: close_y,
+            });
+            let _ = input_tx.send(InputEv::DelayMs(35));
+            let _ = input_tx.send(InputEv::Pointer {
+                mask: 1,
+                x: close_x,
+                y: close_y,
+            });
+            let _ = input_tx.send(InputEv::DelayMs(20));
+            let _ = input_tx.send(InputEv::Pointer {
+                mask: 0,
+                x: close_x,
+                y: close_y,
+            });
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    } else if let (Some(app_name), Some(ag)) = (&opts.seamless_app, &agent) {
+        let _ = ag.close_app(app_name);
+    }
+
+    fb.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn handle_host_to_macos_drop(
+    win_paths: &[String],
+    target_app: Option<&str>,
+    agent: Option<&crate::agent_client::AgentClient>,
+) {
+    let drop_dir = wsm_core::default_data_dir().join("drops").join("to-macos");
+    let _ = std::fs::create_dir_all(&drop_dir);
+    let mut guest_paths = Vec::new();
+    for p in win_paths {
+        let src = std::path::Path::new(p);
+        if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
+            let dst = drop_dir.join(name);
+            let _ = std::fs::copy(src, &dst);
+            guest_paths.push(name.to_string());
+        }
+    }
+    if let Some(ag) = agent {
+        let _ = ag.drop_files(target_app, &guest_paths);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "winmm")]
+unsafe extern "system" {
+    #[link_name = "timeBeginPeriod"]
+    fn winmm_time_begin_period(u_period: u32) -> u32;
+    #[link_name = "timeEndPeriod"]
+    fn winmm_time_end_period(u_period: u32) -> u32;
+}
+
+/// Retry OpenClipboard up to 40x25ms (1s) so Windows Clipboard History or another app
+/// briefly holding the clipboard never drops copy/paste events (WSM issue #163 parity).
+#[cfg(target_os = "windows")]
+unsafe fn open_clipboard_retry() -> bool {
+    use windows::Win32::System::DataExchange::OpenClipboard;
+    for _ in 0..40 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn windows_clipboard_seq() -> u32 {
+    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    unsafe {
+        if !open_clipboard_retry() {
+            return None;
+        }
+        let result = (|| {
+            // CF_UNICODETEXT = 13
+            let handle = GetClipboardData(13).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 4 * 1024 * 1024 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hglobal);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn write_windows_clipboard_text(text: &str) -> bool {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = wide.len() * 2;
+    unsafe {
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            return false;
+        };
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        if open_clipboard_retry() {
+            let _ = EmptyClipboard();
+            let ok = SetClipboardData(13, Some(windows::Win32::Foundation::HANDLE(hmem.0))).is_ok();
+            let _ = CloseClipboard();
+            return ok;
+        }
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn stage_macos_files_to_windows_clipboard(win_paths: &[String]) {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    let mut wide: Vec<u16> = Vec::new();
+    for p in win_paths {
+        if std::path::Path::new(p).exists() {
+            wide.extend(p.encode_utf16());
+            wide.push(0);
+        }
+    }
+    if wide.is_empty() {
+        return;
+    }
+    wide.push(0);
+
+    let header_size = 20usize;
+    let total = header_size + wide.len() * 2;
+    unsafe {
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total) else {
+            return;
+        };
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            return;
+        }
+        std::ptr::write_bytes(ptr, 0, total);
+        std::ptr::copy_nonoverlapping((header_size as u32).to_le_bytes().as_ptr(), ptr, 4);
+        std::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), ptr.add(16), 4);
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr() as *const u8,
+            ptr.add(header_size),
+            wide.len() * 2,
+        );
+        let _ = GlobalUnlock(hmem);
+
+        if open_clipboard_retry() {
+            let _ = EmptyClipboard();
+            let _ = SetClipboardData(15, Some(windows::Win32::Foundation::HANDLE(hmem.0)));
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
+    println!(
+        "Connect any VNC/RFB client to {} (native Win32 viewer is Windows-only).",
+        opts.vnc_addr
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn write_ptr(stream: &mut std::net::TcpStream, mask: u8, x: u16, y: u16) -> std::io::Result<()> {
+    let mut pkt = [0u8; 6];
+    pkt[0] = 5;
+    pkt[1] = mask;
+    pkt[2..4].copy_from_slice(&x.to_be_bytes());
+    pkt[4..6].copy_from_slice(&y.to_be_bytes());
+    std::io::Write::write_all(stream, &pkt)
+}
+
+#[cfg(target_os = "windows")]
+fn build_fb_update_req(incremental: bool, x: u16, y: u16, w: u16, h: u16) -> [u8; 10] {
+    let mut b = [0u8; 10];
+    b[0] = 3;
+    b[1] = if incremental { 1 } else { 0 };
+    b[2..4].copy_from_slice(&x.to_be_bytes());
+    b[4..6].copy_from_slice(&y.to_be_bytes());
+    b[6..8].copy_from_slice(&w.to_be_bytes());
+    b[8..10].copy_from_slice(&h.to_be_bytes());
+    b
+}
+
+#[cfg(target_os = "windows")]
+fn vk_to_x11_keysym(vk: u32) -> Option<u32> {
+    Some(match vk {
+        0x08 => 0xFF08, // BackSpace
+        0x09 => 0xFF09, // Tab
+        0x0D => 0xFF0D, // Return
+        0x1B => 0xFF1B, // Escape
+        0x21 => 0xFF55, // PageUp
+        0x22 => 0xFF56, // PageDown
+        0x23 => 0xFF57, // End
+        0x24 => 0xFF50, // Home
+        0x25 => 0xFF51, // Left
+        0x26 => 0xFF52, // Up
+        0x27 => 0xFF53, // Right
+        0x28 => 0xFF54, // Down
+        0x2E => 0xFFFF, // Delete
+        0x10 => 0xFFE1, // Shift
+        0x11 => 0xFFE3, // Control
+        0x12 => 0xFFE9, // Alt
+        0x5B => 0xFFEB, // Super/Cmd
+        0x70..=0x7B => 0xFFBE + (vk - 0x70), // F1..F12
+        _ => return None,
+    })
+}
+
+/// How a same-app secondary macOS window should be presented on the host desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildWindowRole {
+    /// Attached modal sheet/alert contained inside the parent window bounds:
+    /// keep rendered in-place inside the parent window (no occlusion cover, no separate window,
+    /// no auto-tiling) so clicking the parent keeps the dialog visible and focused naturally.
+    InPlaceModal,
+    /// Attached modal sheet/alert sitting above/centered over a smaller parent window and
+    /// extending past one or more edges: render as an owned non-burying overlay anchored to
+    /// the parent window so it stays on top of the parent and is never clipped or tiled away.
+    OwnedOverlayModal,
+    /// Independent secondary window (e.g. Safari Web Inspector, 2nd browser or IDE window):
+    /// spawn as its own host window and auto-tile non-overlapping.
+    DetachedWindow,
+}
+
+/// Pick the primary window index for `app_lower` from a front-to-back `normal_wins` slice.
+/// Prefers the largest non-inspector window so a front-most modal alert or sheet (index 0)
+/// is never mistaken for the main app window.
+pub(crate) fn select_primary_window_index(
+    normal_wins: &[&crate::agent_client::GuestWindowInfo],
+    app_lower: &str,
+) -> Option<usize> {
+    let mut best: Option<(usize, u64)> = None;
+    for (idx, w) in normal_wins.iter().enumerate() {
+        if !w.owner.eq_ignore_ascii_case(app_lower) {
+            continue;
+        }
+        let title_l = w.title.to_ascii_lowercase();
+        if title_l.contains("web inspector") || title_l.contains("inspector") {
+            continue;
+        }
+        let area = (w.w as u64) * (w.h as u64);
+        if best.map(|(_, ba)| area > ba).unwrap_or(true) {
+            best = Some((idx, area));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// Classify a same-app secondary window relative to its primary `parent` window.
+pub(crate) fn classify_same_app_child(
+    child: &crate::agent_client::GuestWindowInfo,
+    parent: &crate::agent_client::GuestWindowInfo,
+    child_above_parent: bool,
+) -> ChildWindowRole {
+    let title_l = child.title.to_ascii_lowercase();
+    if title_l.contains("web inspector")
+        || title_l.contains("inspector")
+        || title_l.contains("developer tools")
+    {
+        return ChildWindowRole::DetachedWindow;
+    }
+
+    let cx0 = child.x;
+    let cy0 = child.y;
+    let cx1 = child.x + child.w as i32;
+    let cy1 = child.y + child.h as i32;
+    let px0 = parent.x;
+    let py0 = parent.y;
+    let px1 = parent.x + parent.w as i32;
+    let py1 = parent.y + parent.h as i32;
+
+    let fully_inside_parent = cx0 >= px0 && cy0 >= py0 && cx1 <= px1 && cy1 <= py1;
+    let ov_w = (cx1.min(px1) - cx0.max(px0)).max(0) as u64;
+    let ov_h = (cy1.min(py1) - cy0.max(py0)).max(0) as u64;
+    let overlap_area = ov_w * ov_h;
+    let child_area = (child.w as u64) * (child.h as u64);
+    let parent_area = ((parent.w as u64) * (parent.h as u64)).max(1);
+
+    // 1. Small alerts / popovers (e.g. App Store 260x248 alert, Xcodes 260x232 alert)
+    if child.w < 320 || child.h < 240 {
+        if fully_inside_parent {
+            return ChildWindowRole::InPlaceModal;
+        }
+        if overlap_area > 0 || child_above_parent {
+            return ChildWindowRole::OwnedOverlayModal;
+        }
+        return ChildWindowRole::DetachedWindow;
+    }
+
+    // 2. Standard macOS modal sheets and dialogs (e.g. App Store "Stay up to date with
+    // notifications", Sign In sheets, Open/Save dialogs) sitting above the parent window.
+    if child_above_parent && child.w <= 760 && child.h <= 640 {
+        let smaller_than_parent =
+            child.w + 40 <= parent.w && child.h + 40 <= parent.h && child_area * 100 < parent_area * 70;
+        let nearly_inside_parent =
+            cx0 >= px0 - 20 && cy0 >= py0 - 20 && cx1 <= px1 + 20 && cy1 <= py1 + 20;
+
+        if smaller_than_parent && fully_inside_parent {
+            return ChildWindowRole::InPlaceModal;
+        }
+        if smaller_than_parent && nearly_inside_parent {
+            return ChildWindowRole::OwnedOverlayModal;
+        }
+
+        // Oversized modal sheet centered over a compact parent window (e.g. 540x380 modal
+        // centered over a resized 500x400 App Store window)
+        let child_cx = (cx0 + cx1) / 2;
+        let child_cy = (cy0 + cy1) / 2;
+        let parent_cx = (px0 + px1) / 2;
+        let parent_cy = (py0 + py1) / 2;
+        let min_area = child_area.min(parent_area).max(1);
+        if (child_cx - parent_cx).abs() <= 72
+            && (child_cy - parent_cy).abs() <= 96
+            && overlap_area * 100 >= min_area * 55
+        {
+            return ChildWindowRole::OwnedOverlayModal;
+        }
+    }
+
+    ChildWindowRole::DetachedWindow
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChildWindowRole, classify_same_app_child, select_primary_window_index};
+    use crate::agent_client::GuestWindowInfo;
+
+    fn mk(id: u32, owner: &str, title: &str, x: i32, y: i32, w: u32, h: u32, layer: i32) -> GuestWindowInfo {
+        GuestWindowInfo {
+            id,
+            owner: owner.to_string(),
+            title: title.to_string(),
+            x,
+            y,
+            w,
+            h,
+            layer,
+        }
+    }
+
+    #[test]
+    fn app_store_notifications_dialog_renders_in_place_inside_parent() {
+        let store = mk(52, "App Store", "App Store", 370, 108, 1180, 724, 0);
+        // "Stay up to date with notifications" modal dialog centered inside App Store
+        let notif_dialog = mk(62, "App Store", "", 730, 300, 460, 340, 0);
+        assert_eq!(
+            classify_same_app_child(&notif_dialog, &store, true),
+            ChildWindowRole::InPlaceModal
+        );
+    }
+
+    #[test]
+    fn app_store_small_alert_renders_in_place_and_primary_selection_ignores_it() {
+        let alert = mk(61, "App Store", "", 830, 346, 260, 248, 0);
+        let store = mk(52, "App Store", "App Store", 370, 108, 1180, 724, 0);
+        assert_eq!(
+            classify_same_app_child(&alert, &store, true),
+            ChildWindowRole::InPlaceModal
+        );
+        // Alert sits at z-index 0 (above App Store at z-index 1), yet primary selection must pick App Store
+        let wins = [&alert, &store];
+        assert_eq!(select_primary_window_index(&wins, "app store"), Some(1));
+    }
+
+    #[test]
+    fn oversized_modal_dialog_over_small_parent_uses_owned_overlay() {
+        let small_store = mk(52, "App Store", "App Store", 500, 200, 520, 400, 0);
+        // 560x360 modal centered over a narrower 520x400 parent overflows left & right by 20px
+        let sheet = mk(63, "App Store", "", 480, 220, 560, 360, 0);
+        assert_eq!(
+            classify_same_app_child(&sheet, &small_store, true),
+            ChildWindowRole::OwnedOverlayModal
+        );
+    }
+
+    #[test]
+    fn safari_web_inspector_stays_detached_window() {
+        let safari = mk(540, "Safari", "Safari", 0, 25, 1116, 960, 0);
+        let inspector = mk(541, "Safari", "Safari", 1120, 25, 800, 1055, 0);
+        assert_eq!(
+            classify_same_app_child(&inspector, &safari, true),
+            ChildWindowRole::DetachedWindow
+        );
+        let titled_inspector = mk(542, "Safari", "Web Inspector - Example", 100, 100, 500, 400, 0);
+        assert_eq!(
+            classify_same_app_child(&titled_inspector, &safari, true),
+            ChildWindowRole::DetachedWindow
+        );
+    }
+
+    #[test]
+    fn second_browser_or_vscode_window_stays_detached_window() {
+        let code1 = mk(66, "Code", "Code", 360, 140, 1200, 800, 0);
+        let code2 = mk(67, "Code", "Code", 400, 170, 1200, 800, 0);
+        assert_eq!(
+            classify_same_app_child(&code2, &code1, true),
+            ChildWindowRole::DetachedWindow
+        );
+    }
+
+    #[test]
+    fn dialog_behind_parent_is_not_classified_as_in_place_modal() {
+        let store = mk(52, "App Store", "App Store", 370, 108, 1180, 724, 0);
+        let other = mk(70, "App Store", "", 730, 300, 460, 340, 0);
+        assert_eq!(
+            classify_same_app_child(&other, &store, false),
+            ChildWindowRole::DetachedWindow
+        );
+    }
+}

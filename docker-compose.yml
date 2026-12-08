@@ -1,0 +1,34 @@
+services:
+  orchard-wsm:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: orchard-wsm
+    restart: unless-stopped
+    devices:
+      # Hardware virtualization (Linux KVM) and host-guest vsock
+      - /dev/kvm:/dev/kvm
+      # GPU passthrough for Metal-to-Vulkan vGPU acceleration
+      - /dev/dri:/dev/dri
+    ports:
+      # wsmd control plane
+      - "127.0.0.1:47900:47900"
+      # safaridriver WebDriver endpoint for Selenium / Playwright / CI testing
+      - "127.0.0.1:4444:4444"
+    environment:
+      - RUST_LOG=info
+      - WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0}
+      - DISPLAY=${DISPLAY:-:0}
+      - XDG_RUNTIME_DIR=/tmp/runtime-dir
+    volumes:
+      # Persistent macOS disk image, OpenCore EFI, and shader cache
+      - wsm-data:/var/lib/wsm
+      # Shared host directory exposed inside macOS under /Volumes/Host/
+      - ${HOME:-.}:/host-share
+      # Optional Linux Wayland / X11 seamless display forwarding
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    # Default to simulator mode for instant CI smoke-testing; remove --simulator for full KVM macOS boot
+    command: ["--simulator", "--headless"]
+
+volumes:
+  wsm-data:

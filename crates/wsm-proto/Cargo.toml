@@ -1,0 +1,15 @@
+[package]
+name = "wsm-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Low-overhead binary wire protocol and framing codec for WSM-RS"
+
+[dependencies]
+bytes.workspace = true
+bincode.workspace = true
+crc32fast.workspace = true
+lz4_flex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true

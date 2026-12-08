@@ -1,0 +1,16 @@
+[package]
+name = "wsm-hypervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform WHPX (Windows) and KVM (Linux) hypervisor orchestrator and QMP client for WSM-RS"
+
+[dependencies]
+anyhow.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wsm-core.workspace = true

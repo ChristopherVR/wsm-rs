@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  check-style:
+    name: Style & Policy Checks (AGENTS.md)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify zero em-dashes across repository
+        run: |
+          if grep -rn --include="*.md" --include="*.rs" --include="*.toml" --include="*.yml" $'\xe2\x80\x94' .; then
+            echo "ERROR: Em-dash found! AGENTS.md strictly forbids em-dashes."
+            exit 1
+          fi
+          echo "OK: zero em-dashes found."
+
+  build-and-test:
+    name: Build, Test & Benchmark (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Run host doctor & GPU/compositor benchmarks
+        shell: bash
+        run: |
+          BIN="./target/release/wsm"
+          if [ -f "./target/release/wsm.exe" ]; then BIN="./target/release/wsm.exe"; fi
+          "$BIN" doctor
+          "$BIN" gpu bench --shaders 256 --width 1920 --height 1080
+          "$BIN" demo
