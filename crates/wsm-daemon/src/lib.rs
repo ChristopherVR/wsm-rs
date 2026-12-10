@@ -9,7 +9,12 @@
 //! - Control-plane JSON-line RPC server for `wsm` CLI
 
 pub mod control;
+pub mod host_bridge;
 pub mod service;
 
 pub use control::{DaemonRequest, DaemonResponse, send_daemon_request};
+pub use host_bridge::{
+    HostBridgeConfig, HostBridgeHandle, ROOTS_TTL, RootsProvider, serve_host_bridge,
+    start_host_bridge,
+};
 pub use service::WsmDaemon;

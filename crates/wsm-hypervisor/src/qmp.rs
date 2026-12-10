@@ -15,8 +15,8 @@ pub enum QmpError {
     Eof,
 }
 
-/// Async QEMU Machine Protocol (QMP) client for live VM pause/resume, memory ballooning,
-/// disk/DMG hotplugging, snapshots, and graceful ACPI shutdown.
+/// Async QEMU Machine Protocol (QMP) client for live VM pause/resume, dynamic port forwarding,
+/// key injection, and graceful ACPI shutdown.
 pub struct QmpClient {
     reader: BufReader<tokio::io::ReadHalf<TcpStream>>,
     writer: tokio::io::WriteHalf<TcpStream>,
@@ -83,11 +83,42 @@ impl QmpClient {
         Ok(())
     }
 
-    /// Dynamically adjust VirtIO balloon target memory (in MiB).
-    pub async fn set_balloon_mb(&mut self, target_mb: u64) -> Result<(), QmpError> {
-        let bytes = target_mb * 1024 * 1024;
-        self.execute("balloon", Some(json!({ "value": bytes }))).await?;
-        Ok(())
+    /// Run a human-monitor (HMP) command and return its text output.
+    pub async fn human_monitor_command(&mut self, command_line: &str) -> Result<String, QmpError> {
+        let ret = self
+            .execute(
+                "human-monitor-command",
+                Some(json!({ "command-line": command_line })),
+            )
+            .await?;
+        Ok(ret.as_str().unwrap_or_default().to_string())
+    }
+
+    /// Forward host `127.0.0.1:host_port` to guest TCP `guest_port` on user-mode netdev `netdev`.
+    /// QEMU reports problems (such as the host port already being in use) as HMP text output.
+    pub async fn hostfwd_add(&mut self, netdev: &str, host_port: u16, guest_port: u16) -> Result<(), QmpError> {
+        let out = self
+            .human_monitor_command(&format!(
+                "hostfwd_add {netdev} tcp:127.0.0.1:{host_port}-:{guest_port}"
+            ))
+            .await?;
+        if out.trim().is_empty() {
+            Ok(())
+        } else {
+            Err(QmpError::RemoteError(out.trim().to_string()))
+        }
+    }
+
+    /// Remove a forward added with [`QmpClient::hostfwd_add`].
+    pub async fn hostfwd_remove(&mut self, netdev: &str, host_port: u16) -> Result<(), QmpError> {
+        let out = self
+            .human_monitor_command(&format!("hostfwd_remove {netdev} tcp:127.0.0.1:{host_port}"))
+            .await?;
+        if out.trim().is_empty() || out.contains("removed") {
+            Ok(())
+        } else {
+            Err(QmpError::RemoteError(out.trim().to_string()))
+        }
     }
 
     /// Send ACPI power button for graceful macOS shutdown.

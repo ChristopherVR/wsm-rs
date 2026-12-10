@@ -93,7 +93,10 @@ impl DCompDevice {
             hwnd,
             swap_chain: None,
             target: None,
+            root: None,
             visual: None,
+            backdrop: None,
+            backdrop_size: (0, 0),
             surface_w: 0,
             surface_h: 0,
             frames_presented: 0,
@@ -112,7 +115,13 @@ pub struct DCompSurface {
     hwnd: HWND,
     swap_chain: Option<IDXGISwapChain1>,
     target: Option<IDCompositionTarget>,
+    /// Content-less root so an optional backdrop can sit behind the content visual.
+    root: Option<IDCompositionVisual>,
     visual: Option<IDCompositionVisual>,
+    /// Opaque black backdrop (visual + 2x2 swap chain) that fills letterbox bars, which would
+    /// otherwise be fully transparent on a `WS_EX_NOREDIRECTIONBITMAP` window.
+    backdrop: Option<(IDCompositionVisual, IDXGISwapChain1)>,
+    backdrop_size: (u32, u32),
     surface_w: u32,
     surface_h: u32,
     frames_presented: u64,
@@ -176,17 +185,27 @@ impl DCompSurface {
                 let Ok(v) = dev.dcomp_device.CreateVisual() else {
                     return false;
                 };
+                let Ok(root) = dev.dcomp_device.CreateVisual() else {
+                    return false;
+                };
+                if root.AddVisual(&v, true, None::<&IDCompositionVisual>).is_err() {
+                    return false;
+                }
+                let Some(t) = &self.target else {
+                    return false;
+                };
+                if t.SetRoot(&root).is_err() {
+                    return false;
+                }
+                self.root = Some(root);
                 self.visual = Some(v);
             }
 
-            if let (Some(t), Some(v)) = (&self.target, &self.visual) {
+            if let Some(v) = &self.visual {
                 if v.SetContent(&sc).is_err() {
                     return false;
                 }
                 let _ = v.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
-                if t.SetRoot(v).is_err() {
-                    return false;
-                }
                 let _ = dev.dcomp_device.Commit();
             }
 
@@ -232,6 +251,96 @@ impl DCompSurface {
                 let _ = v.SetBitmapInterpolationMode(mode);
                 let _ = v.SetTransform2(&matrix);
                 let _ = dev.dcomp_device.Commit();
+            }
+        }
+    }
+
+    /// Show an opaque black backdrop covering `size` (the full client area) behind the content,
+    /// or remove it with `None`. Used by the full desktop viewer so letterbox bars are solid
+    /// instead of see-through.
+    pub fn set_backdrop(&mut self, dev: &DCompDevice, size: Option<(u32, u32)>) {
+        let (Some(root), Some(content)) = (&self.root, &self.visual) else {
+            return;
+        };
+        unsafe {
+            let Some((w, h)) = size else {
+                if let Some((bv, _)) = self.backdrop.take() {
+                    let _ = root.RemoveVisual(&bv);
+                    let _ = dev.dcomp_device.Commit();
+                }
+                self.backdrop_size = (0, 0);
+                return;
+            };
+            let (w, h) = (w.max(1), h.max(1));
+            if self.backdrop.is_none() {
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: 2,
+                    Height: 2,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Stereo: false.into(),
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    Flags: 0,
+                };
+                let Ok(sc) =
+                    dev.dxgi_factory
+                        .CreateSwapChainForComposition(&dev.d3d_device, &desc, None)
+                else {
+                    return;
+                };
+                let Ok(backbuffer) = sc.GetBuffer::<ID3D11Texture2D>(0) else {
+                    return;
+                };
+                // Opaque black, premultiplied BGRA
+                let px: [u8; 16] = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+                dev.d3d_context.UpdateSubresource(
+                    &backbuffer,
+                    0,
+                    None,
+                    px.as_ptr() as *const _,
+                    8,
+                    0,
+                );
+                if sc.Present(0, DXGI_PRESENT(0)).is_err() {
+                    return;
+                }
+                let Ok(bv) = dev.dcomp_device.CreateVisual() else {
+                    return;
+                };
+                if bv.SetContent(&sc).is_err() {
+                    return;
+                }
+                let _ = bv.SetBitmapInterpolationMode(
+                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                );
+                // insertAbove = false: place the backdrop behind the content visual
+                if root.AddVisual(&bv, false, content).is_err() {
+                    return;
+                }
+                self.backdrop = Some((bv, sc));
+                self.backdrop_size = (0, 0);
+            }
+            if self.backdrop_size != (w, h) {
+                if let Some((bv, _)) = &self.backdrop {
+                    let matrix = Matrix3x2 {
+                        M11: w as f32 / 2.0,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: h as f32 / 2.0,
+                        M31: 0.0,
+                        M32: 0.0,
+                    };
+                    let _ = bv.SetTransform2(&matrix);
+                    let _ = dev.dcomp_device.Commit();
+                    self.backdrop_size = (w, h);
+                }
             }
         }
     }

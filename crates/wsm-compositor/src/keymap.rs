@@ -171,6 +171,7 @@ impl InputRouter {
         Self { config }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn build_key_event(
         &self,
         window_id: WindowId,

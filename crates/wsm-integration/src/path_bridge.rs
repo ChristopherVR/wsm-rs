@@ -1,6 +1,139 @@
+//! Single source of truth for how host files appear inside the macOS guest.
+//!
+//! The host bridge WebDAV share is mounted in the guest at [`GUEST_HOST_MOUNT`] (`/Volumes/Host`).
+//! Its top level holds one virtual root per entry returned by [`bridge_roots`]:
+//! - Windows host: every existing drive letter (`C:\` -> `/Volumes/Host/C`).
+//! - Linux host: the filesystem root (`/` -> `/Volumes/Host/root`).
+//! - Every `[[shared_folders]]` entry, named after the last component of its `guest_mount`
+//!   (`/Volumes/Host/Home` -> `/Volumes/Host/Home`).
+//!
+//! [`PathTranslator`] (`wsm path`) uses exactly the same naming rules, so a translated path always
+//! points at the file the bridge serves.
+
 use std::path::{Path, PathBuf};
 
 use wsm_core::{HostOs, SharedFolderConfig};
+
+/// Where the host bridge share is mounted inside macOS.
+pub const GUEST_HOST_MOUNT: &str = "/Volumes/Host";
+
+/// Root name used for the Linux (and other Unix) host filesystem root `/`.
+pub const UNIX_ROOT_NAME: &str = "root";
+
+/// One top-level directory of the host bridge share (`/Volumes/Host/<name>` in the guest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeRoot {
+    /// Single path segment, unique case-insensitively among all roots.
+    pub name: String,
+    /// Host directory served under this root.
+    pub host_path: PathBuf,
+    /// Reject every write that would touch the host disk.
+    pub read_only: bool,
+}
+
+/// Bridge roots for this machine: existing drives (Windows) or `/` (Linux), then valid shares.
+pub fn bridge_roots(host_os: HostOs, shares: &[SharedFolderConfig]) -> Vec<BridgeRoot> {
+    bridge_roots_with_drives(host_os, shares, &existing_drive_letters())
+}
+
+/// Like [`bridge_roots`] but with an explicit list of Windows drive letters (ignored for
+/// non-Windows hosts). Useful for tests and for callers that enumerate drives themselves.
+pub fn bridge_roots_with_drives(
+    host_os: HostOs,
+    shares: &[SharedFolderConfig],
+    drives: &[char],
+) -> Vec<BridgeRoot> {
+    let mut roots = Vec::new();
+    match host_os {
+        HostOs::Windows => {
+            let mut letters: Vec<char> = drives
+                .iter()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            letters.sort_unstable();
+            letters.dedup();
+            for letter in letters {
+                roots.push(BridgeRoot {
+                    name: letter.to_string(),
+                    host_path: PathBuf::from(format!("{letter}:\\")),
+                    read_only: false,
+                });
+            }
+        }
+        _ => roots.push(BridgeRoot {
+            name: UNIX_ROOT_NAME.to_string(),
+            host_path: PathBuf::from("/"),
+            read_only: false,
+        }),
+    }
+    for (name, share) in valid_shares(host_os, shares) {
+        roots.push(BridgeRoot {
+            name,
+            host_path: share.host_path.clone(),
+            read_only: share.read_only,
+        });
+    }
+    roots
+}
+
+/// Root name a shared folder is exposed under: the last component of its `guest_mount`.
+/// Returns `None` when that component is not a usable single path segment.
+pub fn share_root_name(share: &SharedFolderConfig) -> Option<String> {
+    let name = share
+        .guest_mount
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()?
+        .trim();
+    let usable =
+        !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', ':', '\0']);
+    usable.then(|| name.to_string())
+}
+
+/// True if `name` belongs to the built-in drive namespace (`C`, `D`, ... or `root`).
+fn is_builtin_root_name(host_os: HostOs, name: &str) -> bool {
+    match host_os {
+        HostOs::Windows => name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic(),
+        _ => name.eq_ignore_ascii_case(UNIX_ROOT_NAME),
+    }
+}
+
+/// Shares that get a bridge root, with their root name. Shares whose name is unusable, collides
+/// with the drive namespace, or duplicates an earlier share (case-insensitively) are skipped.
+fn valid_shares(
+    host_os: HostOs,
+    shares: &[SharedFolderConfig],
+) -> Vec<(String, &SharedFolderConfig)> {
+    let mut out: Vec<(String, &SharedFolderConfig)> = Vec::new();
+    for share in shares {
+        let Some(name) = share_root_name(share) else {
+            continue;
+        };
+        if is_builtin_root_name(host_os, &name)
+            || out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        out.push((name, share));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn existing_drive_letters() -> Vec<char> {
+    // SAFETY: GetLogicalDrives takes no arguments and only returns a bitmask.
+    let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| (b'A' + i) as char)
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn existing_drive_letters() -> Vec<char> {
+    Vec::new()
+}
 
 /// Bidirectional host (Windows / Linux) <-> macOS guest path translator (similar to `wslpath`).
 #[derive(Debug, Clone)]
@@ -20,84 +153,74 @@ impl PathTranslator {
             .strip_prefix(r"\\?\")
             .or_else(|| host_path.strip_prefix("//?/"))
             .unwrap_or(host_path);
-        let normalized_input = stripped.replace('\\', "/");
+        let input = stripped.replace('\\', "/");
+        let windows = self.host_os == HostOs::Windows;
 
-        // 1. Check explicit configured shared folders first.
-        for share in &self.shares {
+        // 1. Most specific (longest) matching shared folder wins.
+        let mut best: Option<(usize, &str)> = None;
+        let shares = valid_shares(self.host_os, &self.shares);
+        for (name, share) in &shares {
             let share_host = share.host_path.to_string_lossy().replace('\\', "/");
             let share_host = share_host.trim_end_matches('/');
-            if normalized_input
-                .to_ascii_lowercase()
-                .starts_with(&share_host.to_ascii_lowercase())
+            if share_host.is_empty() {
+                continue;
+            }
+            if let Some(len) = prefix_match(&input, share_host, windows)
+                && best.is_none_or(|(l, _)| len > l)
             {
-                let suffix = &normalized_input[share_host.len()..];
-                let mount = share.guest_mount.trim_end_matches('/');
-                return format!("{mount}{suffix}");
+                best = Some((len, name.as_str()));
             }
         }
+        if let Some((len, name)) = best {
+            return join_guest(name, &input[len..]);
+        }
 
-        // 2. Fallback drive / root mapping
-        match self.host_os {
-            HostOs::Windows => {
-                // e.g. C:/Users/Chris/file.txt -> /Volumes/Host/C/Users/Chris/file.txt
-                let bytes = normalized_input.as_bytes();
-                if bytes.len() >= 2 && bytes[1] == b':' {
-                    let drive = (bytes[0] as char).to_ascii_uppercase();
-                    let rest = normalized_input[2..].trim_start_matches('/');
-                    if rest.is_empty() {
-                        format!("/Volumes/Host/{drive}")
-                    } else {
-                        format!("/Volumes/Host/{drive}/{rest}")
-                    }
-                } else {
-                    format!("/Volumes/Host/{}", normalized_input.trim_start_matches('/'))
-                }
+        // 2. Drive / root mapping.
+        if windows {
+            // C:/Users/Chris/file.txt -> /Volumes/Host/C/Users/Chris/file.txt
+            let bytes = input.as_bytes();
+            if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+                let drive = (bytes[0] as char).to_ascii_uppercase().to_string();
+                return join_guest(&drive, &input[2..]);
             }
-            _ => {
-                // Linux: /home/chris/doc.txt -> /Volumes/Host/root/home/chris/doc.txt
-                format!(
-                    "/Volumes/Host/root/{}",
-                    normalized_input.trim_start_matches('/')
-                )
-            }
+            format!("{GUEST_HOST_MOUNT}/{}", input.trim_start_matches('/'))
+        } else {
+            // /home/chris/doc.txt -> /Volumes/Host/root/home/chris/doc.txt
+            join_guest(UNIX_ROOT_NAME, &input)
         }
     }
 
     /// Translate a macOS guest path (`/Volumes/Host/...`) back to a native Windows or Linux host path.
     pub fn guest_to_host(&self, guest_path: &str) -> PathBuf {
-        // 1. Check explicit shares
-        for share in &self.shares {
-            let mount = share.guest_mount.trim_end_matches('/');
-            if guest_path == mount {
-                return share.host_path.clone();
-            }
-            if let Some(rest) = guest_path.strip_prefix(&format!("{mount}/")) {
-                return join_normalized(&share.host_path, rest, self.host_os);
+        let windows = self.host_os == HostOs::Windows;
+        let shares = valid_shares(self.host_os, &self.shares);
+
+        // 1. Canonical bridge location `/Volumes/Host/<root>/...`.
+        if let Some(rest) = strip_dir_prefix(guest_path, GUEST_HOST_MOUNT) {
+            let rest = rest.trim_start_matches('/');
+            let (first, tail) = rest.split_once('/').unwrap_or((rest, ""));
+            if !first.is_empty() {
+                if let Some((_, share)) = shares
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(first))
+                {
+                    return join_normalized(&share.host_path, tail, self.host_os);
+                }
+                if windows && first.len() == 1 && first.as_bytes()[0].is_ascii_alphabetic() {
+                    let drive = first.to_ascii_uppercase();
+                    return PathBuf::from(format!("{drive}:\\{}", tail.replace('/', "\\")));
+                }
+                if !windows && first == UNIX_ROOT_NAME {
+                    return PathBuf::from(format!("/{tail}"));
+                }
             }
         }
 
-        // 2. Fallback drive / root mapping
-        if let Some(rest) = guest_path.strip_prefix("/Volumes/Host/") {
-            match self.host_os {
-                HostOs::Windows => {
-                    let mut parts = rest.splitn(2, '/');
-                    if let Some(drive) = parts.next() {
-                        if drive.len() == 1 {
-                            let tail = parts.next().unwrap_or("");
-                            let win_tail = tail.replace('/', "\\");
-                            return PathBuf::from(format!(
-                                "{}:\\{}",
-                                drive.to_ascii_uppercase(),
-                                win_tail
-                            ));
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(linux_rest) = rest.strip_prefix("root/") {
-                        return PathBuf::from(format!("/{linux_rest}"));
-                    }
-                }
+        // 2. Legacy: a share's configured `guest_mount` outside `/Volumes/Host`.
+        for (_, share) in &shares {
+            let mount = share.guest_mount.trim_end_matches('/');
+            if let Some(rest) = strip_dir_prefix(guest_path, mount) {
+                return join_normalized(&share.host_path, rest, self.host_os);
             }
         }
 
@@ -105,23 +228,68 @@ impl PathTranslator {
     }
 }
 
-fn join_normalized(base: &Path, rel: &str, host_os: HostOs) -> PathBuf {
-    let mut out = base.to_path_buf();
-    for seg in rel.split('/') {
-        if !seg.is_empty() {
-            out.push(seg);
-        }
-    }
-    if host_os == HostOs::Windows {
-        PathBuf::from(out.to_string_lossy().replace('/', "\\"))
+/// If `input` starts with directory `prefix` on a path boundary, return the matched byte length.
+fn prefix_match(input: &str, prefix: &str, case_insensitive: bool) -> Option<usize> {
+    let head = input.get(..prefix.len())?;
+    let equal = if case_insensitive {
+        head.eq_ignore_ascii_case(prefix)
     } else {
-        out
+        head == prefix
+    };
+    if !equal {
+        return None;
     }
+    // `prefix` never ends with '/', so the next byte must start a new segment (or end the path).
+    match input.as_bytes().get(prefix.len()) {
+        None | Some(b'/') => Some(prefix.len()),
+        _ => None,
+    }
+}
+
+/// `rest` after `dir` when `path` is `dir` itself or lies below it.
+fn strip_dir_prefix<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(dir)?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+}
+
+fn join_guest(root: &str, rest: &str) -> String {
+    let rest = rest.trim_start_matches('/');
+    if rest.is_empty() {
+        format!("{GUEST_HOST_MOUNT}/{root}")
+    } else {
+        format!("{GUEST_HOST_MOUNT}/{root}/{rest}")
+    }
+}
+
+/// Join guest-style `rel` onto `base` using the *host* OS separator (independent of the OS this
+/// code runs on, so translations for a Linux host stay `/`-separated everywhere).
+fn join_normalized(base: &Path, rel: &str, host_os: HostOs) -> PathBuf {
+    let sep = if host_os == HostOs::Windows { '\\' } else { '/' };
+    let mut out = base.to_string_lossy().into_owned();
+    if host_os == HostOs::Windows {
+        out = out.replace('/', "\\");
+    }
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        if !out.ends_with(sep) {
+            out.push(sep);
+        }
+        out.push_str(seg);
+    }
+    PathBuf::from(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn share(host: &str, mount: &str, ro: bool) -> SharedFolderConfig {
+        SharedFolderConfig {
+            tag: "t".into(),
+            host_path: PathBuf::from(host),
+            guest_mount: mount.into(),
+            read_only: ro,
+        }
+    }
 
     #[test]
     fn translates_windows_paths_roundtrip() {
@@ -130,6 +298,15 @@ mod tests {
         assert_eq!(guest, "/Volumes/Host/D/Development/wsm-rs/Cargo.toml");
         let host = tr.guest_to_host(&guest);
         assert_eq!(host.to_string_lossy(), r"D:\Development\wsm-rs\Cargo.toml");
+        assert_eq!(tr.host_to_guest(r"c:\"), "/Volumes/Host/C");
+        assert_eq!(
+            tr.guest_to_host("/Volumes/Host/c").to_string_lossy(),
+            r"C:\"
+        );
+        assert_eq!(
+            tr.host_to_guest(r"\\?\C:\Windows\notepad.exe"),
+            "/Volumes/Host/C/Windows/notepad.exe"
+        );
     }
 
     #[test]
@@ -139,5 +316,166 @@ mod tests {
         assert_eq!(guest, "/Volumes/Host/root/home/alice/projects/app");
         let host = tr.guest_to_host(&guest);
         assert_eq!(host.to_string_lossy(), "/home/alice/projects/app");
+        assert_eq!(tr.host_to_guest("/"), "/Volumes/Host/root");
+        assert_eq!(
+            tr.guest_to_host("/Volumes/Host/root").to_string_lossy(),
+            "/"
+        );
+    }
+
+    #[test]
+    fn windows_share_roundtrip_case_insensitive() {
+        let tr = PathTranslator::new(
+            HostOs::Windows,
+            vec![share(r"C:\Users\Alice", "/Volumes/Host/Home", false)],
+        );
+        assert_eq!(
+            tr.host_to_guest(r"c:\users\alice\Docs\a.txt"),
+            "/Volumes/Host/Home/Docs/a.txt"
+        );
+        assert_eq!(tr.host_to_guest(r"C:\Users\Alice"), "/Volumes/Host/Home");
+        assert_eq!(
+            tr.guest_to_host("/Volumes/Host/Home/Docs/a.txt")
+                .to_string_lossy(),
+            r"C:\Users\Alice\Docs\a.txt"
+        );
+        assert_eq!(
+            tr.guest_to_host("/Volumes/Host/home").to_string_lossy(),
+            r"C:\Users\Alice"
+        );
+    }
+
+    #[test]
+    fn share_prefix_respects_path_boundary() {
+        let tr = PathTranslator::new(
+            HostOs::Windows,
+            vec![share(r"C:\Users\Al", "/Volumes/Host/Al", false)],
+        );
+        assert_eq!(
+            tr.host_to_guest(r"C:\Users\Alice\x.txt"),
+            "/Volumes/Host/C/Users/Alice/x.txt"
+        );
+        assert_eq!(
+            tr.host_to_guest(r"C:\Users\Al\x.txt"),
+            "/Volumes/Host/Al/x.txt"
+        );
+
+        let tr = PathTranslator::new(
+            HostOs::Linux,
+            vec![share("/home/al", "/Volumes/Host/Al", false)],
+        );
+        assert_eq!(
+            tr.host_to_guest("/home/alice/x"),
+            "/Volumes/Host/root/home/alice/x"
+        );
+        assert_eq!(tr.host_to_guest("/home/al/x"), "/Volumes/Host/Al/x");
+        // Guest side boundary: `/Volumes/Host/Alx` is not inside share `Al`.
+        assert_eq!(
+            tr.guest_to_host("/Volumes/Host/Alx/y").to_string_lossy(),
+            "/Volumes/Host/Alx/y"
+        );
+    }
+
+    #[test]
+    fn linux_share_match_is_case_sensitive() {
+        let tr = PathTranslator::new(
+            HostOs::Linux,
+            vec![share("/home/alice", "/Volumes/Host/Home", false)],
+        );
+        assert_eq!(tr.host_to_guest("/home/alice/a"), "/Volumes/Host/Home/a");
+        assert_eq!(
+            tr.host_to_guest("/HOME/alice/a"),
+            "/Volumes/Host/root/HOME/alice/a"
+        );
+        assert_eq!(
+            tr.guest_to_host("/Volumes/Host/Home/a").to_string_lossy(),
+            "/home/alice/a"
+        );
+    }
+
+    #[test]
+    fn longest_share_wins_and_legacy_mount_resolves() {
+        let tr = PathTranslator::new(
+            HostOs::Linux,
+            vec![
+                share("/home/alice", "/Volumes/Host/Home", false),
+                share("/home/alice/code", "/Volumes/Code", true),
+            ],
+        );
+        assert_eq!(
+            tr.host_to_guest("/home/alice/code/x"),
+            "/Volumes/Host/Code/x"
+        );
+        assert_eq!(
+            tr.guest_to_host("/Volumes/Code/x").to_string_lossy(),
+            "/home/alice/code/x"
+        );
+        assert_eq!(
+            tr.guest_to_host("/Volumes/Host/Code/x").to_string_lossy(),
+            "/home/alice/code/x"
+        );
+    }
+
+    #[test]
+    fn bridge_roots_windows() {
+        let roots = bridge_roots_with_drives(
+            HostOs::Windows,
+            &[
+                share(r"C:\Users\Alice", "/Volumes/Host/Home", false),
+                share(r"D:\x", "/Volumes/Host/D", false), // collides with drive D
+                share(r"E:\y", "/Volumes/Host/home/", true), // duplicate name
+                share(r"F:\z", "/Volumes/Host/..", false), // unusable
+            ],
+            &['d', 'C', 'C'],
+        );
+        let names: Vec<_> = roots.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["C", "D", "Home"]);
+        assert_eq!(roots[0].host_path, PathBuf::from(r"C:\"));
+        assert!(!roots[2].read_only);
+    }
+
+    #[test]
+    fn bridge_roots_linux() {
+        let roots = bridge_roots_with_drives(
+            HostOs::Linux,
+            &[
+                share("/home/alice", "/Volumes/Host/Home", true),
+                share("/srv", "/Volumes/Host/root", false), // collides with root
+            ],
+            &['C'],
+        );
+        assert_eq!(
+            roots,
+            vec![
+                BridgeRoot {
+                    name: "root".into(),
+                    host_path: PathBuf::from("/"),
+                    read_only: false
+                },
+                BridgeRoot {
+                    name: "Home".into(),
+                    host_path: PathBuf::from("/home/alice"),
+                    read_only: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn translator_agrees_with_bridge_roots() {
+        let shares = vec![share("/home/alice", "/Volumes/Host/Home", false)];
+        let tr = PathTranslator::new(HostOs::Linux, shares.clone());
+        for root in bridge_roots_with_drives(HostOs::Linux, &shares, &[]) {
+            let guest = tr.host_to_guest(&root.host_path.to_string_lossy());
+            assert_eq!(guest, format!("{GUEST_HOST_MOUNT}/{}", root.name));
+            assert_eq!(tr.guest_to_host(&guest), root.host_path);
+        }
+        let shares = vec![share(r"C:\Users\Alice", "/Volumes/Host/Home", false)];
+        let tr = PathTranslator::new(HostOs::Windows, shares.clone());
+        for root in bridge_roots_with_drives(HostOs::Windows, &shares, &['C', 'D']) {
+            let guest = tr.host_to_guest(&root.host_path.to_string_lossy());
+            assert_eq!(guest, format!("{GUEST_HOST_MOUNT}/{}", root.name));
+            assert_eq!(tr.guest_to_host(&guest), root.host_path);
+        }
     }
 }

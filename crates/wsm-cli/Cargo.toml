@@ -3,7 +3,10 @@ name = "wsm-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Unified CLI (wsm) for the Cross-Platform macOS Subsystem on Windows and Linux"
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Unified CLI (wsm) for the Orchard macOS Subsystem for Windows and Linux"
 
 [[bin]]
 name = "wsm"
@@ -33,3 +36,17 @@ wsm-proto.workspace = true
 windows.workspace = true
 windows-core.workspace = true
 windows-numerics.workspace = true
+
+# Native Linux host viewer (Wayland + X11) and raw-mode `wsm shell`
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = "0.30"
+softbuffer = "0.4"
+arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
+libc = "0.2"
+# Direct Wayland use next to winit: ARGB surfaces (rounded corners), popup sub-surfaces, DnD
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+# wp_viewporter for popup sub-surfaces at fractional output scales (already in the tree via winit)
+wayland-protocols = { version = "0.32", features = ["client"] }
+# X11 compositing-manager probe (alpha corners need one)
+x11rb = "0.13"

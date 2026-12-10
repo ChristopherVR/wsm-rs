@@ -1,0 +1,701 @@
+//! Lightweight TCP JSON-line client for talking to `orchard-agent` inside macOS
+//! over QEMU user-mode port forwarding (`127.0.0.1:47901` -> guest `47901`).
+//!
+//! Shared by the `wsm` CLI and the `wsmd` daemon. Every request carries the per-install agent
+//! token (see [`agent_token_path`]) so other local users on a shared host cannot drive the guest.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+
+/// Default limit for commands run through [`AgentClient::exec_command`].
+pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestWindowInfo {
+    pub id: u32,
+    pub owner: String,
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    #[serde(default)]
+    pub layer: i32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HidTileMove {
+    pub id: u32,
+    pub fx: i32,
+    pub fy: i32,
+    pub fw: i32,
+    pub fh: i32,
+    pub tx: i32,
+    pub ty: i32,
+    pub tw: i32,
+    pub th: i32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InstalledGuestApp {
+    pub name: String,
+    pub display_name: String,
+    pub bundle_id: String,
+    pub version: String,
+    pub path: String,
+}
+
+/// Result of running a command inside macOS through the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    /// The agent killed the command because it exceeded its timeout.
+    pub timed_out: bool,
+}
+
+/// What is currently keeping macOS busy, as reported by the agent (see [`GuestActivity::is_idle`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GuestActivity {
+    /// On-screen windows of regular apps (Finder's desktop is not counted).
+    #[serde(default)]
+    pub app_windows: u32,
+    /// Interactive shells attached through `wsm shell`.
+    #[serde(default)]
+    pub shell_sessions: u32,
+    /// Commands still running through `exec`.
+    #[serde(default)]
+    pub running_execs: u32,
+    /// Active `safaridriver` WebDriver sessions.
+    #[serde(default)]
+    pub webdriver_sessions: u32,
+}
+
+impl GuestActivity {
+    /// Whether nothing in macOS needs the VM to keep running. Open app windows do not count:
+    /// a window the user can see is kept awake by its viewer's heartbeats, and windows left
+    /// open with no viewer attached would otherwise keep the VM running forever.
+    pub fn is_idle(&self) -> bool {
+        self.shell_sessions == 0
+            && self.running_execs == 0
+            && self.webdriver_sessions == 0
+    }
+}
+
+/// Location of the shared secret that authenticates host requests to `orchard-agent`.
+/// `wsm agent install` copies it into the guest.
+pub fn agent_token_path() -> std::path::PathBuf {
+    wsm_core::default_data_dir().join("agent-token")
+}
+
+/// Read the agent token, creating a new random one (readable only by the current user) if
+/// none exists yet.
+pub fn load_or_create_agent_token() -> Result<String> {
+    let path = agent_token_path();
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let t = existing.trim().to_string();
+        if !t.is_empty() {
+            return Ok(t);
+        }
+    }
+    let token = crate::random_token_hex(32)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::write_private_file(&path, token.as_bytes())?;
+    Ok(token)
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentClient {
+    addr: String,
+    token: Option<String>,
+}
+
+impl AgentClient {
+    /// Client for the agent at `addr`, authenticating with the local agent token if one exists.
+    pub fn new(addr: impl Into<String>) -> Self {
+        let token = std::fs::read_to_string(agent_token_path())
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        Self {
+            addr: addr.into(),
+            token,
+        }
+    }
+
+    /// Client with an explicit token (or none), ignoring the token file.
+    pub fn with_token(addr: impl Into<String>, token: Option<String>) -> Self {
+        Self {
+            addr: addr.into(),
+            token,
+        }
+    }
+
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    pub fn request(&self, payload: Value) -> Result<Value> {
+        self.request_with_timeout(payload, Duration::from_secs(5))
+    }
+
+    pub fn request_with_timeout(&self, payload: Value, read_timeout: Duration) -> Result<Value> {
+        let sock: SocketAddr = self
+            .addr
+            .parse()
+            .with_context(|| format!("invalid guest agent address '{}'", self.addr))?;
+        let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(2))
+            .with_context(|| format!("could not connect to orchard-agent at {}", self.addr))?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+        let mut payload = payload;
+        if let (Some(token), Some(obj)) = (&self.token, payload.as_object_mut()) {
+            obj.insert("token".into(), Value::String(token.clone()));
+        }
+        let mut line = serde_json::to_string(&payload)?;
+        line.push('\n');
+        stream.write_all(line.as_bytes())?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut resp = String::new();
+        reader.read_line(&mut resp)?;
+        if resp.trim().is_empty() {
+            bail!("empty response from orchard-agent");
+        }
+        let val: Value = serde_json::from_str(resp.trim())?;
+        if val.get("error").and_then(Value::as_str) == Some("unauthorized") {
+            bail!(
+                "orchard-agent rejected this request: agent token mismatch. Run `wsm agent install` to re-sync it."
+            );
+        }
+        Ok(val)
+    }
+
+    pub fn ping(&self) -> bool {
+        self.request(json!({ "cmd": "ping" }))
+            .map(|v| v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    pub fn list_windows(&self) -> Result<Vec<GuestWindowInfo>> {
+        let v = self.request(json!({ "cmd": "list_windows" }))?;
+        let list = v
+            .get("windows")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(vec![]));
+        Ok(serde_json::from_value(list)?)
+    }
+
+    pub fn list_all_windows(&self) -> Result<Vec<GuestWindowInfo>> {
+        let v = self.request(json!({ "cmd": "list_all_windows" }))?;
+        if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+            return self.list_windows();
+        }
+        let list = v
+            .get("windows")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(vec![]));
+        Ok(serde_json::from_value(list)?)
+    }
+
+    pub fn launch_app(&self, app: &str, url: Option<&str>) -> Result<Option<GuestWindowInfo>> {
+        // Give macOS apps up to 20s to cold-start or reopen after a recent close, with 1 retry on transient timeout.
+        let payload = json!({
+            "cmd": "launch",
+            "app": app,
+            "url": url,
+        });
+        let v = match self.request_with_timeout(payload.clone(), Duration::from_secs(20)) {
+            Ok(v) => v,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(300));
+                self.request_with_timeout(payload, Duration::from_secs(20))?
+            }
+        };
+        if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+            let msg = v
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("application could not be launched");
+            bail!("{msg}");
+        }
+        if let Some(w) = v.get("window")
+            && !w.is_null()
+        {
+            return Ok(Some(serde_json::from_value(w.clone())?));
+        }
+        Ok(None)
+    }
+
+    pub fn get_window(&self, app: &str) -> Result<Option<GuestWindowInfo>> {
+        let v = self.request(json!({
+            "cmd": "get_window",
+            "app": app,
+        }))?;
+        if let Some(w) = v.get("window")
+            && !w.is_null()
+        {
+            return Ok(Some(serde_json::from_value(w.clone())?));
+        }
+        Ok(None)
+    }
+
+    pub fn get_window_by_id(&self, id: u32) -> Result<Option<GuestWindowInfo>> {
+        let v = self.request(json!({
+            "cmd": "get_window_by_id",
+            "id": id,
+        }))?;
+        if let Some(w) = v.get("window")
+            && !w.is_null()
+        {
+            return Ok(Some(serde_json::from_value(w.clone())?));
+        }
+        Ok(None)
+    }
+
+    pub fn list_installed_apps(&self) -> Result<Vec<InstalledGuestApp>> {
+        let v = self.request_with_timeout(
+            json!({ "cmd": "list_installed_apps" }),
+            Duration::from_secs(6),
+        )?;
+        let list = v
+            .get("apps")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(vec![]));
+        Ok(serde_json::from_value(list)?)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_app_windows(&self, app: &str) -> Result<Vec<GuestWindowInfo>> {
+        let v = self.request(json!({
+            "cmd": "list_app_windows",
+            "app": app,
+        }))?;
+        let list = v
+            .get("windows")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(vec![]));
+        Ok(serde_json::from_value(list)?)
+    }
+
+    pub fn resize_window(&self, app: &str, w: u32, h: u32) -> Result<Option<GuestWindowInfo>> {
+        let v = self.request(json!({
+            "cmd": "resize",
+            "app": app,
+            "w": w,
+            "h": h,
+        }))?;
+        if let Some(win) = v.get("window")
+            && !win.is_null()
+        {
+            return Ok(Some(serde_json::from_value(win.clone())?));
+        }
+        Ok(None)
+    }
+
+    pub fn close_app(&self, app: &str) -> Result<()> {
+        let _ = self.request_with_timeout(
+            json!({
+                "cmd": "close",
+                "app": app,
+            }),
+            Duration::from_secs(8),
+        )?;
+        Ok(())
+    }
+
+    pub fn tile_app_windows(&self, app: &str) -> Result<Vec<HidTileMove>> {
+        let v = self.request_with_timeout(
+            json!({
+                "cmd": "tile_app",
+                "app": app,
+            }),
+            Duration::from_secs(6),
+        )?;
+        let list = v
+            .get("hid_moves")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(vec![]));
+        Ok(serde_json::from_value(list).unwrap_or_default())
+    }
+
+    pub fn clamp_window(&self, app: &str) -> Result<Option<GuestWindowInfo>> {
+        let v = self.request_with_timeout(
+            json!({
+                "cmd": "clamp_window",
+                "app": app,
+            }),
+            Duration::from_secs(6),
+        )?;
+        if let Some(w) = v.get("window")
+            && !w.is_null()
+        {
+            return Ok(Some(serde_json::from_value(w.clone())?));
+        }
+        Ok(None)
+    }
+
+    pub fn export_drag_files(&self) -> Result<Vec<String>> {
+        let v = self.request_with_timeout(
+            json!({ "cmd": "export_drag_files" }),
+            Duration::from_secs(10),
+        )?;
+        let list = v
+            .get("files")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(vec![]));
+        Ok(serde_json::from_value(list)?)
+    }
+
+    pub fn focus_app(&self, app: &str) -> Result<()> {
+        let _ = self.request(json!({
+            "cmd": "focus",
+            "app": app,
+        }))?;
+        Ok(())
+    }
+
+    pub fn drop_files(&self, app: Option<&str>, guest_paths: &[String]) -> Result<()> {
+        let _ = self.request(json!({
+            "cmd": "drop_files",
+            "app": app,
+            "paths": guest_paths,
+        }))?;
+        Ok(())
+    }
+
+    pub fn get_clipboard_files(&self) -> Result<Vec<String>> {
+        let v = self.request(json!({ "cmd": "clipboard_files" }))?;
+        let list = v
+            .get("files")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(vec![]));
+        Ok(serde_json::from_value(list)?)
+    }
+
+    pub fn get_clipboard_text(&self) -> Result<(i64, String)> {
+        let v = self.request_with_timeout(
+            json!({ "cmd": "clipboard_get" }),
+            Duration::from_secs(3),
+        )?;
+        let count = v.get("change_count").and_then(|c| c.as_i64()).unwrap_or(0);
+        let text = v
+            .get("text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok((count, text))
+    }
+
+    pub fn set_clipboard_text(&self, text: &str) -> Result<i64> {
+        let v = self.request_with_timeout(
+            json!({
+                "cmd": "clipboard_set",
+                "text": text,
+            }),
+            Duration::from_secs(3),
+        )?;
+        Ok(v.get("change_count").and_then(|c| c.as_i64()).unwrap_or(0))
+    }
+
+    /// Mount the host bridge's WebDAV share at `/Volumes/Host` inside macOS. `webdav_port` is
+    /// the host bridge port (reached from macOS at 10.0.2.2). NetFS mounts can take several
+    /// seconds, so this waits up to a minute.
+    pub fn setup_host_integration(&self, webdav_port: u16) -> Result<Value> {
+        let mut payload = json!({ "cmd": "setup_host" });
+        if let Some(token) = &self.token {
+            payload["bridge_url"] =
+                Value::String(format!("http://10.0.2.2:{webdav_port}/{token}/Host"));
+        }
+        self.request_with_timeout(payload, Duration::from_secs(60))
+    }
+
+    /// Make macOS drop its WebDAV caches for /Volumes/Host, so files edited on the host are
+    /// read fresh (macOS otherwise trusts cached copies for about a minute).
+    pub fn invalidate_host_cache(&self) -> Result<()> {
+        self.request_with_timeout(json!({ "cmd": "invalidate_host_cache" }), Duration::from_secs(5))
+            .map(|_| ())
+    }
+
+    pub fn forward_localhost_port(&self, port: u16) -> Result<bool> {
+        let v = self.request_with_timeout(
+            json!({
+                "cmd": "forward_port",
+                "port": port,
+            }),
+            Duration::from_secs(4),
+        )?;
+        Ok(v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false))
+    }
+
+    /// Run a command inside macOS. With arguments, `command` is executed directly with `args`
+    /// as its argv (no shell, so spaces and quotes in arguments are preserved). With no
+    /// arguments, `command` is treated as a `zsh` script, like [`AgentClient::exec_shell`].
+    pub fn exec_command(&self, command: &str, args: &[String]) -> Result<(i32, String, String)> {
+        let r = if args.is_empty() {
+            self.exec_shell(command, DEFAULT_EXEC_TIMEOUT)?
+        } else {
+            self.exec_argv(command, args, DEFAULT_EXEC_TIMEOUT)?
+        };
+        Ok((r.exit_code, r.stdout, r.stderr))
+    }
+
+    /// Execute `program` with `args` as its exact argv (resolved through `PATH`, no shell).
+    pub fn exec_argv(&self, program: &str, args: &[String], timeout: Duration) -> Result<ExecResult> {
+        self.exec_raw(json!({
+            "cmd": "exec",
+            "command": program,
+            "args": args,
+            "shell": false,
+            "timeout_secs": timeout.as_secs().max(1),
+        }), timeout)
+    }
+
+    /// Run `script` through the guest user's login `zsh` (`zsh -lc script`).
+    pub fn exec_shell(&self, script: &str, timeout: Duration) -> Result<ExecResult> {
+        self.exec_raw(json!({
+            "cmd": "exec",
+            "command": script,
+            "args": [],
+            "shell": true,
+            "timeout_secs": timeout.as_secs().max(1),
+        }), timeout)
+    }
+
+    /// Like [`AgentClient::exec_shell`], with extra environment variables for the script.
+    /// Use this to hand secrets to a script: the environment of a process is not visible to
+    /// other macOS users, unlike its arguments.
+    pub fn exec_shell_env(
+        &self,
+        script: &str,
+        env: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<ExecResult> {
+        let env: serde_json::Map<String, Value> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), Value::String((*v).to_string())))
+            .collect();
+        self.exec_raw(json!({
+            "cmd": "exec",
+            "command": script,
+            "args": [],
+            "shell": true,
+            "env": env,
+            "timeout_secs": timeout.as_secs().max(1),
+        }), timeout)
+    }
+
+    /// Fully specified exec: `shell` selects `zsh -lc command` vs. an exact argv, `cwd` is a
+    /// macOS directory to start in, and `env` adds environment variables.
+    pub fn exec_with(
+        &self,
+        command: &str,
+        args: &[String],
+        shell: bool,
+        cwd: Option<&str>,
+        env: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<ExecResult> {
+        let mut payload = json!({
+            "cmd": "exec",
+            "command": command,
+            "args": args,
+            "shell": shell,
+            "timeout_secs": timeout.as_secs().max(1),
+        });
+        if let Some(cwd) = cwd {
+            payload["cwd"] = Value::String(cwd.to_string());
+        }
+        if !env.is_empty() {
+            payload["env"] = Value::Object(
+                env.iter()
+                    .map(|(k, v)| ((*k).to_string(), Value::String((*v).to_string())))
+                    .collect(),
+            );
+        }
+        self.exec_raw(payload, timeout)
+    }
+
+    fn exec_raw(&self, payload: Value, timeout: Duration) -> Result<ExecResult> {
+        // Leave the agent time to kill the command and report back before we give up reading.
+        let v = self.request_with_timeout(payload, timeout + Duration::from_secs(10))?;
+        if let Some(err) = v.get("error").and_then(Value::as_str) {
+            bail!("orchard-agent exec failed: {err}");
+        }
+        Ok(ExecResult {
+            exit_code: v.get("exit_code").and_then(Value::as_i64).unwrap_or(1) as i32,
+            stdout: v.get("stdout").and_then(Value::as_str).unwrap_or("").to_string(),
+            stderr: v.get("stderr").and_then(Value::as_str).unwrap_or("").to_string(),
+            timed_out: v.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    /// What is keeping macOS busy right now (windows, shells, running commands, WebDriver).
+    pub fn activity(&self) -> Result<GuestActivity> {
+        let v = self.request(json!({ "cmd": "activity" }))?;
+        if v.get("ok").and_then(Value::as_bool) == Some(false) {
+            bail!("orchard-agent does not support activity reporting (update it with `wsm agent install`)");
+        }
+        Ok(serde_json::from_value(v)?)
+    }
+
+    /// TCP ports listening inside macOS (agent protocol v2), excluding the agent's own port.
+    pub fn listening_ports(&self) -> Result<Vec<u16>> {
+        let v = self.request(json!({ "cmd": "listening_ports" }))?;
+        if v.get("ok").and_then(Value::as_bool) != Some(true) {
+            bail!("orchard-agent does not support listening_ports (update it with `wsm agent install`)");
+        }
+        Ok(v.get("ports")
+            .and_then(Value::as_array)
+            .map(|ports| {
+                ports
+                    .iter()
+                    .filter_map(|p| p.get("port").and_then(Value::as_u64))
+                    .filter_map(|p| u16::try_from(p).ok())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Agent build/version info (`{"version": "...", "protocol": n}`).
+    pub fn version(&self) -> Result<Value> {
+        self.request(json!({ "cmd": "version" }))
+    }
+
+    /// Fetch the real macOS app icon (64x64 32-bit BGRA) from `orchard-agent`, with local disk caching.
+    pub fn get_app_icon_bgra(&self, app: &str, size: u32) -> Option<(u32, Vec<u8>)> {
+        let safe: String = app
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let cache_dir = wsm_core::default_data_dir().join("icons");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let cache_bin = cache_dir.join(format!("{}_{size}.bgra", safe.to_ascii_lowercase()));
+        let expected_len = (size as usize) * (size as usize) * 4;
+        if let Ok(bytes) = std::fs::read(&cache_bin)
+            && bytes.len() == expected_len
+        {
+            return Some((size, bytes));
+        }
+
+        let v = self
+            .request(json!({ "cmd": "app_icon", "app": app, "size": size }))
+            .ok()?;
+        let b64 = v.get("bgra_b64")?.as_str()?;
+        let raw = decode_base64(b64)?;
+        if raw.len() != expected_len {
+            return None;
+        }
+        let _ = std::fs::write(&cache_bin, &raw);
+        Some((size, raw))
+    }
+}
+
+/// Write a top-down 32-bit BGRA icon buffer as a standard Windows `.ico` file.
+pub fn write_bgra_as_ico(size: u32, bgra: &[u8], out_path: &std::path::Path) -> Result<()> {
+    let w = size as usize;
+    let h = size as usize;
+    if bgra.len() != w * h * 4 {
+        bail!("invalid BGRA buffer length for {size}x{size} icon");
+    }
+    let and_row_bytes = w.div_ceil(32) * 4;
+    let and_mask_len = and_row_bytes * h;
+    let dib_size = 40 + bgra.len() + and_mask_len;
+
+    let mut ico = Vec::with_capacity(22 + dib_size);
+    // ICONDIR (6 bytes)
+    ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // type = ICO
+    ico.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+    // ICONDIRENTRY (16 bytes)
+    let dim_byte = if size >= 256 { 0u8 } else { size as u8 };
+    ico.push(dim_byte); // width
+    ico.push(dim_byte); // height
+    ico.push(0); // color count
+    ico.push(0); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // bit count
+    ico.extend_from_slice(&(dib_size as u32).to_le_bytes()); // bytes in res
+    ico.extend_from_slice(&22u32.to_le_bytes()); // image offset
+
+    // BITMAPINFOHEADER (40 bytes)
+    ico.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    ico.extend_from_slice(&(size as i32).to_le_bytes()); // biWidth
+    ico.extend_from_slice(&((size * 2) as i32).to_le_bytes()); // biHeight (XOR + AND)
+    ico.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    ico.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    ico.extend_from_slice(&(bgra.len() as u32).to_le_bytes()); // biSizeImage
+    ico.extend_from_slice(&0i32.to_le_bytes()); // XPelsPerMeter
+    ico.extend_from_slice(&0i32.to_le_bytes()); // YPelsPerMeter
+    ico.extend_from_slice(&0u32.to_le_bytes()); // ClrUsed
+    ico.extend_from_slice(&0u32.to_le_bytes()); // ClrImportant
+
+    // Bottom-up 32bpp BGRA pixels
+    for row in (0..h).rev() {
+        let off = row * w * 4;
+        ico.extend_from_slice(&bgra[off..off + w * 4]);
+    }
+    // AND mask (all 0s; alpha channel controls transparency)
+    ico.resize(ico.len() + and_mask_len, 0u8);
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, ico)?;
+    Ok(())
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut val: u32 = 0;
+    let mut bits: i32 = -8;
+    for b in input.bytes() {
+        let d = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return None,
+        };
+        val = (val << 6) | d;
+        bits += 6;
+        if bits >= 0 {
+            out.push(((val >> bits) & 0xFF) as u8);
+            bits -= 8;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::GuestActivity;
+
+    #[test]
+    fn hidden_windows_do_not_block_idle_but_work_does() {
+        let mut a = GuestActivity { app_windows: 3, ..Default::default() };
+        assert!(a.is_idle());
+        a.running_execs = 1;
+        assert!(!a.is_idle());
+        a.running_execs = 0;
+        a.shell_sessions = 1;
+        assert!(!a.is_idle());
+        a.shell_sessions = 0;
+        a.webdriver_sessions = 1;
+        assert!(!a.is_idle());
+    }
+}

@@ -65,7 +65,7 @@ impl ShaderCache {
         stage: ShaderStage,
         entry_point: &str,
         msl_source: &str,
-    ) -> Result<(Arc<SpirvModule>, bool, u64), MslTranslateError> {
+    ) -> CompileResult {
         let key = Self::fingerprint(stage, entry_point, msl_source);
         if let Some(existing) = self.entries.get(&key) {
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -97,7 +97,7 @@ impl ShaderCache {
     pub fn compile_batch_parallel(
         &self,
         shaders: &[(ShaderStage, String, String)],
-    ) -> Vec<Result<(Arc<SpirvModule>, bool, u64), MslTranslateError>> {
+    ) -> Vec<CompileResult> {
         self.pool.install(|| {
             shaders
                 .par_iter()
@@ -115,3 +115,6 @@ impl ShaderCache {
         }
     }
 }
+
+/// One shader compile: the module, whether it came from the cache, and the compile time in microseconds.
+pub type CompileResult = Result<(Arc<SpirvModule>, bool, u64), MslTranslateError>;

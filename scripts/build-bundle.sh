@@ -50,6 +50,16 @@ for candidate in /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd /u
   fi
 done
 
+# License texts for everything redistributed in the bundle (QEMU is GPL-2.0: ship its license
+# and record the exact version so users can obtain the matching source).
+LIC_OUT="$BUNDLE_DIR/runtime/licenses"
+mkdir -p "$LIC_OUT"
+cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$BUNDLE_DIR/"
+cp /usr/share/doc/qemu-system-x86/copyright "$LIC_OUT/QEMU-copyright"
+cp /usr/share/doc/ovmf/copyright "$LIC_OUT/OVMF-copyright"
+"$QEMU_BIN" --version | head -n 1 > "$LIC_OUT/QEMU-VERSION.txt"
+dpkg-query -W -f='${Package} ${Version}\n' qemu-system-x86 ovmf > "$LIC_OUT/PACKAGE-VERSIONS.txt" 2>/dev/null || true
+
 echo "[4/4] Creating single archive dist/orchard-wsm-linux-x86_64-full.tar.gz..."
 tar -czf "$DIST_DIR/orchard-wsm-linux-x86_64-full.tar.gz" -C "$BUNDLE_DIR" .
 ls -lh "$DIST_DIR/orchard-wsm-linux-x86_64-full.tar.gz"

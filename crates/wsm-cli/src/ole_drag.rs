@@ -2,11 +2,11 @@
 //! OUT of macOS (`wsm view` or any seamless app window) directly onto the Windows Desktop,
 //! Windows File Explorer, VS Code, browsers, or any other Windows drop target.
 
-use std::sync::OnceLock;
+use std::cell::Cell;
 
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_NOTIMPL,
-    HGLOBAL, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
+    GlobalFree, HGLOBAL, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{
     DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
@@ -21,7 +21,21 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::SHCreateStdEnumFmtEtc;
 use windows::core::{BOOL, Error, HRESULT, Result, implement};
 
-static OLE_INIT: OnceLock<()> = OnceLock::new();
+thread_local! {
+    /// `OleInitialize` is per-thread (it sets up an STA on the calling thread), so the
+    /// "already initialized" latch must be per-thread too.
+    static OLE_INIT: Cell<bool> = const { Cell::new(false) };
+}
+
+fn ensure_ole_initialized() {
+    OLE_INIT.with(|init| {
+        if !init.get() {
+            // S_FALSE (already initialized) still counts as success.
+            let ok = unsafe { OleInitialize(None) }.is_ok();
+            init.set(ok);
+        }
+    });
+}
 
 fn build_hdrop_hglobal(win_paths: &[String]) -> Option<HGLOBAL> {
     let mut wide: Vec<u16> = Vec::new();
@@ -42,6 +56,7 @@ fn build_hdrop_hglobal(win_paths: &[String]) -> Option<HGLOBAL> {
         let hmem = GlobalAlloc(GMEM_MOVEABLE, total).ok()?;
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
             return None;
         }
         std::ptr::write_bytes(ptr, 0, total);
@@ -185,9 +200,7 @@ pub fn start_windows_file_drag(win_paths: &[String]) -> bool {
         return false;
     }
 
-    OLE_INIT.get_or_init(|| unsafe {
-        let _ = OleInitialize(None);
-    });
+    ensure_ole_initialized();
 
     let data_obj: IDataObject = OrchardFileDataObject { paths: valid }.into();
     let drop_src: IDropSource = OrchardDropSource.into();

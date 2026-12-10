@@ -14,6 +14,7 @@ $ErrorActionPreference = "Stop"
 if (-not $SkipBuild) {
     Write-Host "[1/4] Building wsm.exe and wsmd.exe (release)..."
     cargo build --bin wsm --bin wsmd --release
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 }
 
 $distRoot = Join-Path $PSScriptRoot "..\dist"
@@ -76,6 +77,16 @@ if ($edkCode) {
 if ($edkVars) {
     Copy-Item $edkVars.FullName (Join-Path $fwOut "OVMF_VARS.fd")
 }
+
+# License texts for everything redistributed in the bundle (QEMU is GPL-2.0: ship its license
+# and record the exact version so users can obtain the matching source).
+$licOut = Join-Path $bundleDir "runtime\licenses"
+New-Item -ItemType Directory -Force -Path $licOut | Out-Null
+Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md" $bundleDir
+$qemuLicenses = Get-ChildItem -Path $QemuDir -File | Where-Object { $_.Name -match '^(COPYING|LICENSE)' }
+if (-not $qemuLicenses) { throw "QEMU license files (COPYING) not found in $QemuDir; refusing to redistribute QEMU without them." }
+$qemuLicenses | ForEach-Object { Copy-Item $_.FullName (Join-Path $licOut ("QEMU-" + $_.Name)) }
+(& (Join-Path $QemuDir "qemu-system-x86_64.exe") --version | Select-Object -First 1) | Set-Content (Join-Path $licOut "QEMU-VERSION.txt")
 
 Write-Host "[4/4] Creating single archive dist\orchard-wsm-windows-x86_64-full.zip..."
 $zipPath = Join-Path $distRoot "orchard-wsm-windows-x86_64-full.zip"

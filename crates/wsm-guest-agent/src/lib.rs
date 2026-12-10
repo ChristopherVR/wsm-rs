@@ -302,7 +302,7 @@ impl GuestAgentServer {
         let bundle_id = if target.contains('.') {
             target.to_string()
         } else {
-            format!("com.apple.{}", target)
+            format!("com.apple.{target}")
         };
         let title = if target.ends_with(".app") {
             Path::new(target)

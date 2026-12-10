@@ -105,8 +105,10 @@ impl SpirvModule {
     }
 }
 
-/// Reflect MSL resource bindings (`[[buffer(N)]]`, `[[texture(N)]]`, `[[sampler(N)]]`)
-/// and translate the Metal shader into a validated SPIR-V 1.5 binary module.
+/// Reflect MSL resource bindings (`[[buffer(N)]]`, `[[texture(N)]]`, `[[sampler(N)]]`) and
+/// emit a validated SPIR-V 1.5 module skeleton with the matching entry point and bindings.
+/// The shader body is not translated: the module is an empty function used for pipeline
+/// layout and cache benchmarking.
 pub fn translate_msl_to_spirv(
     stage: ShaderStage,
     entry_point: &str,

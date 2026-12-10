@@ -14,24 +14,32 @@
 //! ```
 
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use wsm_core::WsmConfig;
+use wsm_core::{WsmConfig, default_data_dir};
 
 use crate::agent_client::AgentClient;
 use crate::webdriver::SafariWebDriverClient;
 
 const SERVER_NAME: &str = "orchard-safari-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// MCP protocol revisions this server speaks, newest first. It only uses the tools capability,
+/// which is unchanged across these revisions.
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Default directory for files the MCP client asks to save (screenshots, PDFs, snapshots).
+pub fn default_mcp_output_dir() -> PathBuf {
+    std::env::temp_dir().join("wsm-mcp-output")
+}
 
 /// Run the stdio JSON-RPC 2.0 MCP server. All protocol traffic uses stdin/stdout;
 /// diagnostic output goes strictly to stderr.
-pub async fn run_mcp_server(config: WsmConfig, webdriver_url: String) -> Result<()> {
+pub async fn run_mcp_server(config: WsmConfig, webdriver_url: String, output_dir: PathBuf) -> Result<()> {
     // Keep `wsmd` alive while any MCP client is connected so idle auto-pause never freezes Safari.
     let stop_hb = Arc::new(AtomicBool::new(false));
     let stop_hb_bg = Arc::clone(&stop_hb);
@@ -57,7 +65,7 @@ pub async fn run_mcp_server(config: WsmConfig, webdriver_url: String) -> Result<
         }
     });
 
-    let mut state = McpServerState::new(config, webdriver_url);
+    let mut state = McpServerState::new(config, webdriver_url, output_dir);
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -78,14 +86,14 @@ pub async fn run_mcp_server(config: WsmConfig, webdriver_url: String) -> Result<
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Parse error: {e}") }
                 });
-                writeln!(stdout, "{}", err_resp)?;
+                writeln!(stdout, "{err_resp}")?;
                 stdout.flush()?;
                 continue;
             }
         };
 
         if let Some(resp) = state.handle_jsonrpc(req).await {
-            writeln!(stdout, "{}", resp)?;
+            writeln!(stdout, "{resp}")?;
             stdout.flush()?;
         }
     }
@@ -100,17 +108,77 @@ struct McpServerState {
     agent: AgentClient,
     wd: SafariWebDriverClient,
     wd_bootstrapped: bool,
+    output_dir: PathBuf,
+    /// The current document was tagged by `mark_document` before the running action.
+    document_marked: bool,
 }
 
 impl McpServerState {
-    fn new(config: WsmConfig, webdriver_url: String) -> Self {
+    fn new(config: WsmConfig, webdriver_url: String, output_dir: PathBuf) -> Self {
         let agent = AgentClient::new(&config.daemon.guest_agent_addr);
         Self {
             config,
             agent,
             wd: SafariWebDriverClient::new(webdriver_url),
             wd_bootstrapped: false,
+            output_dir,
+            document_marked: false,
         }
+    }
+
+    /// Resolve a client-supplied `filename` inside the output directory, creating parent folders.
+    fn output_path(&self, filename: &str) -> Result<PathBuf> {
+        let path = resolve_output_path(&self.output_dir, filename)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        Ok(path)
+    }
+
+    /// Copy a host file into the macOS guest so `safaridriver` (which runs inside macOS) can read
+    /// it. Paths that are not host files but are absolute POSIX paths are passed through as
+    /// paths that already exist in the guest.
+    fn stage_upload_in_guest(&self, path: &str) -> Result<String> {
+        let src = Path::new(path);
+        if !src.is_file() {
+            if path.starts_with('/') {
+                return Ok(path.to_string());
+            }
+            bail!("upload file not found on host: {path}");
+        }
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .context("upload path has no file name")?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let stage_id = format!("mcp-upload-{}-{nanos}", std::process::id());
+        let bridge_token = wsm_integration::agent::load_or_create_agent_token()?;
+        let drops_port = self.config.daemon.bridge_drops_port;
+
+        let drops = default_data_dir().join("drops").join("to-macos");
+        std::fs::create_dir_all(&drops)?;
+        let staged = drops.join(&stage_id);
+        std::fs::copy(src, &staged)
+            .with_context(|| format!("failed to stage {} for upload", src.display()))?;
+
+        let guest_dir = format!("/tmp/orchard-uploads/{stage_id}");
+        let guest_path = format!("{guest_dir}/{name}");
+        let script = format!(
+            "mkdir -p {} && curl -fsS http://10.0.2.2:{drops_port}/{bridge_token}/to-macos/{stage_id} -o {}",
+            sh_quote(&guest_dir),
+            sh_quote(&guest_path)
+        );
+        let result = self.agent.exec_command(&script, &[]);
+        let _ = std::fs::remove_file(&staged);
+        let (code, _, stderr) = result?;
+        if code != 0 {
+            bail!("failed to copy {path} into macOS (exit {code}): {}", stderr.trim());
+        }
+        Ok(guest_path)
     }
 
     async fn ensure_safari_ready(&mut self) -> Result<()> {
@@ -130,17 +198,13 @@ impl McpServerState {
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        // JSON-RPC notifications (no `id`) receive no response
-        if id.is_none() && method.starts_with("notifications/") {
-            return None;
-        }
+        // JSON-RPC notifications (no `id`) never receive a response
+        id.as_ref()?;
 
         let result = match method {
             "initialize" => {
-                let proto = params
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or("2024-11-05");
+                let requested = params.get("protocolVersion").and_then(Value::as_str);
+                let proto = negotiate_protocol_version(requested);
                 Ok(json!({
                     "protocolVersion": proto,
                     "capabilities": {
@@ -189,7 +253,59 @@ impl McpServerState {
         }
     }
 
+    /// Tag the current document before an action that may navigate (a click on a link, Enter
+    /// in a form), so [`Self::settle_navigation`] can tell whether a new page is loading.
+    async fn mark_document(&mut self) {
+        self.document_marked = self
+            .wd
+            .execute_script(
+                "window.__orchardMark = 1; window.__orchardLeaving = false; \
+                 window.addEventListener('beforeunload', () => { window.__orchardLeaving = true; }, { once: true }); \
+                 return true;",
+                vec![],
+            )
+            .await
+            .is_ok();
+    }
+
+    /// Like Playwright, report the page an action led to rather than the one it left: if the
+    /// action started a navigation, wait (bounded) until the new document has loaded.
+    async fn settle_navigation(&mut self) {
+        if !std::mem::take(&mut self.document_marked) {
+            return;
+        }
+        const PROBE: &str = "return { marked: window.__orchardMark === 1, leaving: !!window.__orchardLeaving, ready: document.readyState };";
+        let start = std::time::Instant::now();
+        let mut navigating = false;
+        loop {
+            let state = self.wd.execute_script(PROBE, vec![]).await.ok();
+            let marked = state.as_ref().and_then(|v| v.get("marked")).and_then(Value::as_bool);
+            let leaving = state.as_ref().and_then(|v| v.get("leaving")).and_then(Value::as_bool);
+            let ready = state.as_ref().and_then(|v| v.get("ready")).and_then(Value::as_str);
+            match (marked, leaving) {
+                // Old document, no navigation started: give it a short window to start one.
+                (Some(true), Some(false)) if !navigating => {
+                    if start.elapsed() > std::time::Duration::from_millis(400) {
+                        return;
+                    }
+                }
+                // A new document: done once it has loaded.
+                (Some(false), _) if ready == Some("complete") => {
+                    let _ = self.wd.ensure_shim().await;
+                    return;
+                }
+                // Unloading, or between documents (scripts can fail meanwhile).
+                _ => navigating = true,
+            }
+            if start.elapsed() > std::time::Duration::from_secs(15) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
     async fn page_state_markdown(&mut self, include_snapshot: bool) -> Result<String> {
+        self.settle_navigation().await;
         let url = self.wd.current_url().await.unwrap_or_default();
         let title = self.wd.title().await.unwrap_or_default();
         let mut out = format!("### Page\n- Page URL: {url}\n- Page Title: {title}\n");
@@ -209,6 +325,19 @@ impl McpServerState {
         }
 
         self.ensure_safari_ready().await?;
+
+        if matches!(
+            name,
+            "browser_click"
+                | "browser_type"
+                | "browser_press_key"
+                | "browser_fill_form"
+                | "browser_select_option"
+                | "browser_drag"
+                | "browser_mouse_click_xy"
+        ) {
+            self.mark_document().await;
+        }
 
         match name {
             // --- Navigation & Lifecycle ---
@@ -312,8 +441,9 @@ impl McpServerState {
                 let boxes = args.get("boxes").and_then(Value::as_bool).unwrap_or(false);
                 let snap = self.wd.snapshot(target, depth, boxes).await?;
                 if let Some(filename) = args.get("filename").and_then(Value::as_str) {
-                    std::fs::write(filename, &snap)?;
-                    return Ok(text_content(format!("Saved snapshot to {filename}")));
+                    let path = self.output_path(filename)?;
+                    std::fs::write(&path, &snap)?;
+                    return Ok(text_content(format!("Saved snapshot to {}", path.display())));
                 }
                 let url = self.wd.current_url().await.unwrap_or_default();
                 let title = self.wd.title().await.unwrap_or_default();
@@ -329,14 +459,10 @@ impl McpServerState {
                 };
                 if let Some(filename) = args.get("filename").and_then(Value::as_str) {
                     let raw = decode_base64(&b64)?;
-                    if let Some(p) = Path::new(filename).parent()
-                        && !p.as_os_str().is_empty()
-                    {
-                        let _ = std::fs::create_dir_all(p);
-                    }
-                    std::fs::write(filename, raw)?;
+                    let path = self.output_path(filename)?;
+                    std::fs::write(&path, raw)?;
                     return Ok(vec![
-                        json!({ "type": "text", "text": format!("Saved Safari screenshot to {filename}") }),
+                        json!({ "type": "text", "text": format!("Saved Safari screenshot to {}", path.display()) }),
                         json!({ "type": "image", "data": b64, "mimeType": "image/png" }),
                     ]);
                 }
@@ -352,8 +478,9 @@ impl McpServerState {
                     .unwrap_or("safari-page.pdf");
                 let b64 = self.wd.print_pdf_base64().await?;
                 let raw = decode_base64(&b64)?;
-                std::fs::write(filename, raw)?;
-                Ok(text_content(format!("Saved PDF to {filename}")))
+                let path = self.output_path(filename)?;
+                std::fs::write(&path, raw)?;
+                Ok(text_content(format!("Saved PDF to {}", path.display())))
             }
             "browser_console_messages" => {
                 self.wd.ensure_shim().await?;
@@ -385,8 +512,9 @@ impl McpServerState {
                     lines.join("\n")
                 };
                 if let Some(filename) = args.get("filename").and_then(Value::as_str) {
-                    std::fs::write(filename, &out)?;
-                    return Ok(text_content(format!("Saved console messages to {filename}")));
+                    let path = self.output_path(filename)?;
+                    std::fs::write(&path, &out)?;
+                    return Ok(text_content(format!("Saved console messages to {}", path.display())));
                 }
                 Ok(text_content(out))
             }
@@ -419,8 +547,9 @@ impl McpServerState {
                     lines.join("\n")
                 };
                 if let Some(filename) = args.get("filename").and_then(Value::as_str) {
-                    std::fs::write(filename, &out)?;
-                    return Ok(text_content(format!("Saved network requests to {filename}")));
+                    let path = self.output_path(filename)?;
+                    std::fs::write(&path, &out)?;
+                    return Ok(text_content(format!("Saved network requests to {}", path.display())));
                 }
                 Ok(text_content(out))
             }
@@ -442,8 +571,9 @@ impl McpServerState {
                     .await?;
                 let formatted = serde_json::to_string_pretty(&res)?;
                 if let Some(filename) = args.get("filename").and_then(Value::as_str) {
-                    std::fs::write(filename, &formatted)?;
-                    return Ok(text_content(format!("Saved evaluation result to {filename}")));
+                    let path = self.output_path(filename)?;
+                    std::fs::write(&path, &formatted)?;
+                    return Ok(text_content(format!("Saved evaluation result to {}", path.display())));
                 }
                 Ok(text_content(format!("### Result\n```json\n{formatted}\n```")))
             }
@@ -628,9 +758,16 @@ impl McpServerState {
                     .and_then(Value::as_array)
                     .ok_or_else(|| anyhow::anyhow!("Missing 'paths' array"))?;
                 let target = get_target(args).unwrap_or("input[type='file']");
+                let guest_paths = paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|p| self.stage_upload_in_guest(p))
+                    .collect::<Result<Vec<_>>>()?;
+                if guest_paths.is_empty() {
+                    bail!("'paths' must contain at least one file path");
+                }
                 let elem = self.wd.find_element_by_target(target).await?;
-                let joined: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
-                self.wd.element_send_keys(&elem, &joined.join("\n")).await?;
+                self.wd.element_send_keys(&elem, &guest_paths.join("\n")).await?;
                 Ok(text_content(self.page_state_markdown(true).await?))
             }
 
@@ -884,6 +1021,45 @@ impl McpServerState {
         self.wd.execute_script(&script, vec![]).await?;
         Ok(text_content(format!("Cleared {store}.")))
     }
+}
+
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|r| SUPPORTED_PROTOCOL_VERSIONS.iter().copied().find(|v| *v == r))
+        .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0])
+}
+
+/// Map a client-supplied file name to a path inside `output_dir`. Relative names are joined to
+/// the output directory; absolute names are accepted only if they already point inside it.
+/// Anything that could escape the directory (`..`, drive prefixes, other roots) is refused so a
+/// page under test cannot steer the agent into writing arbitrary host files.
+fn resolve_output_path(output_dir: &Path, filename: &str) -> Result<PathBuf> {
+    let requested = Path::new(filename);
+    let relative = if requested.is_absolute() {
+        requested.strip_prefix(output_dir).map_err(|_| {
+            anyhow::anyhow!(
+                "refusing to write '{filename}': files can only be saved inside the MCP output directory {} (pass a relative name, or start `wsm mcp` with --output-dir)",
+                output_dir.display()
+            )
+        })?
+    } else {
+        requested
+    };
+    if relative
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        bail!("refusing to write '{filename}': path must stay inside {}", output_dir.display());
+    }
+    if relative.file_name().is_none() {
+        bail!("'{filename}' is not a file name");
+    }
+    Ok(output_dir.join(relative))
+}
+
+/// Single-quote a value for the guest's `zsh -lc` command line.
+pub(crate) fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn text_content(text: impl Into<String>) -> Vec<Value> {
@@ -1195,7 +1371,11 @@ mod tests {
 
     #[tokio::test]
     async fn handles_mcp_initialize_ping_and_tools_list_without_booting_vm() {
-        let mut st = McpServerState::new(WsmConfig::default(), "http://127.0.0.1:4444".into());
+        let mut st = McpServerState::new(
+            WsmConfig::default(),
+            "http://127.0.0.1:4444".into(),
+            default_mcp_output_dir(),
+        );
         let init = st
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0",
@@ -1206,6 +1386,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(init.pointer("/result/serverInfo/name").and_then(Value::as_str), Some(SERVER_NAME));
+        assert_eq!(init.pointer("/result/protocolVersion").and_then(Value::as_str), Some("2024-11-05"));
 
         let list = st
             .handle_jsonrpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
@@ -1217,6 +1398,57 @@ mod tests {
             .handle_jsonrpc(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
             .await;
         assert!(notif.is_none());
+
+        // Any message without an id is a notification and must never be answered.
+        let unknown_notif = st
+            .handle_jsonrpc(json!({ "jsonrpc": "2.0", "method": "tools/list" }))
+            .await;
+        assert!(unknown_notif.is_none());
+
+        let unknown_method = st
+            .handle_jsonrpc(json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }))
+            .await
+            .unwrap();
+        assert_eq!(unknown_method.pointer("/error/code").and_then(Value::as_i64), Some(-32601));
+    }
+
+    #[test]
+    fn negotiates_supported_protocol_versions() {
+        assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate_protocol_version(Some("2099-01-01")), SUPPORTED_PROTOCOL_VERSIONS[0]);
+        assert_eq!(negotiate_protocol_version(None), SUPPORTED_PROTOCOL_VERSIONS[0]);
+    }
+
+    #[test]
+    fn output_paths_are_confined_to_the_output_directory() {
+        let dir = std::env::temp_dir().join("wsm-mcp-output-test");
+        assert_eq!(resolve_output_path(&dir, "shot.png").unwrap(), dir.join("shot.png"));
+        assert_eq!(
+            resolve_output_path(&dir, "runs/1/page.pdf").unwrap(),
+            dir.join("runs").join("1").join("page.pdf")
+        );
+        let inside = dir.join("inside.yaml");
+        assert_eq!(resolve_output_path(&dir, inside.to_str().unwrap()).unwrap(), inside);
+
+        assert!(resolve_output_path(&dir, "../escape.txt").is_err());
+        assert!(resolve_output_path(&dir, "a/../../escape.txt").is_err());
+        assert!(resolve_output_path(&dir, "").is_err());
+        let outside = std::env::temp_dir().join("elsewhere.txt");
+        assert!(resolve_output_path(&dir, outside.to_str().unwrap()).is_err());
+        #[cfg(windows)]
+        {
+            assert!(resolve_output_path(&dir, r"C:\Windows\evil.dll").is_err());
+            assert!(resolve_output_path(&dir, r"C:evil.dll").is_err());
+            assert!(resolve_output_path(&dir, r"\\server\share\x.txt").is_err());
+        }
+        #[cfg(not(windows))]
+        assert!(resolve_output_path(&dir, "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn quotes_guest_shell_arguments() {
+        assert_eq!(sh_quote("/tmp/a b"), "'/tmp/a b'");
+        assert_eq!(sh_quote("it's; rm -rf ~"), "'it'\\''s; rm -rf ~'");
     }
 
     #[test]

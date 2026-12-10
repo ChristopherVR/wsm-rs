@@ -1,0 +1,105 @@
+//! Drops server: two-way drag and drop staging plus host port discovery.
+
+use hyper::body::Incoming;
+use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use hyper::{Method, Request, Response, StatusCode};
+
+use super::{
+    Body, BridgeState, decode_segment, file_body, full, ports, status, write_body_to_file,
+};
+
+pub(super) async fn handle(
+    state: &BridgeState,
+    req: Request<Incoming>,
+    rest: &str,
+) -> Response<Body> {
+    let method = req.method().clone();
+    if rest == "host-ports" {
+        if method != Method::GET && method != Method::HEAD {
+            return status(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        let excluded = state.excluded_ports.clone();
+        let ports = tokio::task::spawn_blocking(move || ports::listening_host_ports(&excluded))
+            .await
+            .unwrap_or_default();
+        let body = serde_json::json!({ "ports": ports }).to_string();
+        let mut r = Response::new(full(body));
+        r.headers_mut()
+            .insert(CONTENT_TYPE, "application/json".parse().expect("static"));
+        r.headers_mut()
+            .insert(CACHE_CONTROL, "no-store".parse().expect("static"));
+        return r;
+    }
+
+    if rest == "interop/exec" {
+        if method != Method::POST {
+            return status(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if !state.interop {
+            return status(StatusCode::FORBIDDEN);
+        }
+        return super::interop::exec(state, req).await;
+    }
+
+    if let Some(raw) = rest.strip_prefix("to-macos/") {
+        if method != Method::GET && method != Method::HEAD {
+            return status(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        let Some(name) = single_name(raw) else {
+            return status(StatusCode::NOT_FOUND);
+        };
+        let path = state.drops_dir.join("to-macos").join(name);
+        let Ok(file) = tokio::fs::File::open(&path).await else {
+            return status(StatusCode::NOT_FOUND);
+        };
+        let len = match file.metadata().await {
+            Ok(m) if m.is_file() => m.len(),
+            _ => return status(StatusCode::NOT_FOUND),
+        };
+        let body = if method == Method::HEAD {
+            super::empty()
+        } else {
+            file_body(file, len)
+        };
+        let mut r = Response::new(body);
+        r.headers_mut().insert(CONTENT_LENGTH, len.into());
+        r.headers_mut().insert(
+            CONTENT_TYPE,
+            "application/octet-stream".parse().expect("static"),
+        );
+        return r;
+    }
+
+    if let Some(raw) = rest.strip_prefix("from-macos/") {
+        if method != Method::PUT {
+            return status(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        let Some(name) = single_name(raw) else {
+            return status(StatusCode::BAD_REQUEST);
+        };
+        let dir = state.drops_dir.join("from-macos");
+        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+            tracing::warn!("host bridge: creating {}: {e}", dir.display());
+            return status(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let path = dir.join(name);
+        return match write_body_to_file(req.into_body(), &path).await {
+            Ok(_) => Response::new(full(format!("{}\n", path.display()))),
+            Err(e) => {
+                tracing::warn!("host bridge: drop from macOS {}: {e}", path.display());
+                let _ = tokio::fs::remove_file(&path).await;
+                status(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        };
+    }
+
+    status(StatusCode::NOT_FOUND)
+}
+
+/// A single file name (no directories) from a raw, percent-encoded path tail.
+fn single_name(raw: &str) -> Option<String> {
+    if raw.contains('/') {
+        return None;
+    }
+    decode_segment(raw)
+}

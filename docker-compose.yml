@@ -5,11 +5,11 @@ services:
       dockerfile: Dockerfile
     container_name: orchard-wsm
     restart: unless-stopped
-    devices:
-      # Hardware virtualization (Linux KVM) and host-guest vsock
-      - /dev/kvm:/dev/kvm
-      # GPU passthrough for Metal-to-Vulkan vGPU acceleration
-      - /dev/dri:/dev/dri
+    # The default command below runs the simulator smoke test, which needs no devices. For a real
+    # macOS guest, uncomment these (Linux hosts only) and remove --simulator from `command`.
+    # devices:
+    #   - /dev/kvm:/dev/kvm   # hardware virtualization (KVM)
+    #   - /dev/dri:/dev/dri   # GPU passthrough for Vulkan
     ports:
       # wsmd control plane
       - "127.0.0.1:47900:47900"
@@ -17,6 +17,8 @@ services:
       - "127.0.0.1:4444:4444"
     environment:
       - RUST_LOG=info
+      # Your Apple SMC key (never commit it). See docs/apple-smc-key.md
+      - WSM_APPLE_SMC_KEY=${WSM_APPLE_SMC_KEY:-}
       - WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0}
       - DISPLAY=${DISPLAY:-:0}
       - XDG_RUNTIME_DIR=/tmp/runtime-dir

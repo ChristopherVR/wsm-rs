@@ -6,12 +6,14 @@
 pub mod capabilities;
 pub mod config;
 pub mod shm;
+pub mod smc_key;
 pub mod telemetry;
 
 pub use capabilities::{HostCapabilities, HostOs, HypervisorKind, detect_host_capabilities};
 pub use config::{
     AudioConfig, CompositorConfig, DevicesConfig, GpuBackendKind, GpuConfig, KeyboardRemapMode,
-    NetworkMode, SharedFolderConfig, VmConfig, WsmConfig, default_config_path, default_data_dir,
+    AutomountConfig, DaemonConfig, InteropConfig, NetworkMode, SharedFolderConfig, VmConfig, WsmConfig, default_config_path,
+    default_data_dir,
 };
 pub use shm::{ShmError, ShmSurfaceRing};
 pub use telemetry::{LatencySummary, TelemetrySnapshot, WsmTelemetry};

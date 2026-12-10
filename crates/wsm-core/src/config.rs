@@ -15,6 +15,42 @@ pub struct WsmConfig {
     pub devices: DevicesConfig,
     pub shared_folders: Vec<SharedFolderConfig>,
     pub daemon: DaemonConfig,
+    /// Running host programs from inside macOS (like WSL interop).
+    #[serde(default)]
+    pub interop: InteropConfig,
+    /// Mounting the host drives in macOS at /Volumes/Host (like WSL automount).
+    #[serde(default)]
+    pub automount: AutomountConfig,
+}
+
+/// WSL-style automount settings (`[automount]` in wsm.toml).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomountConfig {
+    /// Mount the host drives at /Volumes/Host whenever macOS starts (on by default).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for AutomountConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// WSL-style interop settings (`[interop]` in wsm.toml).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InteropConfig {
+    /// Let macOS run host programs (`wsmhost notepad.exe file.txt`, or just `notepad.exe` in
+    /// zsh). On by default, as in WSL. Any software inside macOS can then run programs on the
+    /// host as you; set `enabled = false` to turn it off.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for InteropConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,8 +58,11 @@ pub struct VmConfig {
     pub name: String,
     pub vcpus: u32,
     pub memory_mb: u64,
-    pub balloon_min_mb: u64,
     pub disk_image: PathBuf,
+    /// macOS installer or recovery image (`.dmg`, `.iso`, or raw `.img`) to boot from while
+    /// the disk is still empty. Ignored once macOS is installed.
+    #[serde(default)]
+    pub install_media: Option<PathBuf>,
     pub opencore_image: PathBuf,
     pub ovmf_code: PathBuf,
     pub ovmf_vars: PathBuf,
@@ -40,6 +79,10 @@ pub struct VmConfig {
     /// Optional: gracefully shut down a paused VM after N additional seconds to reclaim all RAM (0 = disabled).
     #[serde(default)]
     pub idle_shutdown_secs: u64,
+    /// Make TCP servers listening inside macOS reachable at the same port on host localhost
+    /// (like WSL's `localhostForwarding`). Ports already in use on the host are skipped.
+    #[serde(default = "default_true")]
+    pub localhost_forwarding: bool,
     /// Enable QEMU I/O threads per VirtIO block device for high disk concurrency.
     pub enable_iothreads: bool,
     /// Pin vCPU threads to host physical cores when supported.
@@ -176,6 +219,62 @@ pub struct DaemonConfig {
     pub qmp_addr: String,
     /// Worker thread count for async Tokio runtime (0 = auto-detect logical CPUs).
     pub worker_threads: usize,
+    /// Loopback VNC endpoint QEMU serves the macOS display on (port 5900 + display number).
+    #[serde(default = "default_vnc_addr")]
+    pub vnc_addr: String,
+    /// Host loopback port forwarded to `safaridriver` (guest port 4444).
+    #[serde(default = "default_webdriver_port")]
+    pub webdriver_port: u16,
+    /// Host bridge file-drop server port (macOS reaches it at 10.0.2.2:<port>).
+    #[serde(default = "default_bridge_drops_port")]
+    pub bridge_drops_port: u16,
+    /// Host bridge WebDAV port that macOS mounts as /Volumes/Host.
+    #[serde(default = "default_bridge_webdav_port")]
+    pub bridge_webdav_port: u16,
+}
+
+fn default_vnc_addr() -> String {
+    "127.0.0.1:5900".into()
+}
+fn default_webdriver_port() -> u16 {
+    4444
+}
+fn default_bridge_drops_port() -> u16 {
+    47905
+}
+fn default_bridge_webdav_port() -> u16 {
+    47906
+}
+
+impl DaemonConfig {
+    /// Ports for the `index`-th instance (0 = the default instance). Each instance gets its own
+    /// block so several macOS instances can run side by side, like WSL distributions.
+    pub fn for_instance(index: u16) -> Self {
+        let base = 47900 + index * 10;
+        Self {
+            control_addr: format!("127.0.0.1:{base}"),
+            guest_agent_addr: format!("127.0.0.1:{}", base + 1),
+            qmp_addr: format!("127.0.0.1:{}", base + 2),
+            worker_threads: 0,
+            vnc_addr: format!("127.0.0.1:{}", 5900 + index),
+            webdriver_port: if index == 0 { 4444 } else { 44440 + index },
+            bridge_drops_port: base + 5,
+            bridge_webdav_port: base + 6,
+        }
+    }
+
+    /// The VNC port parsed from `vnc_addr`.
+    pub fn vnc_port(&self) -> u16 {
+        self.vnc_addr
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse().ok())
+            .unwrap_or(5900)
+    }
+
+    /// `http://127.0.0.1:<webdriver_port>`.
+    pub fn webdriver_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.webdriver_port)
+    }
 }
 
 impl Default for WsmConfig {
@@ -252,8 +351,8 @@ impl Default for WsmConfig {
                 name: "wsm-macos-default".to_string(),
                 vcpus: vm_vcpus,
                 memory_mb: 8192,
-                balloon_min_mb: 2048,
                 disk_image: base_dir.join("images").join("macos.qcow2"),
+                install_media: None,
                 opencore_image: reims_oc.unwrap_or_else(|| fw_dir.join("OpenCore.qcow2")),
                 ovmf_code: reims_ovmf_code.unwrap_or_else(|| fw_dir.join("OVMF_CODE.fd")),
                 ovmf_vars: reims_ovmf_vars.unwrap_or_else(|| fw_dir.join("OVMF_VARS.fd")),
@@ -263,6 +362,7 @@ impl Default for WsmConfig {
                 network_mode: NetworkMode::UserSlirp,
                 idle_pause_secs: 300,
                 idle_shutdown_secs: 0,
+                localhost_forwarding: true,
                 enable_iothreads: true,
                 pin_vcpus: true,
             },
@@ -298,12 +398,9 @@ impl Default for WsmConfig {
             },
             devices: DevicesConfig::default(),
             shared_folders,
-            daemon: DaemonConfig {
-                control_addr: "127.0.0.1:47900".to_string(),
-                guest_agent_addr: "127.0.0.1:47901".to_string(),
-                qmp_addr: "127.0.0.1:47902".to_string(),
-                worker_threads: 0,
-            },
+            daemon: DaemonConfig::for_instance(0),
+            interop: InteropConfig::default(),
+            automount: AutomountConfig::default(),
         }
     }
 }
@@ -344,5 +441,19 @@ pub fn default_data_dir() -> PathBuf {
         dirs.data_local_dir().to_path_buf()
     } else {
         PathBuf::from(".wsm-data")
+    }
+}
+
+#[cfg(test)]
+mod interop_default_tests {
+    use super::*;
+
+    #[test]
+    fn interop_is_on_by_default_and_can_be_turned_off() {
+        assert!(WsmConfig::default().interop.enabled);
+        let off: InteropConfig = toml::from_str("enabled = false").unwrap();
+        assert!(!off.enabled);
+        let empty: InteropConfig = toml::from_str("").unwrap();
+        assert!(empty.enabled);
     }
 }

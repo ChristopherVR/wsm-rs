@@ -1,7 +1,9 @@
 //! # wsm-gpu
 //!
-//! High-performance, multi-threaded Metal-to-Vulkan virtual GPU engine:
-//! - MSL (Metal Shading Language) -> SPIR-V 1.5 binary translator & validator
+//! Host-side GPU utilities for Orchard. Metal shaders inside macOS run on the third-party
+//! `reims-vgpu` QEMU device, not on this crate.
+//! - MSL (Metal Shading Language) binding reflection plus SPIR-V 1.5 module scaffolding
+//!   (header, entry point, and decorated bindings; shader bodies are not translated)
 //! - Concurrent SHA-256 content-addressed shader & pipeline cache (in-memory + disk)
 //! - Parallel 64x64 dirty-tile framebuffer diffing & compositing (`rayon`)
 //! - Dynamic Vulkan loader probe (`vulkan-1.dll` / `libvulkan.so.1`) with software fallback

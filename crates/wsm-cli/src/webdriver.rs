@@ -211,7 +211,9 @@ pub const ORCHARD_MCP_SHIM_JS: &str = r#"
         state.refs.set(ref, el);
         el.setAttribute('data-orchard-ref', ref);
         const name = accessibleName(el);
-        const attrs = [`ref=${ref}`];
+        // Same layout as @playwright/mcp ARIA snapshots: one [attr] per bracket, the ref last,
+        // a textbox value after a colon, and a link's URL as a `/url:` child line.
+        const attrs = [];
         if (el.tagName === 'H1' || el.tagName === 'H2' || el.tagName === 'H3' || el.tagName === 'H4' || el.tagName === 'H5' || el.tagName === 'H6') {
           attrs.push(`level=${el.tagName.slice(1)}`);
         }
@@ -219,20 +221,26 @@ pub const ORCHARD_MCP_SHIM_JS: &str = r#"
         if (el.checked) attrs.push('checked');
         if (el.selected) attrs.push('selected');
         if (el.getAttribute('aria-expanded') === 'true') attrs.push('expanded');
-        if (document.activeElement === el) attrs.push('focused');
-        if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && el.type !== 'password' && el.value) {
-          attrs.push(`value=${JSON.stringify(String(el.value).slice(0, 80))}`);
-        }
-        if (el.tagName === 'A' && el.getAttribute('href')) {
-          attrs.push(`href=${JSON.stringify(el.getAttribute('href').slice(0, 120))}`);
-        }
+        if (document.activeElement === el) attrs.push('active');
         if (includeBoxes) {
           const r = el.getBoundingClientRect();
           attrs.push(`box=${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.width)},${Math.round(r.height)}`);
         }
+        attrs.push(`ref=${ref}`);
         const indent = '  '.repeat(depth);
         const label = name ? ` ${JSON.stringify(name)}` : '';
-        lines.push(`${indent}- ${role}${label} [${attrs.join(' ')}]`);
+        let value = '';
+        if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && el.type !== 'password' && el.value) {
+          value = `: ${JSON.stringify(String(el.value).slice(0, 80))}`;
+        }
+        const href = el.tagName === 'A' ? el.getAttribute('href') : null;
+        const brackets = attrs.map(a => `[${a}]`).join(' ');
+        lines.push(`${indent}- ${role}${label} ${brackets}${href ? ':' : value}`);
+        if (href) {
+          let url = href;
+          try { url = new URL(href, document.baseURI).href; } catch (_) {}
+          lines.push(`${indent}  - /url: ${url.slice(0, 200)}`);
+        }
         nextDepth = depth + 1;
       }
 

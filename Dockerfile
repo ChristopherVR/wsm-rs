@@ -1,11 +1,19 @@
 # Multi-stage Dockerfile for Orchard (wsm-rs) macOS Subsystem on Linux / CI (KVM + Vulkan + Wayland/X11)
-FROM rust:1.86-bookworm AS builder
+FROM rust:1.88-bookworm AS builder
+
+# Headers for the Linux viewer (winit / softbuffer / arboard on Wayland + X11)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev \
+    libxi-dev libx11-xcb-dev libxcb1-dev \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# `wsm` embeds the in-guest agent sources (orchard-agent.swift, install-agent.sh, wsmhost.py)
+COPY scripts ./scripts
 
-RUN cargo build --bin wsm --release
+RUN cargo build --locked --bin wsm --bin wsmd --release
 
 FROM debian:bookworm-slim AS runtime
 
@@ -18,10 +26,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     mesa-vulkan-drivers \
     libwayland-client0 \
     libx11-6 \
+    libx11-xcb1 \
+    libxkbcommon0 \
+    libxcursor1 \
+    libxrandr2 \
+    libxi6 \
     pipewire \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/wsm /usr/local/bin/wsm
+COPY --from=builder /src/target/release/wsmd /usr/local/bin/wsmd
 
 # Control plane (47900), guest agent (47901), QMP (47902), safaridriver WebDriver (4444)
 EXPOSE 47900 47901 47902 4444

@@ -3,6 +3,9 @@ name = "wsm-hypervisor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "Cross-platform WHPX (Windows) and KVM (Linux) hypervisor orchestrator and QMP client for WSM-RS"
 
 [dependencies]
