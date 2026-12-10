@@ -615,15 +615,14 @@ fi
                 vec![json!(target)],
             )
             .await?;
-        if let Some(obj) = val.as_object() {
-            if let Some(id) = obj
+        if let Some(obj) = val.as_object()
+            && let Some(id) = obj
                 .get("element-6066-11e4-a52e-4f735466cecf")
                 .or_else(|| obj.get("ELEMENT"))
                 .and_then(Value::as_str)
             {
                 return Ok(id.to_string());
             }
-        }
         bail!("Element not found for target '{target}'")
     }
 

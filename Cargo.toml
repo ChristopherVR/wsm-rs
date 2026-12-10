@@ -19,7 +19,6 @@ rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ChristopherVR/wsm-rs"
 publish = false
-description = "macOS Subsystem for Windows and Linux: run macOS apps as native host windows"
 
 [workspace.dependencies]
 # Async & Concurrency

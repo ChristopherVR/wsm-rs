@@ -592,6 +592,11 @@ pub fn cmd_autologin(
 
 /// List or trigger an official Apple macOS 26 Tahoe full installer upgrade inside the guest.
 pub fn cmd_upgrade_macos(config: &WsmConfig, version: Option<String>, fetch: bool) -> Result<()> {
+    if let Some(v) = version.as_deref()
+        && wsm_integration::apple_recovery::is_apple_silicon_only(v)
+    {
+        bail!("{}", wsm_integration::apple_recovery::APPLE_SILICON_ONLY);
+    }
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);
     if !agent.ping() {
         bail!("orchard-agent is not reachable at {}.", config.daemon.guest_agent_addr);
@@ -667,14 +672,13 @@ fn find_qemu_img(config: &WsmConfig) -> Result<PathBuf> {
     } else {
         "qemu-img"
     };
-    if let Some(q) = &config.vm.qemu_binary {
-        if let Some(dir) = q.parent() {
+    if let Some(q) = &config.vm.qemu_binary
+        && let Some(dir) = q.parent() {
             let cand = dir.join(exe);
             if cand.is_file() {
                 return Ok(cand);
             }
         }
-    }
     let data_rt = default_data_dir().join("runtime");
     for cand in [
         data_rt.join("reims-vgpu").join("qemu").join("bin").join(exe),

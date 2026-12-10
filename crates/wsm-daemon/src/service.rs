@@ -368,13 +368,11 @@ impl WsmDaemon {
                     if self
                         .send_to_guest(WsmMessage::Control(ControlMessage::ListAppsRequest))
                         .is_ok()
-                    {
-                        if let Ok(Ok(apps)) =
+                        && let Ok(Ok(apps)) =
                             tokio::time::timeout(std::time::Duration::from_secs(3), rx).await
                         {
                             return DaemonResponse::Apps(apps);
                         }
-                    }
                 }
                 DaemonResponse::Apps(self.cached_apps.read().clone())
             }
@@ -722,13 +720,12 @@ impl WsmDaemon {
                                     // Coalesce bursts (an editor saving, a git checkout).
                                     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                                     changes.borrow_and_update();
-                                    if inv.vm.status().state == VmState::Running {
-                                        if let Err(e) =
+                                    if inv.vm.status().state == VmState::Running
+                                        && let Err(e) =
                                             inv.agent_call(|a| a.invalidate_host_cache()).await
                                         {
                                             debug!(error = %e, "could not invalidate macOS host-share cache");
                                         }
-                                    }
                                 }
                             });
                             Some(h)
