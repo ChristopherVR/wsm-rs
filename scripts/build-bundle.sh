@@ -10,8 +10,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "[1/4] Building wsm and wsmd (release)..."
-cargo build --bin wsm --bin wsmd --release
+# SKIP_BUILD=1 uses binaries already in target/release (the release workflow builds them on
+# an older distribution so they run on older glibc versions).
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  echo "[1/4] Building wsm and wsmd (release)..."
+  cargo build --bin wsm --bin wsmd --release
+fi
 
 DIST_DIR="$ROOT_DIR/dist"
 BUNDLE_DIR="$DIST_DIR/orchard-wsm-linux-x86_64-full"

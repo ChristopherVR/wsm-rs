@@ -89,8 +89,28 @@ jobs:
             pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev \
             libxi-dev libx11-xcb-dev libxcb1-dev
 
+      # Build on Ubuntu 22.04 (glibc 2.35) rather than the runner's newer Ubuntu, so the
+      # binaries also run on Ubuntu 22.04+, Debian 12+, Fedora 36+ and similar.
+      - name: Build wsm and wsmd for older glibc
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e HOST_IDS="$(id -u):$(id -g)" ubuntu:22.04 bash -c '
+            set -euo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq curl ca-certificates build-essential pkg-config libxkbcommon-dev \
+              libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb1-dev >/dev/null
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            cargo build --locked --release --bin wsm --bin wsmd
+            chown -R "$HOST_IDS" target'
+          for b in wsm wsmd; do
+            need=$(objdump -T "target/release/$b" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+            echo "$b requires $need"
+            [ "$(printf '%s\nGLIBC_2.35\n' "$need" | sort -V | tail -1)" = "GLIBC_2.35" ] || { echo "$b needs a newer glibc than 2.35"; exit 1; }
+          done
+
       - name: Build all-in-one Linux release bundle
-        run: bash ./scripts/build-bundle.sh
+        run: SKIP_BUILD=1 bash ./scripts/build-bundle.sh
 
       - name: Stage installer next to binaries
         run: cp scripts/install.sh dist/install.sh
