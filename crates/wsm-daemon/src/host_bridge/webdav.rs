@@ -455,7 +455,7 @@ async fn propfind(
                 .await
                 .unwrap_or_default();
                 for info in infos {
-                    push_entry(&mut out, &href(state, &[info.name.clone()], true), &info);
+                    push_entry(&mut out, &href(state, std::slice::from_ref(&info.name), true), &info);
                 }
             }
             multistatus(out)

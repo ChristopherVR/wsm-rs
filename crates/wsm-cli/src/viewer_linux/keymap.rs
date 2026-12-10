@@ -142,11 +142,10 @@ pub fn resolve_keysym(
         if let Some(ks) = physical_keysym(code) {
             return Some(ks);
         }
-        if let Key::Character(_) = logical {
-            if let Some(ks) = keypad_keysym(code) {
+        if let Key::Character(_) = logical
+            && let Some(ks) = keypad_keysym(code) {
                 return Some(ks);
             }
-        }
     }
     let pick = |k: &Key| -> Option<u32> {
         match k {
@@ -160,11 +159,10 @@ pub fn resolve_keysym(
             _ => None,
         }
     };
-    if chord_modifier_held {
-        if let Some(ks) = pick(unmodified) {
+    if chord_modifier_held
+        && let Some(ks) = pick(unmodified) {
             return Some(ks);
         }
-    }
     pick(logical).or_else(|| pick(unmodified))
 }
 

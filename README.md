@@ -30,13 +30,13 @@ Inspired by WSL/WSLg and [mxhm11cr/WSM](https://github.com/mxhm11cr/WSM), **Orch
 
 ## See It in Action
 
-Recorded on Windows 11 with the macOS 15 VM running under WHPX. Click a picture to play the video.
+Recorded on Windows 11 with the macOS 15 VM running under WHPX. The previews play sped up; click one for the full-length video.
 
 | | |
 |---|---|
-| [![WSL-style CLI](docs/media/wsl-style-cli.png)](docs/media/wsl-style-cli.mp4)<br>**WSL-style CLI:** status, host drives, path translation, Windows interop, localhost forwarding | [![macOS shell](docs/media/macos-shell.png)](docs/media/macos-shell.mp4)<br>**`wsm` opens a macOS shell:** run Windows programs from zsh, Ctrl+C, live terminal size |
-| [![Build a SwiftUI app](docs/media/build-swiftui-app.png)](docs/media/build-swiftui-app.mp4)<br>**Build a SwiftUI app** from a Windows folder and run it as a native window ([example](examples/hello-swiftui)) | [![Install a dmg](docs/media/install-dmg.png)](docs/media/install-dmg.mp4)<br>**Install a `.dmg`** from Windows and launch the app seamlessly |
-| [![MCP Safari](docs/media/mcp-safari.png)](docs/media/mcp-safari.mp4)<br>**`wsm mcp`:** an AI agent drives real Safari ([example](examples/mcp-safari)) | |
+| [![WSL-style CLI](docs/media/wsl-style-cli.gif)](docs/media/wsl-style-cli.mp4)<br>**WSL-style CLI:** status, host drives, path translation, Windows interop, localhost forwarding | [![macOS shell](docs/media/macos-shell.gif)](docs/media/macos-shell.mp4)<br>**`wsm` opens a macOS shell:** run Windows programs from zsh, Ctrl+C, live terminal size |
+| [![Build a SwiftUI app](docs/media/build-swiftui-app.gif)](docs/media/build-swiftui-app.mp4)<br>**Build a SwiftUI app** from a Windows folder and run it as a native window ([example](examples/hello-swiftui)) | [![Install a dmg](docs/media/install-dmg.gif)](docs/media/install-dmg.mp4)<br>**Install a `.dmg`** from Windows and launch the app seamlessly |
+| [![MCP Safari](docs/media/mcp-safari.gif)](docs/media/mcp-safari.mp4)<br>**`wsm mcp`:** an AI agent drives real Safari ([example](examples/mcp-safari)) | |
 
 ---
 
@@ -55,6 +55,8 @@ What works today, and what does not yet, so you know what to expect:
 | Host drives at `/Volumes/Host` (mounted automatically), `wsm install` file transfer, drag and drop | Working (host bridge built into `wsmd`); edits made on the host are visible in macOS right away | Working |
 | Building macOS apps (Swift, SwiftUI, Command Line Tools) | Working (`examples/hello-swiftui`: about 3 s per build from a host folder) | Same |
 | Full Xcode | `wsm install Xcode_<version>.xip` installs it and runs its first-launch setup; Xcode itself needs an Apple ID to download and has not been verified end to end yet | Same |
+| iOS Simulator (`wsm ios`) | Built in: boot a device as a native window, open URLs in Mobile Safari, install and launch simulator builds, screenshots. Needs full Xcode plus an iOS runtime (`wsm ios setup`); not yet verified end to end because Xcode needs an Apple ID download | Same |
+| macOS versions | 12 Monterey through 26 Tahoe. **macOS 27 and later cannot run**: they require Apple silicon, and Orchard runs an Intel (x86_64) Mac | Same |
 | WSL-style CLI (`wsm <cmd>`, `-d`, `-u`, `--cd`, `--list`, `--export/--import`, `--shutdown`) | Working | Working |
 | Localhost forwarding (macOS servers on host `localhost`) | Working | Working |
 | Interop (run host programs from macOS) | Working, on by default like WSL (`[interop] enabled = false` turns it off) | Same |
@@ -260,6 +262,26 @@ Each imported instance gets its own disk, `wsm.toml`, and block of loopback port
 
 ---
 
+## iOS Simulator (`wsm ios`)
+
+Test iPhone and iPad apps and Mobile Safari from Windows or Linux. The Simulator ships with full Xcode, so install Xcode first (`wsm install Xcode_<version>.xip`, downloaded from [developer.apple.com](https://developer.apple.com/download/all/) with your Apple ID).
+
+```bash
+wsm ios setup                     # check Xcode, download the iOS runtime if missing (~8 GB)
+wsm ios list                      # available devices
+wsm ios boot                      # boot an iPhone on the newest iOS, shown as a native window
+wsm ios boot "iPad Pro"           # or pick a device by (partial) name or UDID
+wsm ios open http://localhost:3000   # Mobile Safari; host dev servers are forwarded automatically
+wsm ios install build/MyApp.app   # install a simulator build from a host folder
+wsm ios launch com.example.MyApp
+wsm ios screenshot shot.png       # saved on the host
+wsm ios shutdown
+```
+
+`wsm ios boot` also applies `wsm sim-tune` (no bezel, reduced motion and transparency), which keeps the Simulator responsive on a virtual GPU.
+
+---
+
 ## AI Agent Browser Automation (`wsm mcp` - Playwright MCP Parity for Real Safari)
 
 Orchard includes a built-in, zero-dependency stdio MCP server (`wsm mcp`) with **50 `@playwright/mcp`-compatible tools** driving **real Apple `Safari.app`** via `safaridriver` (automatically waking macOS, bootstrapping `safaridriver` + port forwarding, and exposing `localhost:<port>` dev servers).
@@ -406,6 +428,8 @@ wsm path <path> [--to-host]                      Translate Windows/Linux <-> mac
 wsm resources [--cpus N] [--memory MiB] [--resolution WxH] [--ui-scale S]
                                                  Inspect or update VM vCPUs, RAM, display resolution, and UI scale
 wsm trim [--force]                               Disable background macOS bloat daemons & Spotlight
+wsm ios setup | list | boot [device] | open <url> | install <app> | launch <id> | screenshot [file] | shutdown
+                                                 Run the iOS Simulator (needs full Xcode) as a native window
 wsm sim-tune                                     Optimize iOS Simulator / CoreSimulator for vGPU
 wsm autologin --user <u> --password <p>          Configure hands-free macOS automatic login (kcpassword)
 wsm register-shell                               Register Windows Explorer context menus for .dmg/.pkg/.app

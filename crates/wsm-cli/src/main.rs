@@ -1,4 +1,5 @@
 mod agent_client;
+mod ios;
 #[cfg(target_os = "windows")]
 mod dcomp;
 mod mcp;
@@ -253,6 +254,11 @@ enum Commands {
     },
     /// Tune booted iOS Simulator devices for low CPU usage (disables bezel chrome and heavy background indexing).
     SimTune,
+    /// Run Apple's iOS Simulator (needs full Xcode): boot a device as a native window, open URLs in Mobile Safari, install apps.
+    Ios {
+        #[command(subcommand)]
+        action: IosCommands,
+    },
     /// Register Windows Explorer double-click handlers (HKCU) for .dmg, .pkg, and .app files.
     RegisterShell,
     /// Compact macos.qcow2 with zstd compression while the VM is stopped to reclaim host disk space.
@@ -412,6 +418,35 @@ enum DeviceCommands {
     Detach {
         vid_pid: String,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum IosCommands {
+    /// Check Xcode and download the iOS Simulator runtime if it is missing.
+    Setup,
+    /// List available simulator devices.
+    List,
+    /// Boot a simulator (default: an iPhone on the newest iOS) and show it as a native window.
+    Boot {
+        /// Device name or UDID from `wsm ios list` (partial names work, e.g. "iPad").
+        device: Option<String>,
+        /// Boot only; do not open the Simulator window.
+        #[arg(long)]
+        headless: bool,
+    },
+    /// Open a URL in Mobile Safari on the booted simulator (host localhost URLs work).
+    Open { url: String },
+    /// Install a simulator build (.app) from a host path.
+    Install { app: PathBuf },
+    /// Launch an installed app by bundle identifier.
+    Launch { bundle_id: String },
+    /// Save a PNG screenshot of the booted simulator to a host file.
+    Screenshot {
+        #[arg(default_value = "simulator.png")]
+        file: PathBuf,
+    },
+    /// Shut down every simulator and quit Simulator.app.
+    Shutdown,
 }
 
 #[derive(Subcommand, Debug)]
@@ -618,6 +653,7 @@ async fn main() -> Result<()> {
             | Commands::Install { .. }
             | Commands::Trim { .. }
             | Commands::SimTune
+            | Commands::Ios { .. }
             | Commands::UpgradeMacos { .. }
             | Commands::Safari { .. }
             | Commands::View { .. }
@@ -1029,6 +1065,47 @@ async fn main() -> Result<()> {
         } => parity::cmd_resources(config, &cfg_path, cpus, memory, resolution, ui_scale),
         Commands::Trim { password, force } => parity::cmd_trim(&config, password, force),
         Commands::SimTune => parity::cmd_sim_tune(&config),
+        Commands::Ios { action } => {
+            if !ensure_guest_ready(&config).await {
+                anyhow::bail!("macOS is not ready. Check `wsm status` and sign in with `wsm login`.");
+            }
+            match action {
+                IosCommands::Setup => ios::setup(&config),
+                IosCommands::List => ios::list(&config),
+                IosCommands::Boot { device, headless } => {
+                    let d = ios::boot(&config, device.as_deref())?;
+                    println!("{} is running.", d.name);
+                    if headless || !ensure_guest_display_ready(&config).await {
+                        return Ok(());
+                    }
+                    viewer::run_seamless_app_viewer(
+                        &config.daemon.vnc_addr,
+                        &config.daemon.guest_agent_addr,
+                        "Simulator",
+                        None,
+                        false,
+                        None,
+                    )
+                }
+                IosCommands::Open { url } => {
+                    // The simulator shares macOS's network: forward host localhost dev servers.
+                    if let Some(port) = extract_localhost_port(&url) {
+                        let _ = agent_client::AgentClient::new(&config.daemon.guest_agent_addr)
+                            .forward_localhost_port(port);
+                    }
+                    ios::open_url(&config, &url)
+                }
+                IosCommands::Install { app } => {
+                    let abs = std::fs::canonicalize(&app)
+                        .map_err(|e| anyhow::anyhow!("{}: {e}", app.display()))?;
+                    let guest = translate_host_dir(&config, &abs.to_string_lossy().replace(r"\?", ""));
+                    ios::install(&config, &guest)
+                }
+                IosCommands::Launch { bundle_id } => ios::launch(&config, &bundle_id),
+                IosCommands::Screenshot { file } => ios::screenshot(&config, &file),
+                IosCommands::Shutdown => ios::shutdown(&config),
+            }
+        }
         Commands::RegisterShell => parity::cmd_register_shell(),
         Commands::Compact => parity::cmd_compact(&config),
         Commands::Diagnostics => parity::cmd_diagnostics(&config, &cfg_path),
@@ -2255,10 +2332,9 @@ fn extract_localhost_port(url: &str) -> Option<u16> {
     let trimmed = url.trim();
     let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (443u16, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (80u16, r)
     } else {
-        return None;
+        let r = trimmed.strip_prefix("http://")?;
+        (80u16, r)
     };
     let authority = rest.split(['/', '?', '#']).next()?;
     let host_port = authority.rsplit('@').next()?;

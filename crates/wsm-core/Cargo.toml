@@ -10,19 +10,14 @@ description = "Core configuration, host capability probing, telemetry, and share
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
-crossbeam-channel.workspace = true
 directories.workspace = true
 memmap2.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true
 toml.workspace = true
-tracing.workspace = true
-wsm-proto.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

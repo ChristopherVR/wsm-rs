@@ -392,16 +392,14 @@ pub fn build_macos_qemu_command_with_display(
 
     // 9b. Host USB Hardware Passthrough (Bluetooth, Webcam, and custom USB devices via xHCI)
     let mut usb_ids: Vec<&str> = Vec::new();
-    if config.devices.bluetooth_passthrough {
-        if let Some(id) = config.devices.bluetooth_usb.as_deref() {
+    if config.devices.bluetooth_passthrough
+        && let Some(id) = config.devices.bluetooth_usb.as_deref() {
             usb_ids.push(id);
         }
-    }
-    if config.devices.webcam_passthrough {
-        if let Some(id) = config.devices.webcam_usb.as_deref() {
+    if config.devices.webcam_passthrough
+        && let Some(id) = config.devices.webcam_usb.as_deref() {
             usb_ids.push(id);
         }
-    }
     for id in &config.devices.usb_passthrough {
         usb_ids.push(id.as_str());
     }

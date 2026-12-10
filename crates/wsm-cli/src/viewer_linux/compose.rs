@@ -530,11 +530,10 @@ pub fn detect_menubar(fb: &Framebuffer) -> Option<(u32, u32, u32)> {
         let ink = ((bar_h / 6)..(bar_h * 5 / 6)).any(|y| diff(px(x, y), bg) > 40);
         if ink && start.is_none() {
             start = Some(x);
-        } else if !ink {
-            if let Some(sx) = start.take() {
+        } else if !ink
+            && let Some(sx) = start.take() {
                 runs.push((sx, x - 1));
             }
-        }
     }
     if runs.len() < 2 || runs[0].0 >= 60 {
         return None;

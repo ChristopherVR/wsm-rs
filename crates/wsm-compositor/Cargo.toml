@@ -10,7 +10,6 @@ description = "Cross-platform seamless window compositor (Win32/DWM, Wayland/X11
 
 [dependencies]
 anyhow.workspace = true
-crossbeam-channel.workspace = true
 dashmap.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
@@ -20,4 +19,5 @@ wsm-gpu.workspace = true
 wsm-proto.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+crossbeam-channel.workspace = true
 windows.workspace = true

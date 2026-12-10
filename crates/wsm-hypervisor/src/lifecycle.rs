@@ -277,12 +277,11 @@ impl VmLifecycleManager {
                 .env("REIMS_VGPU_WINDOW", if gui { "1" } else { "0" })
                 .env("REIMS_VGPU_LOG", "info")
                 .kill_on_drop(true);
-            if let Ok(file) = std::fs::File::create(&log_path) {
-                if let Ok(err_file) = file.try_clone() {
+            if let Ok(file) = std::fs::File::create(&log_path)
+                && let Ok(err_file) = file.try_clone() {
                     cmd.stdout(std::process::Stdio::from(file));
                     cmd.stderr(std::process::Stdio::from(err_file));
                 }
-            }
             info!(binary = %binary.display(), gui, log = %log_path.display(), "spawning native QEMU macOS guest");
             match cmd.spawn() {
                 Ok(c) => c,

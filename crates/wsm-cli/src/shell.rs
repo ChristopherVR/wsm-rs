@@ -29,12 +29,11 @@ impl CtrlCExitTracker {
     fn observe(&mut self, bytes: &[u8], now: Instant) -> bool {
         for &b in bytes {
             if b == 0x03 {
-                if let Some(prev) = self.last_ctrl_c {
-                    if now.duration_since(prev) <= self.window {
+                if let Some(prev) = self.last_ctrl_c
+                    && now.duration_since(prev) <= self.window {
                         self.last_ctrl_c = None;
                         return true;
                     }
-                }
                 self.last_ctrl_c = Some(now);
             } else {
                 self.last_ctrl_c = None;
@@ -358,7 +357,7 @@ mod unix_tty {
             // In raw mode Ctrl+C and Ctrl+\ are plain bytes forwarded to the guest.
             unsafe {
                 for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
-                    libc::signal(sig, on_fatal_signal as libc::sighandler_t);
+                    libc::signal(sig, on_fatal_signal as *const () as libc::sighandler_t);
                 }
             }
 
@@ -400,7 +399,7 @@ mod unix_tty {
         }
         WINCH_PIPE_W.store(wfd, Ordering::Relaxed);
         unsafe {
-            libc::signal(libc::SIGWINCH, on_winch as libc::sighandler_t);
+            libc::signal(libc::SIGWINCH, on_winch as *const () as libc::sighandler_t);
         }
         std::thread::spawn(move || {
             let mut last = initial;

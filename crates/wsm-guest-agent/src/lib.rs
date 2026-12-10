@@ -202,11 +202,10 @@ impl GuestAgentServer {
                 if let Ok(entries) = std::fs::read_dir(root) {
                     for entry in entries.flatten() {
                         let p = entry.path();
-                        if p.extension().and_then(|e| e.to_str()) == Some("app") {
-                            if let Ok(info) = wsm_integration::parse_app_bundle(&p) {
+                        if p.extension().and_then(|e| e.to_str()) == Some("app")
+                            && let Ok(info) = wsm_integration::parse_app_bundle(&p) {
                                 found.push(info);
                             }
-                        }
                     }
                 }
             }

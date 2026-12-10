@@ -540,13 +540,11 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             let has_pointer = caps.contains(wl_seat::Capability::Pointer);
             if has_pointer && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
-            } else if !has_pointer {
-                if let Some(p) = state.pointer.take() {
-                    if p.version() >= 3 {
+            } else if !has_pointer
+                && let Some(p) = state.pointer.take()
+                    && p.version() >= 3 {
                         p.release();
                     }
-                }
-            }
         }
     }
 }

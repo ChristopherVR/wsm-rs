@@ -3957,20 +3957,15 @@ name = "wsm-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
- "crossbeam-channel",
  "directories",
  "memmap2",
  "parking_lot",
  "serde",
- "serde_json",
  "sha2",
  "sysinfo",
  "thiserror 2.0.21",
  "toml",
- "tracing",
  "windows 0.61.3",
- "wsm-proto",
 ]
 
 [[package]]
@@ -4013,7 +4008,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "crc32fast",
- "crossbeam-channel",
  "dashmap",
  "libloading",
  "parking_lot",
@@ -4021,7 +4015,6 @@ dependencies = [
  "serde",
  "sha2",
  "thiserror 2.0.21",
- "tracing",
  "wsm-core",
  "wsm-proto",
 ]

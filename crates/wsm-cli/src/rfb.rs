@@ -137,7 +137,7 @@ impl Framebuffer {
             };
             let dst_off = (clip.y as usize + row) * fw + clip.x as usize;
             let dst = &mut self.pixels[dst_off..dst_off + clip.w as usize];
-            for (d, s) in dst.iter_mut().zip(src.chunks_exact(4)) {
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
                 *d = u32::from_le_bytes([s[0], s[1], s[2], 0]);
             }
         }

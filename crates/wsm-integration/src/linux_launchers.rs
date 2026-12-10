@@ -45,7 +45,7 @@ pub fn default_xdg_dirs() -> (PathBuf, PathBuf) {
 
 /// Convert a BGRA buffer (as returned by `AgentClient::get_app_icon_bgra`) to RGBA.
 pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
-    bgra.chunks_exact(4)
+    bgra.as_chunks::<4>().0.iter()
         .flat_map(|p| [p[2], p[1], p[0], p[3]])
         .collect()
 }
@@ -273,15 +273,13 @@ pub fn create_linux_app_shortcut(
         &icons_root,
     )?;
     let mut out = vec![l.desktop_file.clone()];
-    if include_desktop {
-        if let Some(desk) = directories::UserDirs::new().and_then(|u| u.desktop_dir().map(Path::to_path_buf)) {
-            if desk.is_dir() {
+    if include_desktop
+        && let Some(desk) = directories::UserDirs::new().and_then(|u| u.desktop_dir().map(Path::to_path_buf))
+            && desk.is_dir() {
                 let dst = desk.join(format!("{}.desktop", l.app_id));
                 std::fs::copy(&l.desktop_file, &dst)?;
                 out.push(dst);
             }
-        }
-    }
     refresh_desktop_caches(&apps_dir, &icons_root);
     Ok(out)
 }

@@ -55,6 +55,22 @@ pub enum MacOsRelease {
     Monterey,
 }
 
+/// macOS 27 and later run only on Apple silicon (arm64), which cannot be virtualized on a
+/// Windows or Linux PC. Orchard runs an x86_64 Mac, so macOS 26 Tahoe is the newest it can boot.
+pub const APPLE_SILICON_ONLY: &str = "macOS 27 and later run only on Apple silicon Macs, so they cannot run under \
+Orchard, which emulates an Intel (x86_64) Mac on Windows and Linux PCs. macOS 26 Tahoe is the newest \
+release Orchard supports: use `--macos tahoe`.";
+
+/// Release names and numbers that need Apple silicon.
+pub fn is_apple_silicon_only(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase().replace([' ', '-', '_'], "");
+    let n = n.strip_prefix("macos").unwrap_or(&n);
+    if n == "goldengate" {
+        return true;
+    }
+    n.split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|m| (27..100).contains(&m))
+}
+
 impl MacOsRelease {
     pub fn parse(name: &str) -> Result<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -63,6 +79,7 @@ impl MacOsRelease {
             "sonoma" | "14" => Ok(Self::Sonoma),
             "ventura" | "13" => Ok(Self::Ventura),
             "monterey" | "12" => Ok(Self::Monterey),
+            v if is_apple_silicon_only(v) => bail!("{APPLE_SILICON_ONLY}"),
             other => bail!(
                 "unsupported macOS release '{other}'. Choose one of: tahoe, sequoia, sonoma, ventura, monterey"
             ),
@@ -852,6 +869,24 @@ fn generate_hex_token(len: usize) -> String {
         out.push(HEX[(state as usize) & 0xF] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod apple_silicon_tests {
+    use super::*;
+
+    #[test]
+    fn macos_27_and_later_are_rejected_with_an_explanation() {
+        for v in ["27", "27.1", "macOS 27", "Golden Gate", "golden-gate", "28"] {
+            assert!(is_apple_silicon_only(v), "{v}");
+            let err = MacOsRelease::parse(v).unwrap_err().to_string();
+            assert!(err.contains("Apple silicon"), "{v}: {err}");
+        }
+        for v in ["26", "26.1", "tahoe", "15", "sequoia"] {
+            assert!(!is_apple_silicon_only(v), "{v}");
+        }
+        assert!(MacOsRelease::parse("26").is_ok());
+    }
 }
 
 #[cfg(test)]

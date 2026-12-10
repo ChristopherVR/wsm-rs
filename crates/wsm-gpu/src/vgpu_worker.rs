@@ -181,7 +181,7 @@ impl VgpuEngine {
                     let g = (clear_color[1].clamp(0.0, 1.0) * 255.0) as u8;
                     let b = (clear_color[2].clamp(0.0, 1.0) * 255.0) as u8;
                     let a = (clear_color[3].clamp(0.0, 1.0) * 255.0) as u8;
-                    for px in tex.pixels.chunks_exact_mut(4) {
+                    for px in tex.pixels.as_chunks_mut::<4>().0 {
                         px[0] = b;
                         px[1] = g;
                         px[2] = r;

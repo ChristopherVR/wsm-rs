@@ -802,12 +802,11 @@ impl App {
             hw.full = true;
         }
         if (w, h) != hw.size {
-            if let Presenter::Soft(s) = &mut hw.presenter {
-                if let Err(e) = s.resize(NonZeroU32::new(w).expect("w"), NonZeroU32::new(h).expect("h")) {
+            if let Presenter::Soft(s) = &mut hw.presenter
+                && let Err(e) = s.resize(NonZeroU32::new(w).expect("w"), NonZeroU32::new(h).expect("h")) {
                     vdebug!("surface resize to {w}x{h} failed: {e}");
                     return;
                 }
-            }
             hw.size = (w, h);
             hw.full = true;
             hw.history.clear();
@@ -856,8 +855,8 @@ impl App {
             return;
         }
 
-        if let Some(b) = &base {
-            if self.covers.is_empty() {
+        if let Some(b) = &base
+            && self.covers.is_empty() {
                 for r in &regions {
                     self.clean.update(&fb, b, r);
                 }
@@ -865,7 +864,6 @@ impl App {
                     self.clean.valid = true;
                 }
             }
-        }
         for r in &regions {
             if self.is_seamless && base.is_some() {
                 let scene = Scene {
@@ -945,15 +943,14 @@ impl App {
             }
             if rects.iter().any(|r| r.y < 48) {
                 let detected = compose::detect_menubar(&self.fb.lock().unwrap_or_else(|e| e.into_inner()));
-                if let Some(mb) = detected {
-                    if mb != self.menubar {
+                if let Some(mb) = detected
+                    && mb != self.menubar {
                         self.menubar = mb;
                         self.shared.menubar_h.store(mb.2, Ordering::Relaxed);
                         if self.menubar_visible {
                             out.push(Rect::new(0, 0, w, 48));
                         }
                     }
-                }
             }
         } else {
             let vp = Viewport::fit(w, h, fb_w, fb_h);
@@ -1100,12 +1097,11 @@ impl App {
             }
         }
         // Sub-surface creation, moves and removal apply on the parent's next commit.
-        if parent_commit {
-            if let Some(hw) = self.win.as_mut() {
+        if parent_commit
+            && let Some(hw) = self.win.as_mut() {
                 hw.damage.push(Rect::new(0, 0, 1, 1));
                 hw.window.request_redraw();
             }
-        }
     }
 
     fn create_x11_popup(&mut self, el: &ActiveEventLoop, origin: PhysicalPosition<i32>, place: &Placed) -> Option<PopupKind> {
@@ -1362,8 +1358,8 @@ impl App {
         let hw = self.win.as_ref()?;
         let size = hw.window.inner_size();
         let (w, h) = (size.width.max(1), size.height.max(1));
-        if self.is_seamless {
-            if let Some(c) = self.crop {
+        if self.is_seamless
+            && let Some(c) = self.crop {
                 let (px, py) = (p.x.floor() as i64, p.y.floor() as i64);
                 if let Some((gx, gy)) = self.hit_overlay(px, py, w, h) {
                     return Some((
@@ -1381,7 +1377,6 @@ impl App {
                 let gy = (c.y as i64 + ry).clamp(0, fb_h as i64 - 1) as u16;
                 return Some((gx, gy, false));
             }
-        }
         let vp = Viewport::fit(w, h, fb_w, fb_h);
         let (gx, gy) = vp.to_fb(p.x, p.y, fb_w, fb_h);
         Some((gx as u16, gy as u16, false))
@@ -1505,11 +1500,10 @@ impl App {
         }
         self.held.insert(ev.physical_key, ks);
         self.send_key(true, ks);
-        if cmd && matches!(ks, 0x63 | 0x43 | 0x78 | 0x58) {
-            if let Some(tx) = &self.clip_tx {
+        if cmd && matches!(ks, 0x63 | 0x43 | 0x78 | 0x58)
+            && let Some(tx) = &self.clip_tx {
                 let _ = tx.send(ClipCmd::PollMacSoon);
             }
-        }
     }
 
     /// Cmd+V pre-sync: make sure the host clipboard is in the macOS pasteboard first.
@@ -1534,15 +1528,13 @@ impl App {
             .lock()
             .map(|g| g.synced != txt)
             .unwrap_or(true);
-        if need {
-            if let Ok(mc) = ag.set_clipboard_text(&txt) {
-                if let Ok(mut st) = self.clip_state.lock() {
+        if need
+            && let Ok(mc) = ag.set_clipboard_text(&txt)
+                && let Ok(mut st) = self.clip_state.lock() {
                     st.mac_count = mc;
                     st.last_host = txt.clone();
                     st.synced = txt;
                 }
-            }
-        }
     }
 
     fn resize_direction(&self, p: PhysicalPosition<f64>) -> Option<ResizeDirection> {
@@ -1602,11 +1594,11 @@ impl App {
             // Each left press / release starts a new drag-out gesture.
             self.drag_out = DragOut::Idle;
         }
-        if pressed && button == MouseButton::Left && self.buttons == 0 {
-            if let Some(p) = self.cursor {
+        if pressed && button == MouseButton::Left && self.buttons == 0
+            && let Some(p) = self.cursor {
                 let in_overlay = self.map_point(p).map(|(_, _, o)| o).unwrap_or(false);
-                if !in_overlay {
-                    if let Some(dir) = self.resize_direction(p) {
+                if !in_overlay
+                    && let Some(dir) = self.resize_direction(p) {
                         self.last_user_resize = Some(Instant::now());
                         self.shared.user_resizing.store(true, Ordering::Relaxed);
                         if let Some(hw) = &self.win {
@@ -1614,11 +1606,10 @@ impl App {
                         }
                         return;
                     }
-                }
                 if in_overlay {
                     self.menubar_click_at = Some(Instant::now());
-                } else if self.is_seamless && !self.opts.windows_frame {
-                    if let Some(c) = self.crop {
+                } else if self.is_seamless && !self.opts.windows_frame
+                    && let Some(c) = self.crop {
                         let hit = {
                             let fb = self.fb.lock().unwrap_or_else(|e| e.into_inner());
                             compose::classify_caption(&fb, &c, p.x as i32, p.y as i32)
@@ -1627,9 +1618,7 @@ impl App {
                             return;
                         }
                     }
-                }
             }
-        }
         if pressed {
             self.buttons |= bit;
         } else {
@@ -1795,14 +1784,13 @@ impl App {
         }
         self.shut_down = true;
         self.flush_held_inputs();
-        if !self.is_child {
-            if let Ok(mut procs) = self.children.lock() {
+        if !self.is_child
+            && let Ok(mut procs) = self.children.lock() {
                 for mut p in procs.drain(..) {
                     let _ = p.kill();
                     let _ = p.wait();
                 }
             }
-        }
         if self.fatal.is_none() {
             if self.is_child {
                 // Click this child window's own close button so closing one Web Inspector
@@ -1828,12 +1816,11 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.win.is_none() {
-            if let Err(e) = self.create_window(el) {
+        if self.win.is_none()
+            && let Err(e) = self.create_window(el) {
                 self.fatal = Some(format!("{e:#}"));
                 el.exit();
             }
-        }
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
@@ -2057,11 +2044,10 @@ fn handle_host_to_macos_drop(paths: &[PathBuf], target_app: Option<&str>, agent:
             names.push(name.to_string());
         }
     }
-    if let Some(ag) = agent {
-        if !names.is_empty() {
+    if let Some(ag) = agent
+        && !names.is_empty() {
             let _ = ag.drop_files(target_app, &names);
         }
-    }
 }
 
 fn copy_recursively(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -2110,7 +2096,7 @@ fn spawn_signal_watcher(proxy: EventLoopProxy<UserEvent>) {
     const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
     unsafe {
         for sig in SIGNALS {
-            libc::signal(sig, on_terminate_signal as libc::sighandler_t);
+            libc::signal(sig, on_terminate_signal as *const () as libc::sighandler_t);
         }
     }
     std::thread::spawn(move || {
@@ -2142,12 +2128,11 @@ fn spawn_heartbeat(shared: Arc<Shared>, control_addr: String) {
             .and_then(|mut a| a.next())
             .or_else(|| "127.0.0.1:47900".parse().ok());
         let send = || {
-            if let Some(a) = addr {
-                if let Ok(mut s) = TcpStream::connect_timeout(&a, Duration::from_millis(400)) {
+            if let Some(a) = addr
+                && let Ok(mut s) = TcpStream::connect_timeout(&a, Duration::from_millis(400)) {
                     let _ = s.set_write_timeout(Some(Duration::from_millis(400)));
                     let _ = s.write_all(b"\"Heartbeat\"\n");
                 }
-            }
         };
         send();
         let mut ticks = 0u32;
@@ -2226,8 +2211,8 @@ fn spawn_agent_worker(
             if focus {
                 let _ = agent.focus_app(&app);
             }
-            if let Some((w, h)) = resize {
-                if let Ok(Some(win)) = agent.resize_window(&app, w, h) {
+            if let Some((w, h)) = resize
+                && let Ok(Some(win)) = agent.resize_window(&app, w, h) {
                     let _ = proxy.send_event(UserEvent::CropHint(Rect::new(
                         win.x.max(0) as u32,
                         win.y.max(0) as u32,
@@ -2235,7 +2220,6 @@ fn spawn_agent_worker(
                         win.h.max(80),
                     )));
                 }
-            }
         }
     });
     tx
@@ -2255,20 +2239,18 @@ fn spawn_clipboard_sync(shared: Arc<Shared>, agent: AgentClient, state: Arc<Mute
         // Initial handshake: seed macOS with host text, otherwise adopt the macOS baseline.
         let host = cb.get_text().unwrap_or_default();
         if !host.is_empty() {
-            if let Ok(mc) = agent.set_clipboard_text(&host) {
-                if let Ok(mut st) = state.lock() {
+            if let Ok(mc) = agent.set_clipboard_text(&host)
+                && let Ok(mut st) = state.lock() {
                     *st = ClipState {
                         last_host: host.clone(),
                         mac_count: mc,
                         synced: host,
                     };
                 }
-            }
-        } else if let Ok((mc, _)) = agent.get_clipboard_text() {
-            if let Ok(mut st) = state.lock() {
+        } else if let Ok((mc, _)) = agent.get_clipboard_text()
+            && let Ok(mut st) = state.lock() {
                 st.mac_count = mc;
             }
-        }
 
         let mac_to_host = |cb: &mut arboard::Clipboard| {
             if let Ok((mc, mtxt)) = agent.get_clipboard_text() {
@@ -2308,15 +2290,14 @@ fn spawn_clipboard_sync(shared: Arc<Shared>, agent: AgentClient, state: Arc<Mute
                 if let Ok(mut st) = state.lock() {
                     st.last_host = htxt.clone();
                 }
-                if push {
-                    if let Ok(mc) = agent.set_clipboard_text(&htxt) {
+                if push
+                    && let Ok(mc) = agent.set_clipboard_text(&htxt) {
                         if let Ok(mut st) = state.lock() {
                             st.mac_count = mc;
                             st.synced = htxt;
                         }
                         continue;
                     }
-                }
             }
             // 2. macOS -> host
             mac_to_host(&mut cb);
