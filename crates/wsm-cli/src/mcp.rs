@@ -167,12 +167,23 @@ impl McpServerState {
 
         let guest_dir = format!("/tmp/orchard-uploads/{stage_id}");
         let guest_path = format!("{guest_dir}/{name}");
+        // The URL carries the bridge token: hand it to curl on stdin (printf is a shell
+        // builtin), never as an argument, which `ps` shows to every macOS user.
+        let url = format!("http://10.0.2.2:{drops_port}/{bridge_token}/to-macos/{stage_id}");
         let script = format!(
-            "mkdir -p {} && curl -fsS http://10.0.2.2:{drops_port}/{bridge_token}/to-macos/{stage_id} -o {}",
+            "mkdir -p {} && printf 'url = \"%s\"\\n' \"$ORCHARD_STAGE_URL\" | curl -fsS -K - -o {}",
             sh_quote(&guest_dir),
             sh_quote(&guest_path)
         );
-        let result = self.agent.exec_command(&script, &[]);
+        let result = self
+            .agent
+            .exec_shell_env(&script, &[("ORCHARD_STAGE_URL", url.as_str())], Duration::from_secs(120))
+            .and_then(|r| {
+                if r.timed_out {
+                    anyhow::bail!("copying {path} into macOS timed out");
+                }
+                Ok((r.exit_code, r.stdout, r.stderr))
+            });
         let _ = std::fs::remove_file(&staged);
         let (code, _, stderr) = result?;
         if code != 0 {

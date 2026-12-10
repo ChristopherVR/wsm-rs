@@ -43,8 +43,11 @@ pub struct WsmDaemon {
     /// JSON-line client for the real `orchard-agent` (unused in simulator mode, which speaks
     /// the in-process WSM1 protocol instead).
     agent: AgentClient,
+    /// The shared secret `agent` authenticates with; the host bridge serves the same one.
+    /// Created on first run before `agent` is built, so there is exactly one token source.
+    agent_token: Option<String>,
     /// Host ports currently forwarded to guest listeners (localhost forwarding).
-    forwarded_ports: parking_lot::Mutex<std::collections::BTreeSet<u16>>,
+    forwarded_ports: parking_lot::Mutex<LocalhostForwards>,
     /// Host drives are mounted in the current macOS session (automount).
     host_mounted: std::sync::atomic::AtomicBool,
     /// Consecutive automount checks the agent did not answer.
@@ -52,7 +55,11 @@ pub struct WsmDaemon {
 }
 
 /// Ports the subsystem itself uses on host loopback; never forward guest listeners onto them.
-const RESERVED_HOST_PORTS: &[u16] = &[4444, 5900, 47900, 47901, 47902, 47905, 47906];
+/// Host ports Orchard itself uses for any instance (control, agent, QMP, bridge blocks,
+/// VNC displays, WebDriver): never forward a macOS listener onto one of them.
+fn is_reserved_host_port(port: u16) -> bool {
+    matches!(port, 4444 | 5900..=5999 | 44441..=44539 | 47900..=48899)
+}
 
 fn epoch_secs() -> u64 {
     std::time::SystemTime::now()
@@ -61,9 +68,59 @@ fn epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Whether nothing on the host is listening on `127.0.0.1:port` (so a forward can take it).
+/// Whether nothing on the host listens on `port` on loopback or any wildcard address, so a
+/// forward can take it. Binding only `127.0.0.1` is not enough: on Windows that succeeds even
+/// while a host server listens on `0.0.0.0:port` (without `SO_EXCLUSIVEADDRUSE`), and QEMU's
+/// more specific loopback forward would then steal the server's local traffic.
 fn host_port_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    use std::io::ErrorKind;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+    // Each probe is its own call so its listener is closed before the next bind.
+    fn probe(addr: SocketAddr) -> std::io::Result<()> {
+        TcpListener::bind(addr).map(drop)
+    }
+    if probe((Ipv4Addr::LOCALHOST, port).into()).is_err() {
+        return false;
+    }
+    for addr in [
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+    ] {
+        match probe(addr) {
+            Ok(()) => {}
+            // Taken, or reserved/excluded by the OS (Windows reports WSAEACCES for those).
+            Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
+                return false;
+            }
+            // No IPv6 on this host (or similar): nothing can be listening there.
+            Err(_) => {}
+        }
+    }
+    true
+}
+
+/// Localhost forwards installed in one QEMU process. Forwards live inside QEMU's user-mode
+/// network stack, so a new QEMU (restart, crash) starts with none, whatever this set says.
+#[derive(Debug, Default)]
+struct LocalhostForwards {
+    /// PID of the QEMU the forwards were added to.
+    qemu_pid: Option<u32>,
+    ports: std::collections::BTreeSet<u16>,
+}
+
+impl LocalhostForwards {
+    /// Track the VM's current state and QEMU process: forget every forward once QEMU is gone
+    /// (stopped, crashed, starting over) or has been replaced by a different process, so the
+    /// next sync adds them to the new QEMU. Returns whether forwards should be synced now.
+    fn observe(&mut self, state: VmState, qemu_pid: Option<u32>) -> bool {
+        let alive = matches!(state, VmState::Running | VmState::Paused);
+        if !alive || self.qemu_pid != qemu_pid {
+            self.ports.clear();
+            self.qemu_pid = if alive { qemu_pid } else { None };
+        }
+        state == VmState::Running
+    }
 }
 
 impl WsmDaemon {
@@ -84,7 +141,21 @@ impl WsmDaemon {
         ));
         let path_translator = PathTranslator::new(caps.os, config.shared_folders.clone());
         let clipboard = Arc::new(ClipboardBridge::new(path_translator.clone()));
-        let agent = AgentClient::new(&config.daemon.guest_agent_addr);
+        // Create the agent token (first run) before building the client, so wsmd's own agent
+        // calls authenticate with the same token the host bridge and `wsm agent install` use.
+        let agent_token = if simulator_mode {
+            None
+        } else {
+            match wsm_integration::agent::load_or_create_agent_token() {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    warn!(error = %e, "no agent token; orchard-agent calls are unauthenticated");
+                    None
+                }
+            }
+        };
+        let agent =
+            AgentClient::with_token(config.daemon.guest_agent_addr.clone(), agent_token.clone());
         let audio = Arc::new(AudioRingBridge::new(
             config.audio.sample_rate,
             config.audio.channels,
@@ -115,7 +186,8 @@ impl WsmDaemon {
             ),
             last_viewer_heartbeat_epoch_secs: AtomicU64::new(0),
             agent,
-            forwarded_ports: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+            agent_token,
+            forwarded_ports: parking_lot::Mutex::new(LocalhostForwards::default()),
             host_mounted: std::sync::atomic::AtomicBool::new(false),
             automount_misses: AtomicU64::new(0),
         })
@@ -605,23 +677,25 @@ impl WsmDaemon {
     }
 
     /// Mirror guest TCP listeners onto host localhost (WSL-style `localhostForwarding`).
-    async fn sync_localhost_forwards(&self) {
+    /// `qemu_pid` is the QEMU process the tracked forwards belong to (see
+    /// [`LocalhostForwards::observe`]).
+    async fn sync_localhost_forwards(&self, qemu_pid: Option<u32>) {
         let ports = match self.agent_call(|a| a.listening_ports()).await {
             Ok(p) => p,
             Err(_) => return,
         };
         let wanted: std::collections::BTreeSet<u16> = ports
             .into_iter()
-            .filter(|p| *p >= 1024 && !RESERVED_HOST_PORTS.contains(p))
+            .filter(|p| *p >= 1024 && !is_reserved_host_port(*p))
             .collect();
-        let current = self.forwarded_ports.lock().clone();
+        let current = self.forwarded_ports.lock().ports.clone();
         let Ok(mut qmp) = wsm_hypervisor::QmpClient::connect(&self.config.daemon.qmp_addr).await
         else {
             return;
         };
         for port in current.difference(&wanted) {
             if qmp.hostfwd_remove("net0", *port).await.is_ok() {
-                self.forwarded_ports.lock().remove(port);
+                self.forwarded_ports.lock().ports.remove(port);
                 info!(port, "removed localhost forward (guest stopped listening)");
             }
         }
@@ -631,7 +705,11 @@ impl WsmDaemon {
             }
             match qmp.hostfwd_add("net0", *port, *port).await {
                 Ok(()) => {
-                    self.forwarded_ports.lock().insert(*port);
+                    let mut fwd = self.forwarded_ports.lock();
+                    // QEMU was replaced mid-sync: the next tick starts over on the new one.
+                    if fwd.qemu_pid == qemu_pid {
+                        fwd.ports.insert(*port);
+                    }
                     info!(port, "forwarding host localhost to macOS listener");
                 }
                 Err(e) => debug!(port, error = %e, "hostfwd_add failed"),
@@ -701,8 +779,9 @@ impl WsmDaemon {
         let _bridge = if self.simulator_mode {
             None
         } else {
-            match wsm_integration::agent::load_or_create_agent_token() {
-                Ok(token) => {
+            // The same token wsmd's agent client uses (created in `new`).
+            match self.agent_token.clone() {
+                Some(token) => {
                     let mut cfg = crate::host_bridge::HostBridgeConfig::for_this_host(
                         token,
                         &self.config.shared_folders,
@@ -710,6 +789,7 @@ impl WsmDaemon {
                     cfg.drops_port = self.config.daemon.bridge_drops_port;
                     cfg.webdav_port = self.config.daemon.bridge_webdav_port;
                     cfg.interop = self.config.interop.enabled;
+                    cfg.exclude_daemon_ports(&self.config.daemon);
                     match crate::host_bridge::start_host_bridge(cfg).await {
                         Ok(h) => {
                             info!(drops = %h.drops_addr(), webdav = %h.webdav_addr(), "host bridge listening");
@@ -736,8 +816,8 @@ impl WsmDaemon {
                         }
                     }
                 }
-                Err(e) => {
-                    warn!(error = %e, "no agent token; host bridge disabled");
+                None => {
+                    warn!("no agent token; host bridge disabled");
                     None
                 }
             }
@@ -762,13 +842,11 @@ impl WsmDaemon {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    if fwd.vm.status().state == VmState::Running {
-                        fwd.sync_localhost_forwards().await;
-                    } else if !fwd.forwarded_ports.lock().is_empty()
-                        && fwd.vm.status().state == VmState::Stopped
-                    {
-                        // QEMU (and its forwards) are gone with the VM.
-                        fwd.forwarded_ports.lock().clear();
+                    // A stopped, crashed, or restarted QEMU has lost its forwards; forget
+                    // them so they are added again to the current process.
+                    let st = fwd.vm.status();
+                    if fwd.forwarded_ports.lock().observe(st.state, st.pid) {
+                        fwd.sync_localhost_forwards(st.pid).await;
                     }
                 }
             });
@@ -798,5 +876,67 @@ impl WsmDaemon {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_held_on_a_wildcard_address_is_busy() {
+        // A host server on 0.0.0.0 without exclusive use: binding 127.0.0.1 alone can still
+        // succeed on Windows, so the probe has to catch the wildcard listener.
+        let server = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        assert!(!host_port_free(port));
+        drop(server);
+    }
+
+    #[test]
+    fn port_held_on_loopback_is_busy() {
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        assert!(!host_port_free(port));
+    }
+
+    #[test]
+    fn unused_port_is_free() {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert!(host_port_free(port));
+    }
+
+    #[test]
+    fn forwards_are_forgotten_when_qemu_crashes() {
+        let mut f = LocalhostForwards::default();
+        assert!(f.observe(VmState::Running, Some(10)));
+        f.ports.insert(3000);
+        assert!(f.observe(VmState::Running, Some(10)));
+        assert!(f.ports.contains(&3000), "same QEMU keeps its forwards");
+        assert!(!f.observe(VmState::Paused, Some(10)));
+        assert!(f.ports.contains(&3000), "a paused QEMU keeps its forwards");
+        // Crash: QEMU exited on its own.
+        assert!(!f.observe(VmState::Error, None));
+        assert!(f.ports.is_empty());
+    }
+
+    #[test]
+    fn forwards_are_forgotten_when_qemu_is_replaced_between_ticks() {
+        let mut f = LocalhostForwards::default();
+        f.observe(VmState::Running, Some(10));
+        f.ports.insert(3000);
+        // Stopped and started again within one tick: still Running, but a new process.
+        assert!(f.observe(VmState::Running, Some(11)));
+        assert!(f.ports.is_empty());
+        assert_eq!(f.qemu_pid, Some(11));
+        // Mid-restart states drop them too.
+        f.ports.insert(3000);
+        assert!(!f.observe(VmState::Starting, Some(12)));
+        assert!(f.ports.is_empty());
+        assert_eq!(f.qemu_pid, None);
     }
 }

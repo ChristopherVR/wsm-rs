@@ -1098,7 +1098,8 @@ async fn main() -> Result<()> {
                 IosCommands::Install { app } => {
                     let abs = std::fs::canonicalize(&app)
                         .map_err(|e| anyhow::anyhow!("{}: {e}", app.display()))?;
-                    let guest = translate_host_dir(&config, &abs.to_string_lossy().replace(r"\?", ""));
+                    // host_to_guest strips the verbatim prefix canonicalize() adds on Windows.
+                    let guest = translate_host_dir(&config, &abs.to_string_lossy());
                     ios::install(&config, &guest)
                 }
                 IosCommands::Launch { bundle_id } => ios::launch(&config, &bundle_id),
@@ -2360,6 +2361,17 @@ fn extract_localhost_port(url: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::{char_to_qmp_keys, extract_localhost_port};
+
+    /// `wsm ios install` passes canonicalize() output, which is `\\?\C:\...` on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_windows_paths_translate_to_host_volume() {
+        let cfg = wsm_core::WsmConfig::default();
+        assert_eq!(
+            super::translate_host_dir(&cfg, r"\\?\C:\build\App.app"),
+            "/Volumes/Host/C/build/App.app"
+        );
+    }
 
     #[test]
     fn extracts_localhost_ports_for_safari_forwarding() {

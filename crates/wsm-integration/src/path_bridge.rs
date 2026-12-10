@@ -27,8 +27,33 @@ pub struct BridgeRoot {
     pub name: String,
     /// Host directory served under this root.
     pub host_path: PathBuf,
-    /// Reject every write that would touch the host disk.
+    /// Reject every write that would touch the host disk. Drive roots (`C`, `root`) overlap the
+    /// shares, so the bridge must also refuse writes that land inside a read-only root's
+    /// `host_path` through any other root (see [`host_path_within`]).
     pub read_only: bool,
+}
+
+/// True if host path `path` is `base` or lies below it, comparing whole components
+/// (`/home/al` does not contain `/home/alice`). `case_insensitive` should be true for Windows
+/// hosts. Purely lexical: callers compare canonicalized paths so links and `..` cannot hide
+/// the relation.
+pub fn host_path_within(path: &Path, base: &Path, case_insensitive: bool) -> bool {
+    let mut p = path.components();
+    for b in base.components() {
+        let Some(c) = p.next() else {
+            return false;
+        };
+        let (b, c) = (b.as_os_str(), c.as_os_str());
+        let same = if case_insensitive {
+            b.to_string_lossy().to_lowercase() == c.to_string_lossy().to_lowercase()
+        } else {
+            b == c
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
 }
 
 /// Bridge roots for this machine: existing drives (Windows) or `/` (Linux), then valid shares.
@@ -414,6 +439,24 @@ mod tests {
             tr.guest_to_host("/Volumes/Host/Code/x").to_string_lossy(),
             "/home/alice/code/x"
         );
+    }
+
+    #[test]
+    fn path_within_compares_components() {
+        let w = |p: &str, b: &str, ci| host_path_within(Path::new(p), Path::new(b), ci);
+        assert!(w("/home/alice/x", "/home/alice", false));
+        assert!(w("/home/alice", "/home/alice", false));
+        assert!(w("/home/alice/", "/home/alice", false));
+        assert!(!w("/home/alicex", "/home/alice", false));
+        assert!(!w("/home", "/home/alice", false));
+        assert!(!w("/HOME/alice/x", "/home/alice", false));
+        assert!(w("/HOME/Alice/x", "/home/alice", true));
+        assert!(w("/anything", "/", false));
+        if cfg!(windows) {
+            assert!(w(r"C:\Users\Alice\Docs", r"c:\users\alice", true));
+            assert!(!w(r"C:\Users\Alicia", r"C:\Users\Alice", true));
+            assert!(w(r"\\?\C:\Users\Alice\a", r"\\?\c:\USERS\alice", true));
+        }
     }
 
     #[test]

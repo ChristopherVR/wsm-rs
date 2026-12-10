@@ -209,7 +209,56 @@ pub fn resolve_config_path(instance: Option<&str>) -> Result<PathBuf> {
     if !path.is_file() {
         bail!("there is no macOS instance named '{name}'. See `wsm --list`.");
     }
+    // An instance imported before the firmware existed still points at the shared files;
+    // give it private copies now, before anything can start it.
+    if let Err(e) = isolate_instance_config_firmware(&path) {
+        eprintln!("warning: could not give {name} its own firmware copies: {e:#}");
+    }
     Ok(path)
+}
+
+/// Point `cfg` at private copies (inside `dir`) of the firmware files QEMU opens read-write:
+/// the UEFI variable store (`OVMF_VARS`) and the OpenCore boot disk. Sharing them between
+/// instances would let two VMs write the same NVRAM and EFI image (or make QEMU refuse to
+/// start the second one on the image lock). A source that does not exist yet is left as is
+/// and copied on a later call. Returns whether `cfg` changed.
+fn isolate_instance_firmware(cfg: &mut WsmConfig, dir: &Path) -> Result<bool> {
+    let mut changed = false;
+    for path in [&mut cfg.vm.ovmf_vars, &mut cfg.vm.opencore_image] {
+        if path.parent() == Some(dir) {
+            continue;
+        }
+        let Some(file_name) = path.file_name() else {
+            continue;
+        };
+        let private = dir.join(file_name);
+        if !private.is_file() {
+            if !path.is_file() {
+                continue; // not installed yet; copied once it exists
+            }
+            std::fs::create_dir_all(dir)?;
+            // Copy under a temporary name so a failed copy never leaves a truncated image
+            // that a later call would mistake for a finished one.
+            let partial = dir.join(format!("{}.partial", file_name.to_string_lossy()));
+            std::fs::copy(&*path, &partial).with_context(|| {
+                format!("failed to copy {} to {}", path.display(), partial.display())
+            })?;
+            std::fs::rename(&partial, &private)?;
+        }
+        *path = private;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// [`isolate_instance_firmware`] for the instance config at `cfg_path`, saving it if needed.
+fn isolate_instance_config_firmware(cfg_path: &Path) -> Result<()> {
+    let dir = cfg_path.parent().context("bad instance path")?;
+    let mut cfg = WsmConfig::load_or_default(cfg_path)?;
+    if isolate_instance_firmware(&mut cfg, dir)? {
+        cfg.save(cfg_path)?;
+    }
+    Ok(())
 }
 
 /// All registered instances, default first.
@@ -486,8 +535,17 @@ pub async fn cmd_import(name: &str, install_dir: &Path, file: &Path, in_place: b
     cfg.vm.disk_image = disk;
     cfg.vm.install_media = None;
     cfg.daemon = DaemonConfig::for_instance(next_instance_index()?);
+    // Copy the firmware the default instance boots from (it may have been customized with
+    // `wsm setup --opencore`), never share it.
+    if let Ok(default_cfg) = WsmConfig::load_or_default(&default_config_path()) {
+        cfg.vm.ovmf_code = default_cfg.vm.ovmf_code;
+        cfg.vm.ovmf_vars = default_cfg.vm.ovmf_vars;
+        cfg.vm.opencore_image = default_cfg.vm.opencore_image;
+    }
     let path = instance_config_path(name);
-    std::fs::create_dir_all(path.parent().context("bad instance path")?)?;
+    let instance_dir = path.parent().context("bad instance path")?;
+    std::fs::create_dir_all(instance_dir)?;
+    isolate_instance_firmware(&mut cfg, instance_dir)?;
     cfg.save(&path)?;
     println!(
         "Imported {name}. Start it with `wsm -d {name}` (ports: control {}, VNC {}).",
@@ -607,6 +665,69 @@ mod tests {
         assert!(valid_name("../x").is_err());
         assert!(valid_name("a b").is_err());
         assert!(valid_name("").is_err());
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wsm-wsl-test-{tag}-{}",
+            wsm_integration::random_token_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn imported_instances_get_private_firmware_copies() {
+        let root = scratch_dir("fw");
+        let shared = root.join("firmware");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("OVMF_VARS.fd"), b"vars").unwrap();
+        std::fs::write(shared.join("OpenCore.qcow2"), b"oc").unwrap();
+        let mut cfg = WsmConfig::default();
+        cfg.vm.ovmf_vars = shared.join("OVMF_VARS.fd");
+        cfg.vm.opencore_image = shared.join("OpenCore.qcow2");
+        cfg.vm.ovmf_code = shared.join("OVMF_CODE.fd");
+
+        let inst = root.join("instances").join("dev");
+        assert!(isolate_instance_firmware(&mut cfg, &inst).unwrap());
+        assert_eq!(cfg.vm.ovmf_vars, inst.join("OVMF_VARS.fd"));
+        assert_eq!(cfg.vm.opencore_image, inst.join("OpenCore.qcow2"));
+        // Read-only OVMF_CODE stays shared.
+        assert_eq!(cfg.vm.ovmf_code, shared.join("OVMF_CODE.fd"));
+        assert_eq!(std::fs::read(&cfg.vm.ovmf_vars).unwrap(), b"vars");
+        assert_eq!(std::fs::read(&cfg.vm.opencore_image).unwrap(), b"oc");
+        // The instance writing its NVRAM never touches the shared file.
+        std::fs::write(&cfg.vm.ovmf_vars, b"mine").unwrap();
+        assert_eq!(std::fs::read(shared.join("OVMF_VARS.fd")).unwrap(), b"vars");
+        // Idempotent.
+        assert!(!isolate_instance_firmware(&mut cfg, &inst).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_firmware_is_copied_once_it_exists() {
+        let root = scratch_dir("lazy");
+        let shared = root.join("firmware");
+        let inst = root.join("instances").join("dev");
+        std::fs::create_dir_all(&inst).unwrap();
+        let cfg_path = inst.join("wsm.toml");
+        let mut cfg = WsmConfig::default();
+        cfg.vm.ovmf_vars = shared.join("OVMF_VARS.fd");
+        cfg.vm.opencore_image = shared.join("OpenCore.qcow2");
+        // Nothing installed yet: paths stay, nothing is created.
+        assert!(!isolate_instance_firmware(&mut cfg, &inst).unwrap());
+        assert!(!inst.join("OVMF_VARS.fd").exists());
+        cfg.save(&cfg_path).unwrap();
+
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("OVMF_VARS.fd"), b"vars").unwrap();
+        std::fs::write(shared.join("OpenCore.qcow2"), b"oc").unwrap();
+        isolate_instance_config_firmware(&cfg_path).unwrap();
+        let saved = WsmConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(saved.vm.ovmf_vars, inst.join("OVMF_VARS.fd"));
+        assert_eq!(saved.vm.opencore_image, inst.join("OpenCore.qcow2"));
+        assert!(saved.vm.ovmf_vars.is_file() && saved.vm.opencore_image.is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

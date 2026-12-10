@@ -9,6 +9,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::*;
 
 const TOKEN: &str = "0123456789abcdef";
+/// `webdav_secret(TOKEN)`: the WebDAV server's path secret (checked in `webdav_secret_split`).
+const DAV: &str = "6e55a9336d70f01d0b938b3e74d36f157bcaa1540e99e7f999a349b2ee8611f2";
 
 struct Fixture {
     bridge: Option<HostBridgeHandle>,
@@ -47,6 +49,7 @@ impl Fixture {
             roots_provider: None,
             drops_dir: dir.join("drops"),
             interop: true,
+            excluded_ports: Vec::new(),
         };
         let bridge = start_host_bridge(cfg).await.unwrap();
         Self {
@@ -62,7 +65,7 @@ impl Fixture {
 
     fn dav(&self, path: &str) -> String {
         format!(
-            "http://127.0.0.1:{}/{TOKEN}/Host{path}",
+            "http://127.0.0.1:{}/{DAV}/Host{path}",
             self.bridge().webdav_addr().port()
         )
     }
@@ -166,7 +169,7 @@ async fn host_header_allowlist() {
         raw(
             dav,
             "PROPFIND",
-            &format!("/{TOKEN}/Host/"),
+            &format!("/{DAV}/Host/"),
             "attacker.test",
             ""
         )
@@ -189,15 +192,15 @@ async fn propfind_root_lists_roots() {
     assert_eq!(r.status(), StatusCode::MULTI_STATUS);
     let body = r.text().await.unwrap();
     assert!(
-        body.contains(&format!("<D:href>/{TOKEN}/Host/</D:href>")),
+        body.contains(&format!("<D:href>/{DAV}/Host/</D:href>")),
         "{body}"
     );
     assert!(
-        body.contains(&format!("<D:href>/{TOKEN}/Host/rw/</D:href>")),
+        body.contains(&format!("<D:href>/{DAV}/Host/rw/</D:href>")),
         "{body}"
     );
     assert!(
-        body.contains(&format!("<D:href>/{TOKEN}/Host/ro/</D:href>")),
+        body.contains(&format!("<D:href>/{DAV}/Host/ro/</D:href>")),
         "{body}"
     );
 
@@ -316,7 +319,7 @@ async fn file_round_trip() {
     // Destination given as an absolute path, and Overwrite: F against an existing file.
     let r = f
         .req("COPY", f.dav("/rw/sub/b.txt"))
-        .header("Destination", format!("/{TOKEN}/Host/rw/c.txt"))
+        .header("Destination", format!("/{DAV}/Host/rw/c.txt"))
         .send()
         .await
         .unwrap();
@@ -351,11 +354,11 @@ async fn file_round_trip() {
     let (code, body) = f.send("PROPFIND", f.dav("/rw/")).await;
     assert_eq!(code, StatusCode::MULTI_STATUS);
     assert!(
-        body.contains(&format!("/{TOKEN}/Host/rw/sub/</D:href>")),
+        body.contains(&format!("/{DAV}/Host/rw/sub/</D:href>")),
         "{body}"
     );
     assert!(
-        body.contains(&format!("/{TOKEN}/Host/rw/c.txt</D:href>")),
+        body.contains(&format!("/{DAV}/Host/rw/c.txt</D:href>")),
         "{body}"
     );
 
@@ -686,19 +689,19 @@ async fn path_traversal_cannot_escape_roots() {
         "rw/%00/outside.txt",
     ] {
         for method in ["GET", "PROPFIND"] {
-            let (code, body) = raw(dav, method, &format!("/{TOKEN}/Host/{tail}"), host, "").await;
+            let (code, body) = raw(dav, method, &format!("/{DAV}/Host/{tail}"), host, "").await;
             assert_ne!(code, 200, "{method} {tail}");
             assert_ne!(code, 207, "{method} {tail}");
             assert!(!body.contains("TOP SECRET"), "{method} {tail}");
         }
-        let (code, _) = raw(dav, "PUT", &format!("/{TOKEN}/Host/{tail}x"), host, "").await;
+        let (code, _) = raw(dav, "PUT", &format!("/{DAV}/Host/{tail}x"), host, "").await;
         assert!(code >= 400, "PUT {tail}: {code}");
     }
     // Raw backslashes in the request line.
     let (code, body) = raw(
         dav,
         "GET",
-        &format!("/{TOKEN}/Host/rw\\..\\outside.txt"),
+        &format!("/{DAV}/Host/rw\\..\\outside.txt"),
         host,
         "",
     )
@@ -709,15 +712,15 @@ async fn path_traversal_cannot_escape_roots() {
     // Destination headers are validated the same way.
     std::fs::write(f.dir.join("rw").join("m.txt"), b"m").unwrap();
     for dest in [
-        format!("/{TOKEN}/Host/rw/%2e%2e/escaped.txt"),
-        format!("/{TOKEN}/Host/rw/..%5cescaped.txt"),
-        format!("http://127.0.0.1/{TOKEN}/Host/rw/../escaped.txt"),
+        format!("/{DAV}/Host/rw/%2e%2e/escaped.txt"),
+        format!("/{DAV}/Host/rw/..%5cescaped.txt"),
+        format!("http://127.0.0.1/{DAV}/Host/rw/../escaped.txt"),
         "/Host/rw/escaped.txt".to_string(),
     ] {
         let (code, _) = raw(
             dav,
             "COPY",
-            &format!("/{TOKEN}/Host/rw/m.txt"),
+            &format!("/{DAV}/Host/rw/m.txt"),
             host,
             &format!("Destination: {dest}\r\n"),
         )
@@ -891,7 +894,7 @@ async fn new_roots_appear_without_restart() {
     let client = reqwest::Client::new();
     let dav = |p: &str| {
         format!(
-            "http://127.0.0.1:{}/{TOKEN}/Host{p}",
+            "http://127.0.0.1:{}/{DAV}/Host{p}",
             bridge.webdav_addr().port()
         )
     };
@@ -906,10 +909,10 @@ async fn new_roots_appear_without_restart() {
             .await
             .unwrap()
     };
-    let usb_href = format!("<D:href>/{TOKEN}/Host/usb/</D:href>");
+    let usb_href = format!("<D:href>/{DAV}/Host/usb/</D:href>");
 
     let body = list_top().await;
-    assert!(body.contains(&format!("<D:href>/{TOKEN}/Host/first/</D:href>")));
+    assert!(body.contains(&format!("<D:href>/{DAV}/Host/first/</D:href>")));
     assert!(!body.contains(&usb_href), "{body}");
     assert_eq!(
         client.get(dav("/usb/photo.txt")).send().await.unwrap().status(),
@@ -1094,4 +1097,198 @@ async fn links_cannot_escape_their_root() {
     }
 
     f.finish().await;
+}
+
+#[tokio::test]
+async fn webdav_secret_split() {
+    assert_eq!(
+        webdav_secret("abc"),
+        "831f90e9e994c8c3dbd99b61418e6996266e4fd95856640abaf23bd7ec1e2609"
+    );
+    assert_eq!(webdav_secret(TOKEN), DAV);
+    let f = Fixture::new().await;
+    let dav_port = f.bridge().webdav_addr().port();
+    let drops_port = f.bridge().drops_addr().port();
+    // WebDAV (the macOS mount source, visible to every macOS user) takes only the derived secret.
+    let (code, _) = f
+        .send("PROPFIND", format!("http://127.0.0.1:{dav_port}/{TOKEN}/Host/"))
+        .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert_eq!(f.send("PROPFIND", f.dav("/")).await.0, StatusCode::MULTI_STATUS);
+    // ... and a Destination carrying the raw token is refused.
+    std::fs::write(f.dir.join("rw").join("s.txt"), b"s").unwrap();
+    let r = f
+        .req("COPY", f.dav("/rw/s.txt"))
+        .header("Destination", format!("/{TOKEN}/Host/rw/t.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_absent(&f.dir.join("rw").join("t.txt"));
+    // The drops port (host programs via interop) never accepts the derived secret.
+    for (method, path) in [
+        ("GET", "host-ports"),
+        ("POST", "interop/exec"),
+        ("GET", "to-macos/x"),
+        ("PUT", "from-macos/x"),
+    ] {
+        let (code, _) = f
+            .send(method, format!("http://127.0.0.1:{drops_port}/{DAV}/{path}"))
+            .await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    assert_eq!(f.send("GET", f.drops("/host-ports")).await.0, StatusCode::OK);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn oversized_finder_metadata_is_refused_not_truncated() {
+    let f = Fixture::new().await;
+    let big = vec![b'x'; litter::MAX_ENTRY_BYTES + 1];
+    let r = f
+        .req("PUT", f.dav("/rw/._big.bin"))
+        .body(big)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        f.send("GET", f.dav("/rw/._big.bin")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // An existing sidecar is left untouched by a rejected replacement.
+    let fits = vec![b'y'; 2 * 1024 * 1024];
+    let r = f
+        .req("PUT", f.dav("/rw/._big.bin"))
+        .body(fits.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let r = f
+        .req("PUT", f.dav("/rw/._big.bin"))
+        .body(vec![b'z'; litter::MAX_ENTRY_BYTES + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let got = f
+        .req("GET", f.dav("/rw/._big.bin"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(got[..] == fits[..], "sidecar changed by a refused PUT");
+    assert_absent(&f.dir.join("rw").join("._big.bin"));
+    f.finish().await;
+}
+
+/// `[[shared_folders]] read_only = true` must hold for the folder itself, not just its alias:
+/// the drive root (`C`, `root`) exposes the same files read-write.
+#[tokio::test]
+async fn read_only_share_cannot_be_written_through_another_root() {
+    let dir = std::env::temp_dir().join(format!(
+        "wsm-host-bridge-ro-{}",
+        wsm_integration::random_token_hex(8).unwrap()
+    ));
+    let ro = dir.join("parent").join("ro");
+    std::fs::create_dir_all(ro.join("sub")).unwrap();
+    std::fs::write(ro.join("readme.txt"), b"read me").unwrap();
+    std::fs::write(dir.join("w.txt"), b"w").unwrap();
+    let roots = vec![
+        BridgeRoot {
+            name: "all".into(),
+            host_path: dir.clone(),
+            read_only: false,
+        },
+        BridgeRoot {
+            name: "ro".into(),
+            host_path: ro.clone(),
+            read_only: true,
+        },
+    ];
+    let mut cfg = HostBridgeConfig::new(TOKEN, roots, dir.join("drops"));
+    cfg.drops_port = 0;
+    cfg.webdav_port = 0;
+    let bridge = start_host_bridge(cfg).await.unwrap();
+    let port = bridge.webdav_addr().port();
+    let url = |p: &str| format!("http://127.0.0.1:{port}/{DAV}/Host{p}");
+    let client = reqwest::Client::new();
+    let send = |method: &str, p: &str, dest: Option<&str>, body: &'static str| {
+        let mut r = client.request(Method::from_bytes(method.as_bytes()).unwrap(), url(p));
+        if let Some(d) = dest {
+            r = r.header("Destination", url(d));
+        }
+        async move { r.body(body).send().await.unwrap().status() }
+    };
+
+    let mut refused = vec![
+        ("PUT", "/all/parent/ro/new.txt", None),
+        ("PUT", "/all/parent/ro/readme.txt", None),
+        ("MKCOL", "/all/parent/ro/dir", None),
+        ("DELETE", "/all/parent/ro/readme.txt", None),
+        ("DELETE", "/all/parent/ro/sub", None),
+        ("DELETE", "/all/parent/ro", None),
+        // Removing or moving a folder that contains the read-only one.
+        ("DELETE", "/all/parent", None),
+        ("MOVE", "/all/parent", Some("/all/moved")),
+        ("MOVE", "/all/parent/ro/readme.txt", Some("/all/stolen.txt")),
+        ("MOVE", "/all/w.txt", Some("/all/parent/ro/w.txt")),
+        ("COPY", "/all/w.txt", Some("/all/parent/ro/w.txt")),
+        ("COPY", "/all/w.txt", Some("/all/parent/ro/readme.txt")),
+        ("COPY", "/all/w.txt", Some("/all/parent")),
+        ("LOCK", "/all/parent/ro/readme.txt", None),
+    ];
+    if cfg!(windows) {
+        // NTFS is case-insensitive: another spelling is the same folder.
+        refused.push(("PUT", "/all/PARENT/Ro/new.txt", None));
+        refused.push(("DELETE", "/all/Parent/RO/readme.txt", None));
+    }
+    for (method, p, dest) in refused {
+        assert_eq!(
+            send(method, p, dest, "evil").await,
+            StatusCode::FORBIDDEN,
+            "{method} {p} -> {dest:?}"
+        );
+    }
+    // Writes next to (not inside) the read-only folder still work.
+    assert_eq!(
+        send("PUT", "/all/parent/ok.txt", None, "ok").await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        send("COPY", "/all/parent/ro/readme.txt", Some("/all/copy.txt"), "").await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        send("DELETE", "/all/parent/ok.txt", None, "").await,
+        StatusCode::NO_CONTENT
+    );
+
+    assert_eq!(std::fs::read(ro.join("readme.txt")).unwrap(), b"read me");
+    assert!(ro.join("sub").is_dir());
+    assert_absent(&ro.join("new.txt"));
+    assert_absent(&ro.join("dir"));
+    assert_absent(&ro.join("w.txt"));
+    assert_absent(&dir.join("moved"));
+    assert_eq!(std::fs::read(dir.join("copy.txt")).unwrap(), b"read me");
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn daemon_ports_are_excluded() {
+    let mut cfg = HostBridgeConfig::new(TOKEN, vec![], PathBuf::from("drops"));
+    let mut d = wsm_core::DaemonConfig::for_instance(0);
+    d.control_addr = "127.0.0.1:12000".into();
+    d.guest_agent_addr = "/run/agent.sock".into();
+    d.qmp_addr = "127.0.0.1:12002".into();
+    d.vnc_addr = "127.0.0.1:12003".into();
+    d.webdriver_port = 12004;
+    cfg.exclude_daemon_ports(&d);
+    for p in [12000, 12002, 12003, 12004, 47905, 47906] {
+        assert!(cfg.excluded_ports.contains(&p), "{p}");
+    }
 }
