@@ -1,0 +1,1097 @@
+//! End-to-end tests: real servers on ephemeral loopback ports driven over HTTP.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use reqwest::{Method, StatusCode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::*;
+
+const TOKEN: &str = "0123456789abcdef";
+
+struct Fixture {
+    bridge: Option<HostBridgeHandle>,
+    dir: PathBuf,
+    client: reqwest::Client,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "wsm-host-bridge-test-{}",
+            wsm_integration::random_token_hex(8).unwrap()
+        ));
+        std::fs::create_dir_all(dir.join("rw")).unwrap();
+        std::fs::create_dir_all(dir.join("ro")).unwrap();
+        std::fs::write(dir.join("ro").join("readme.txt"), b"read me").unwrap();
+        std::fs::write(dir.join("outside.txt"), b"TOP SECRET").unwrap();
+        let roots = vec![
+            BridgeRoot {
+                name: "rw".into(),
+                host_path: dir.join("rw"),
+                read_only: false,
+            },
+            BridgeRoot {
+                name: "ro".into(),
+                host_path: dir.join("ro"),
+                read_only: true,
+            },
+        ];
+        let cfg = HostBridgeConfig {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            drops_port: 0,
+            webdav_port: 0,
+            token: TOKEN.into(),
+            roots,
+            roots_provider: None,
+            drops_dir: dir.join("drops"),
+            interop: true,
+        };
+        let bridge = start_host_bridge(cfg).await.unwrap();
+        Self {
+            bridge: Some(bridge),
+            dir,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    fn bridge(&self) -> &HostBridgeHandle {
+        self.bridge.as_ref().unwrap()
+    }
+
+    fn dav(&self, path: &str) -> String {
+        format!(
+            "http://127.0.0.1:{}/{TOKEN}/Host{path}",
+            self.bridge().webdav_addr().port()
+        )
+    }
+
+    fn drops(&self, path: &str) -> String {
+        format!(
+            "http://127.0.0.1:{}/{TOKEN}{path}",
+            self.bridge().drops_addr().port()
+        )
+    }
+
+    fn req(&self, method: &str, url: String) -> reqwest::RequestBuilder {
+        self.client
+            .request(Method::from_bytes(method.as_bytes()).unwrap(), url)
+    }
+
+    async fn send(&self, method: &str, url: String) -> (StatusCode, String) {
+        let r = self.req(method, url).send().await.unwrap();
+        let code = r.status();
+        (code, r.text().await.unwrap())
+    }
+
+    async fn finish(mut self) {
+        if let Some(b) = self.bridge.take() {
+            b.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Raw HTTP/1.1 request (lets tests send paths and Host headers clients would normalize).
+async fn raw(addr: SocketAddr, method: &str, path: &str, host: &str, extra: &str) -> (u16, String) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Content-Length: 4\r\nConnection: close\r\n\r\nevil"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf).await;
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let code = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (code, body)
+}
+
+fn assert_absent(p: &Path) {
+    assert!(!p.exists(), "{} must not exist on disk", p.display());
+}
+
+#[tokio::test]
+async fn token_required() {
+    let f = Fixture::new().await;
+    let dav_port = f.bridge().webdav_addr().port();
+    let drops_port = f.bridge().drops_addr().port();
+    for url in [
+        format!("http://127.0.0.1:{dav_port}/Host/"),
+        format!("http://127.0.0.1:{dav_port}/wrongtoken/Host/"),
+        format!("http://127.0.0.1:{dav_port}/{TOKEN}x/Host/"),
+        format!("http://127.0.0.1:{drops_port}/host-ports"),
+        format!("http://127.0.0.1:{drops_port}/wrong/host-ports"),
+    ] {
+        let (code, _) = f.send("PROPFIND", url.clone()).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{url}");
+    }
+    let (code, _) = f.send("GET", f.drops("/host-ports")).await;
+    assert_eq!(code, StatusCode::OK);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn host_header_allowlist() {
+    let f = Fixture::new().await;
+    let addr = f.bridge().drops_addr();
+    let path = format!("/{TOKEN}/host-ports");
+    for host in [
+        "evil.example",
+        "evil.example:47905",
+        "127.0.0.2",
+        "10.0.2.2.evil.example",
+    ] {
+        assert_eq!(raw(addr, "GET", &path, host, "").await.0, 403, "{host}");
+    }
+    for host in [
+        "127.0.0.1",
+        "localhost:47905",
+        "10.0.2.2:1234",
+        "[::1]:80",
+        "LOCALHOST",
+    ] {
+        assert_eq!(raw(addr, "GET", &path, host, "").await.0, 200, "{host}");
+    }
+    let dav = f.bridge().webdav_addr();
+    assert_eq!(
+        raw(
+            dav,
+            "PROPFIND",
+            &format!("/{TOKEN}/Host/"),
+            "attacker.test",
+            ""
+        )
+        .await
+        .0,
+        403
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn propfind_root_lists_roots() {
+    let f = Fixture::new().await;
+    let r = f
+        .req("PROPFIND", f.dav("/"))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::MULTI_STATUS);
+    let body = r.text().await.unwrap();
+    assert!(
+        body.contains(&format!("<D:href>/{TOKEN}/Host/</D:href>")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!("<D:href>/{TOKEN}/Host/rw/</D:href>")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!("<D:href>/{TOKEN}/Host/ro/</D:href>")),
+        "{body}"
+    );
+
+    let r = f
+        .req("PROPFIND", f.dav(""))
+        .header("Depth", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::MULTI_STATUS);
+    let body = r.text().await.unwrap();
+    assert!(!body.contains("/Host/rw/"), "{body}");
+
+    let (code, body) = f.send("PROPFIND", f.dav("/ro")).await;
+    assert_eq!(code, StatusCode::MULTI_STATUS);
+    assert!(
+        body.contains("readme.txt") && body.contains("<D:getcontentlength>7<"),
+        "{body}"
+    );
+    let (code, _) = f.send("PROPFIND", f.dav("/nope")).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    let r = f.req("OPTIONS", f.dav("/")).send().await.unwrap();
+    assert_eq!(r.headers()["DAV"], "1, 2");
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn file_round_trip() {
+    let f = Fixture::new().await;
+    let rw = f.dir.join("rw");
+
+    let r = f
+        .req("PUT", f.dav("/rw/a%20file.txt"))
+        .body("hello world")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(
+        std::fs::read(rw.join("a file.txt")).unwrap(),
+        b"hello world"
+    );
+    let r = f
+        .req("PUT", f.dav("/rw/a%20file.txt"))
+        .body("hello there")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+
+    let (code, body) = f.send("GET", f.dav("/rw/a%20file.txt")).await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, "hello there"));
+    let r = f
+        .req("GET", f.dav("/rw/a%20file.txt"))
+        .header("Range", "bytes=6-8")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.headers()["Content-Range"], "bytes 6-8/11");
+    assert_eq!(r.text().await.unwrap(), "the");
+    let r = f
+        .req("HEAD", f.dav("/rw/a%20file.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["Content-Length"], "11");
+
+    // Chunked upload (Finder streams with Transfer-Encoding: chunked).
+    let stream = futures::stream::iter(vec![
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"chunk1-")),
+        Ok(bytes::Bytes::from_static(b"chunk2")),
+    ]);
+    let r = f
+        .req("PUT", f.dav("/rw/chunked.bin"))
+        .body(reqwest::Body::wrap_stream(stream))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(
+        std::fs::read(rw.join("chunked.bin")).unwrap(),
+        b"chunk1-chunk2"
+    );
+
+    assert_eq!(
+        f.send("MKCOL", f.dav("/rw/sub")).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        f.send("MKCOL", f.dav("/rw/sub")).await.0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        f.send("MKCOL", f.dav("/rw/no/such")).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(rw.join("sub").is_dir());
+
+    let dest = f.dav("/rw/sub/b.txt");
+    let r = f
+        .req("MOVE", f.dav("/rw/a%20file.txt"))
+        .header("Destination", dest)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_absent(&rw.join("a file.txt"));
+    assert_eq!(
+        std::fs::read(rw.join("sub").join("b.txt")).unwrap(),
+        b"hello there"
+    );
+
+    // Destination given as an absolute path, and Overwrite: F against an existing file.
+    let r = f
+        .req("COPY", f.dav("/rw/sub/b.txt"))
+        .header("Destination", format!("/{TOKEN}/Host/rw/c.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let r = f
+        .req("COPY", f.dav("/rw/sub/b.txt"))
+        .header("Destination", f.dav("/rw/c.txt"))
+        .header("Overwrite", "F")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(std::fs::read(rw.join("c.txt")).unwrap(), b"hello there");
+
+    // Directory copy, then move a directory into itself is refused.
+    let r = f
+        .req("COPY", f.dav("/rw/sub"))
+        .header("Destination", f.dav("/rw/sub2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert!(rw.join("sub2").join("b.txt").is_file());
+    let r = f
+        .req("MOVE", f.dav("/rw/sub"))
+        .header("Destination", f.dav("/rw/sub/inner"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    let (code, body) = f.send("PROPFIND", f.dav("/rw/")).await;
+    assert_eq!(code, StatusCode::MULTI_STATUS);
+    assert!(
+        body.contains(&format!("/{TOKEN}/Host/rw/sub/</D:href>")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!("/{TOKEN}/Host/rw/c.txt</D:href>")),
+        "{body}"
+    );
+
+    assert_eq!(
+        f.send("DELETE", f.dav("/rw/sub")).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_absent(&rw.join("sub"));
+    assert_eq!(
+        f.send("DELETE", f.dav("/rw/c.txt")).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_absent(&rw.join("c.txt"));
+    assert_eq!(
+        f.send("DELETE", f.dav("/rw/c.txt")).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let r = f
+        .req("LOCK", f.dav("/rw/new.txt"))
+        .body("<lockinfo/>")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let token = r.headers()["Lock-Token"].to_str().unwrap().to_string();
+    assert!(token.starts_with("<opaquelocktoken:"), "{token}");
+    let r = f
+        .req("LOCK", f.dav("/rw/new.txt"))
+        .header("If", format!("({token})"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["Lock-Token"].to_str().unwrap(), token);
+    let r = f
+        .req("UNLOCK", f.dav("/rw/new.txt"))
+        .header("Lock-Token", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        f.send("PROPPATCH", f.dav("/rw/sub2")).await.0,
+        StatusCode::MULTI_STATUS
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn roots_cannot_be_deleted_or_moved() {
+    let f = Fixture::new().await;
+    for path in ["/rw", "/rw/", "/RW", "/", ""] {
+        assert_eq!(
+            f.send("DELETE", f.dav(path)).await.0,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    let r = f
+        .req("MOVE", f.dav("/rw"))
+        .header("Destination", f.dav("/rw2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    std::fs::write(f.dir.join("rw").join("x.txt"), b"x").unwrap();
+    for dest in ["/ro", "/rw", "/"] {
+        let r = f
+            .req("MOVE", f.dav("/rw/x.txt"))
+            .header("Destination", f.dav(dest))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{dest}");
+    }
+    assert!(f.dir.join("rw").join("x.txt").is_file());
+    assert!(f.dir.join("ro").join("readme.txt").is_file());
+    assert_eq!(
+        f.send("PUT", f.dav("/rw")).await.0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn finder_litter_stays_in_memory() {
+    let f = Fixture::new().await;
+    let rw = f.dir.join("rw");
+    std::fs::write(rw.join("doc.txt"), b"doc").unwrap();
+
+    let r = f
+        .req("PUT", f.dav("/rw/._doc.txt"))
+        .body("appledouble")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let r = f
+        .req("PUT", f.dav("/rw/.DS_Store"))
+        .body("dsstore")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let r = f
+        .req("PUT", f.dav("/ro/.DS_Store"))
+        .body("ro-ok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(
+        f.send("MKCOL", f.dav("/rw/.Trashes")).await.0,
+        StatusCode::CREATED
+    );
+    let r = f
+        .req("PUT", f.dav("/rw/.Trashes/junk"))
+        .body("j")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    assert_absent(&rw.join("._doc.txt"));
+    assert_absent(&rw.join(".DS_Store"));
+    assert_absent(&rw.join(".Trashes"));
+    assert_absent(&f.dir.join("ro").join(".DS_Store"));
+
+    let (code, body) = f.send("GET", f.dav("/rw/._doc.txt")).await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, "appledouble"));
+    let (code, body) = f.send("GET", f.dav("/rw/.ds_store")).await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, "dsstore"));
+    let (code, body) = f.send("PROPFIND", f.dav("/rw/._doc.txt")).await;
+    assert_eq!(code, StatusCode::MULTI_STATUS);
+    assert!(body.contains("<D:getcontentlength>11<"), "{body}");
+    let (code, body) = f.send("PROPFIND", f.dav("/rw/.Trashes")).await;
+    assert_eq!(code, StatusCode::MULTI_STATUS);
+    assert!(body.contains("/rw/.Trashes/junk<"), "{body}");
+
+    // Litter is never listed, and on-disk litter is hidden too.
+    std::fs::write(rw.join("._stale"), b"x").unwrap();
+    let (_, listing) = f.send("PROPFIND", f.dav("/rw")).await;
+    assert!(listing.contains("doc.txt</D:href>"), "{listing}");
+    assert!(
+        !listing.contains("._") && !listing.contains("DS_Store"),
+        "{listing}"
+    );
+
+    let r = f
+        .req("MOVE", f.dav("/rw/._doc.txt"))
+        .header("Destination", f.dav("/rw/._renamed.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(
+        f.send("GET", f.dav("/rw/._doc.txt")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        f.send("GET", f.dav("/rw/._renamed.txt")).await.0,
+        StatusCode::OK
+    );
+    assert_absent(&rw.join("._renamed.txt"));
+
+    assert_eq!(
+        f.send("DELETE", f.dav("/rw/._renamed.txt")).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        f.send("GET", f.dav("/rw/._renamed.txt")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        f.send("GET", f.dav("/rw/._never")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn read_only_root_rejects_writes() {
+    let f = Fixture::new().await;
+    let ro = f.dir.join("ro");
+    let r = f
+        .req("PUT", f.dav("/ro/new.txt"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = f
+        .req("PUT", f.dav("/ro/readme.txt"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        f.send("MKCOL", f.dav("/ro/dir")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.send("DELETE", f.dav("/ro/readme.txt")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.send("LOCK", f.dav("/ro/readme.txt")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let r = f
+        .req("MOVE", f.dav("/ro/readme.txt"))
+        .header("Destination", f.dav("/rw/stolen.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    std::fs::write(f.dir.join("rw").join("w.txt"), b"w").unwrap();
+    let r = f
+        .req("COPY", f.dav("/rw/w.txt"))
+        .header("Destination", f.dav("/ro/w.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // Copying out of a read-only root is fine.
+    let r = f
+        .req("COPY", f.dav("/ro/readme.txt"))
+        .header("Destination", f.dav("/rw/readme.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    assert_eq!(std::fs::read(ro.join("readme.txt")).unwrap(), b"read me");
+    assert_absent(&ro.join("new.txt"));
+    assert_absent(&ro.join("dir"));
+    assert_absent(&ro.join("w.txt"));
+    let (code, body) = f.send("GET", f.dav("/ro/readme.txt")).await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, "read me"));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn drops_endpoints() {
+    let f = Fixture::new().await;
+    let drops = f.dir.join("drops");
+    std::fs::write(drops.join("to-macos").join("hello world.txt"), b"to mac").unwrap();
+
+    let (code, body) = f.send("GET", f.drops("/to-macos/hello%20world.txt")).await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, "to mac"));
+    let r = f
+        .req("HEAD", f.drops("/to-macos/hello%20world.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["Content-Length"], "6");
+    assert_eq!(
+        f.send("GET", f.drops("/to-macos/missing")).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let r = f
+        .req("PUT", f.drops("/from-macos/from%20mac.bin"))
+        .body(vec![7u8; 300_000])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let saved = drops.join("from-macos").join("from mac.bin");
+    assert_eq!(r.text().await.unwrap(), format!("{}\n", saved.display()));
+    assert_eq!(std::fs::read(&saved).unwrap(), vec![7u8; 300_000]);
+
+    // A listener in the dev-port range shows up; Orchard's own ports never do.
+    let mut probe = None;
+    for port in (40100..40200).step_by(7) {
+        if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            probe = Some((l, port));
+            break;
+        }
+    }
+    let (code, body) = f.send("GET", f.drops("/host-ports")).await;
+    assert_eq!(code, StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let ports: Vec<u64> = json["ports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_u64().unwrap())
+        .collect();
+    assert!(ports.iter().all(|p| (1024..49152).contains(p)), "{ports:?}");
+    assert!(
+        !ports.contains(&47906) && !ports.contains(&47905),
+        "{ports:?}"
+    );
+    for own in [
+        f.bridge().drops_addr().port(),
+        f.bridge().webdav_addr().port(),
+    ] {
+        assert!(!ports.contains(&u64::from(own)), "{ports:?}");
+    }
+    if let Some((_l, port)) = probe
+        && cfg!(any(windows, target_os = "linux"))
+    {
+        assert!(ports.contains(&u64::from(port)), "{port} not in {ports:?}");
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn path_traversal_cannot_escape_roots() {
+    let f = Fixture::new().await;
+    let dav = f.bridge().webdav_addr();
+    let drops = f.bridge().drops_addr();
+    let host = "127.0.0.1";
+    for tail in [
+        "rw/../outside.txt",
+        "rw/%2e%2e/outside.txt",
+        "rw/%2E%2E/outside.txt",
+        "rw/..%2foutside.txt",
+        "rw/..%2Foutside.txt",
+        "rw/..%5coutside.txt",
+        "rw/%2e%2e%5coutside.txt",
+        "rw/.%2e/outside.txt",
+        "rw/sub/../../outside.txt",
+        "../outside.txt",
+        "%2e%2e/outside.txt",
+        "rw/%00/outside.txt",
+    ] {
+        for method in ["GET", "PROPFIND"] {
+            let (code, body) = raw(dav, method, &format!("/{TOKEN}/Host/{tail}"), host, "").await;
+            assert_ne!(code, 200, "{method} {tail}");
+            assert_ne!(code, 207, "{method} {tail}");
+            assert!(!body.contains("TOP SECRET"), "{method} {tail}");
+        }
+        let (code, _) = raw(dav, "PUT", &format!("/{TOKEN}/Host/{tail}x"), host, "").await;
+        assert!(code >= 400, "PUT {tail}: {code}");
+    }
+    // Raw backslashes in the request line.
+    let (code, body) = raw(
+        dav,
+        "GET",
+        &format!("/{TOKEN}/Host/rw\\..\\outside.txt"),
+        host,
+        "",
+    )
+    .await;
+    assert_ne!(code, 200);
+    assert!(!body.contains("TOP SECRET"));
+
+    // Destination headers are validated the same way.
+    std::fs::write(f.dir.join("rw").join("m.txt"), b"m").unwrap();
+    for dest in [
+        format!("/{TOKEN}/Host/rw/%2e%2e/escaped.txt"),
+        format!("/{TOKEN}/Host/rw/..%5cescaped.txt"),
+        format!("http://127.0.0.1/{TOKEN}/Host/rw/../escaped.txt"),
+        "/Host/rw/escaped.txt".to_string(),
+    ] {
+        let (code, _) = raw(
+            dav,
+            "COPY",
+            &format!("/{TOKEN}/Host/rw/m.txt"),
+            host,
+            &format!("Destination: {dest}\r\n"),
+        )
+        .await;
+        assert!(code >= 400, "COPY -> {dest}: {code}");
+    }
+    assert_absent(&f.dir.join("escaped.txt"));
+    assert_absent(&f.dir.join("outside.txtx"));
+
+    for tail in ["..%2f..%2foutside.txt", "%2e%2e", "..%5c..%5coutside.txt"] {
+        let (code, body) = raw(drops, "GET", &format!("/{TOKEN}/to-macos/{tail}"), host, "").await;
+        assert_ne!(code, 200, "{tail}");
+        assert!(!body.contains("TOP SECRET"));
+        let (code, _) = raw(
+            drops,
+            "PUT",
+            &format!("/{TOKEN}/from-macos/{tail}"),
+            host,
+            "",
+        )
+        .await;
+        assert_ne!(code, 200, "{tail}");
+    }
+    assert_eq!(
+        std::fs::read(f.dir.join("outside.txt")).unwrap(),
+        b"TOP SECRET"
+    );
+    f.finish().await;
+}
+
+#[test]
+fn proc_net_tcp_parser() {
+    let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1\n\
+   1: 0100007F:0016 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 2 1\n";
+    assert_eq!(ports::parse_proc_net_tcp(text), vec![8080]);
+}
+
+#[test]
+fn segment_validation() {
+    assert_eq!(decode_segment("a%20b").as_deref(), Some("a b"));
+    for bad in ["..", "%2e%2e", ".", "a%2fb", "a%5cb", "%00", "%ff"] {
+        assert!(decode_segment(bad).is_none(), "{bad}");
+    }
+    if cfg!(windows) {
+        for bad in [
+            "C:", "a%3Ab", "CON", "nul.txt", "COM1", "trail.", "trail%20", "a*b",
+        ] {
+            assert!(decode_segment(bad).is_none(), "{bad}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn interop_runs_host_programs_in_the_mapped_folder() {
+    use base64::Engine as _;
+    let f = Fixture::new().await;
+    std::fs::write(f.dir.join("rw").join("marker.txt"), b"x").unwrap();
+    let (program, args): (&str, Vec<&str>) = if cfg!(windows) {
+        ("cmd", vec!["/C", "dir /B & echo oops 1>&2 & exit 3"])
+    } else {
+        ("sh", vec!["-c", "ls; echo oops >&2; exit 3"])
+    };
+    let r = f
+        .client
+        .post(f.drops("/interop/exec"))
+        .json(&serde_json::json!({
+            "program": program,
+            "args": args,
+            "cwd": "/Volumes/Host/rw",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: serde_json::Value = r.json().await.unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let out = String::from_utf8(b64.decode(v["stdout_b64"].as_str().unwrap()).unwrap()).unwrap();
+    let err = String::from_utf8(b64.decode(v["stderr_b64"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(out.contains("marker.txt"), "ran in the mapped folder: {out}");
+    assert!(err.contains("oops"));
+    assert_eq!(v["exit_code"], 3);
+
+    // A missing program reports 127 like a shell would.
+    let v: serde_json::Value = f
+        .client
+        .post(f.drops("/interop/exec"))
+        .json(&serde_json::json!({ "program": "orchard-no-such-program-xyz" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["exit_code"], 127);
+
+    // Escaping a root with `..` is refused: the program falls back to the home folder.
+    let roots = [BridgeRoot {
+        name: "rw".into(),
+        host_path: f.dir.join("rw"),
+        read_only: false,
+    }];
+    assert!(super::interop::host_cwd(&roots, "/Volumes/Host/rw/../..").is_none());
+    assert!(super::interop::host_cwd(&roots, "/Volumes/Host/RW/.").is_some());
+    assert!(super::interop::host_cwd(&roots, "/Users/orchard").is_none());
+    // Only POST, and only with the token.
+    let (code, _) = f.send("GET", f.drops("/interop/exec")).await;
+    assert_eq!(code, StatusCode::METHOD_NOT_ALLOWED);
+    let port = f.bridge().drops_addr().port();
+    let r = f
+        .client
+        .post(format!("http://127.0.0.1:{port}/wrong/interop/exec"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn interop_is_forbidden_unless_enabled() {
+    let dir = std::env::temp_dir().join(format!(
+        "wsm-host-bridge-interop-off-{}",
+        wsm_integration::random_token_hex(8).unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = HostBridgeConfig::new(TOKEN, vec![], dir.join("drops"));
+    cfg.drops_port = 0;
+    cfg.webdav_port = 0;
+    let bridge = start_host_bridge(cfg).await.unwrap();
+    let r = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/{TOKEN}/interop/exec",
+            bridge.drops_addr().port()
+        ))
+        .json(&serde_json::json!({ "program": "whoami" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn new_roots_appear_without_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "wsm-host-bridge-dyn-{}",
+        wsm_integration::random_token_hex(8).unwrap()
+    ));
+    for d in ["first", "usb"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    std::fs::write(dir.join("usb").join("photo.txt"), b"usb data").unwrap();
+    let root = |name: &str| BridgeRoot {
+        name: name.into(),
+        host_path: dir.join(name),
+        read_only: false,
+    };
+    let current = Arc::new(Mutex::new(vec![root("first")]));
+    let provider = {
+        let current = current.clone();
+        RootsProvider::new(move || current.lock().unwrap().clone())
+    };
+    let mut cfg = HostBridgeConfig::new(TOKEN, vec![root("first")], dir.join("drops"));
+    cfg.drops_port = 0;
+    cfg.webdav_port = 0;
+    cfg.roots_provider = Some(provider);
+    let bridge = start_host_bridge(cfg).await.unwrap();
+    let client = reqwest::Client::new();
+    let dav = |p: &str| {
+        format!(
+            "http://127.0.0.1:{}/{TOKEN}/Host{p}",
+            bridge.webdav_addr().port()
+        )
+    };
+    let list_top = || async {
+        client
+            .request(Method::from_bytes(b"PROPFIND").unwrap(), dav("/"))
+            .header("Depth", "1")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    };
+    let usb_href = format!("<D:href>/{TOKEN}/Host/usb/</D:href>");
+
+    let body = list_top().await;
+    assert!(body.contains(&format!("<D:href>/{TOKEN}/Host/first/</D:href>")));
+    assert!(!body.contains(&usb_href), "{body}");
+    assert_eq!(
+        client.get(dav("/usb/photo.txt")).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // A drive is plugged in: the next top-level listing shows it, and it is usable at once.
+    current.lock().unwrap().push(root("usb"));
+    let body = list_top().await;
+    assert!(body.contains(&usb_href), "{body}");
+    let r = client.get(dav("/usb/photo.txt")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.text().await.unwrap(), "usb data");
+
+    // ...and ejected again.
+    current.lock().unwrap().retain(|r| r.name != "usb");
+    assert!(!list_top().await.contains(&usb_href));
+    assert_eq!(
+        client.get(dav("/usb/photo.txt")).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Directory link (symlink on Unix, junction on Windows: no privilege needed).
+fn make_dir_link(link: &Path, target: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// File symlink. On Windows this needs Developer Mode or the symlink privilege; callers skip
+/// the file-link checks when it fails.
+fn make_file_link(link: &Path, target: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+}
+
+#[tokio::test]
+async fn links_cannot_escape_their_root() {
+    let f = Fixture::new().await;
+    let rw = f.dir.join("rw");
+    let secret_dir = f.dir.join("secret");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(secret_dir.join("key.txt"), b"TOP SECRET").unwrap();
+    std::fs::write(rw.join("real.txt"), b"inside").unwrap();
+    std::fs::create_dir_all(rw.join("tree")).unwrap();
+    std::fs::write(rw.join("tree").join("ok.txt"), b"ok").unwrap();
+
+    // Directory links: one escaping, one staying inside the root.
+    assert!(make_dir_link(&rw.join("leakdir"), &secret_dir), "dir link");
+    assert!(make_dir_link(&rw.join("innerdir"), &rw.join("tree")), "inner link");
+    assert!(make_dir_link(&rw.join("tree").join("nested_leak"), &secret_dir));
+
+    // Reads through an escaping directory link are refused, and it is not listed.
+    let (code, _) = f.send("GET", f.dav("/rw/leakdir/key.txt")).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    let r = f
+        .req("PROPFIND", f.dav("/rw/leakdir/"))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = f
+        .req("PROPFIND", f.dav("/rw/"))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    let body = r.text().await.unwrap();
+    assert!(!body.contains("leakdir"), "{body}");
+    assert!(body.contains("innerdir"), "{body}");
+
+    // Writes through it never land outside the root.
+    let r = f
+        .req("PUT", f.dav("/rw/leakdir/new.txt"))
+        .body("pwned")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_absent(&secret_dir.join("new.txt"));
+    let (code, _) = f.send("MKCOL", f.dav("/rw/leakdir/sub")).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert_absent(&secret_dir.join("sub"));
+    let r = f
+        .req("COPY", f.dav("/rw/real.txt"))
+        .header("Destination", f.dav("/rw/leakdir/copied.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_absent(&secret_dir.join("copied.txt"));
+    let r = f
+        .req("MOVE", f.dav("/rw/real.txt"))
+        .header("Destination", f.dav("/rw/leakdir/moved.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_absent(&secret_dir.join("moved.txt"));
+    assert!(rw.join("real.txt").exists());
+
+    // Copying out of the link (or a tree containing one) never copies the outside content.
+    let r = f
+        .req("COPY", f.dav("/rw/leakdir/"))
+        .header("Destination", f.dav("/rw/stolen/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_absent(&rw.join("stolen"));
+    let r = f
+        .req("COPY", f.dav("/rw/tree/"))
+        .header("Destination", f.dav("/rw/tree2/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert!(rw.join("tree2").join("ok.txt").exists());
+    assert_absent(&rw.join("tree2").join("nested_leak"));
+
+    // Links that stay inside the root keep working.
+    let r = f.client.get(f.dav("/rw/innerdir/ok.txt")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.text().await.unwrap(), "ok");
+
+    // Deleting an escaping link removes only the link, never its target.
+    let (code, _) = f.send("DELETE", f.dav("/rw/leakdir")).await;
+    assert_eq!(code, StatusCode::NO_CONTENT);
+    assert!(secret_dir.join("key.txt").exists());
+
+    // File links (needs privilege on Windows; Unix/Docker always runs this part).
+    let file_links = make_file_link(&rw.join("leak.txt"), &secret_dir.join("key.txt"))
+        && make_file_link(&rw.join("dangling.txt"), &secret_dir.join("created.txt"));
+    if file_links {
+        let (code, body) = f.send("GET", f.dav("/rw/leak.txt")).await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert!(!body.contains("TOP SECRET"));
+        let r = f
+            .req("PUT", f.dav("/rw/leak.txt"))
+            .body("overwritten")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(std::fs::read(secret_dir.join("key.txt")).unwrap(), b"TOP SECRET");
+        // A dangling link would create its target outside the root.
+        let r = f
+            .req("PUT", f.dav("/rw/dangling.txt"))
+            .body("created")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_absent(&secret_dir.join("created.txt"));
+    } else {
+        eprintln!("skipping file symlink checks: no symlink privilege");
+    }
+
+    f.finish().await;
+}

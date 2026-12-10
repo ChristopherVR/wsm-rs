@@ -1,7 +1,12 @@
 /target
+/target-*
 /dist
 /bench-apps
 *.qcow2
 *.dmg
 *.pkg
 *.fd
+
+# Apple SMC key: user-supplied, never committed (see docs/apple-smc-key.md)
+apple-smc-key.txt
+*.osk

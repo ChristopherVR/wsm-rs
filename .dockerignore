@@ -1,0 +1,9 @@
+/target
+/target-*
+/dist
+/bench-apps
+.git
+*.qcow2
+*.dmg
+*.pkg
+*.fd

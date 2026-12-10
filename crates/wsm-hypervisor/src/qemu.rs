@@ -3,9 +3,6 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use wsm_core::{HostOs, HypervisorKind, NetworkMode, WsmConfig};
 
-/// Standard Apple SMC OSK key required by macOS Darwin kernels during boot.
-pub const APPLE_SMC_OSK: &str =
-    "REMOVED-user-supplied-see-docs-apple-smc-key-md";
 
 /// Complete specification of a QEMU invocation ready to spawn or inspect.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +18,14 @@ impl QemuCommandSpec {
         let mut parts = Vec::with_capacity(self.args.len() + 1);
         parts.push(self.binary.display().to_string());
         for arg in &self.args {
+            // Never print the user's Apple SMC key (vm-cmd output gets pasted into bug reports).
+            let masked;
+            let arg = if let Some(i) = arg.find(",osk=") {
+                masked = format!("{},osk=<apple-smc-key>", &arg[..i]);
+                &masked
+            } else {
+                arg
+            };
             if arg.contains(' ') {
                 parts.push(format!("\"{arg}\""));
             } else {
@@ -91,7 +96,9 @@ pub fn build_macos_qemu_command_with_display(
     let mut args = Vec::with_capacity(96);
 
     // 1. Machine & Hypervisor Acceleration
-    let vcpus = config.vm.vcpus.next_power_of_two().clamp(2, 8);
+    // macOS wants an even core count; honor the configured value instead of rounding up to a
+    // power of two (which used to turn 6 vCPUs into 8, more than a 6-core host has).
+    let vcpus = even_vcpus(config.vm.vcpus);
     if use_reims_vgpu {
         let machine = match host_os {
             HostOs::Linux => "q35,sata=off,memory-backend=ram,dump-guest-core=off,max-ram-below-4g=1G",
@@ -169,21 +176,16 @@ pub fn build_macos_qemu_command_with_display(
         ]);
     }
 
-    // 3. VirtIO Ballooning (for dynamic RAM reclaim when macOS is idle)
-    // In reims-vgpu mode, place on explicit PCI slot 0x8 so it never collides with ich9-ahci at 0x2.
-    args.extend([
-        "-device".into(),
-        if use_reims_vgpu {
-            "virtio-balloon-pci,id=balloon0,free-page-reporting=on,addr=0x8".into()
-        } else {
-            "virtio-balloon-pci,id=balloon0,free-page-reporting=on".into()
-        },
-    ]);
+    // 3. No virtio-balloon device: macOS ships no balloon driver, so it could never return RAM.
 
     // 4. Apple SMC & UEFI (OVMF) + OpenCore Bootloader
     args.extend([
         "-device".into(),
-        format!("isa-applesmc,osk={APPLE_SMC_OSK}"),
+        format!(
+            "isa-applesmc,osk={}",
+            wsm_core::smc_key::load_apple_smc_key()
+                .unwrap_or_else(|_| wsm_core::smc_key::SMC_KEY_PLACEHOLDER.to_string())
+        ),
         "-smbios".into(),
         "type=2".into(),
     ]);
@@ -228,38 +230,28 @@ pub fn build_macos_qemu_command_with_display(
         "ide-hd,bus=sata.2,drive=OpenCoreBoot,bootindex=1".into(),
     ]);
 
-    // Auto-attach official Apple BaseSystem recovery image (only when not yet installed or non-reims)
-    let recovery_dir = wsm_core::default_data_dir()
-        .join("runtime")
-        .join("recovery");
-    let recovery_img = recovery_dir.join("BaseSystem.img");
-    let recovery_dmg = recovery_dir.join("BaseSystem.dmg");
-    if !use_reims_vgpu {
-        if recovery_img.is_file() {
-            args.extend([
-                "-drive".into(),
-                format!(
-                    "id=MacRecovery,if=none,format=raw,file={}",
-                    fmt_path(&recovery_img)
-                ),
-                "-device".into(),
-                "ide-hd,bus=sata.3,drive=MacRecovery".into(),
-            ]);
-        } else if recovery_dmg.is_file() {
-            args.extend([
-                "-drive".into(),
-                format!(
-                    "id=MacRecovery,if=none,format=dmg,readonly=on,file={}",
-                    fmt_path(&recovery_dmg)
-                ),
-                "-device".into(),
-                "ide-cd,bus=sata.3,drive=MacRecovery".into(),
-            ]);
-        }
-    }
-
     // Main macOS root volume attached on AHCI SATA with detect-zeroes + 32M L2 cache
     let hdd_bus = if use_reims_vgpu { "sata.3" } else { "sata.4" };
+    // Installer / recovery media: attached only while macOS is not installed yet, so it can
+    // never hijack OpenCore's automatic boot selection afterwards.
+    let recovery_bus = if use_reims_vgpu { "sata.4" } else { "sata.3" };
+    if let Some(media) = select_install_media(config) {
+        let is_raw = media
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("img"));
+        let (format, device) = if is_raw { ("raw", "ide-hd") } else { ("dmg", "ide-cd") };
+        args.extend([
+            "-drive".into(),
+            format!(
+                "id=MacRecovery,if=none,format={format},readonly=on,file={}",
+                fmt_path(&media)
+            ),
+            "-device".into(),
+            format!("{device},bus={recovery_bus},drive=MacRecovery"),
+        ]);
+    }
+
     args.extend([
         "-drive".into(),
         format!(
@@ -299,7 +291,12 @@ pub fn build_macos_qemu_command_with_display(
             "-display".into(),
             "none".into(),
             "-vnc".into(),
-            if is_wsl_kvm { ":0".into() } else { "127.0.0.1:0".into() },
+            // Loopback only: the VNC server has no password. (In WSL2 mode WSL forwards
+            // Windows localhost into the distro, so loopback still reaches the viewer.)
+            format!(
+                "127.0.0.1:{}",
+                config.daemon.vnc_port().saturating_sub(5900)
+            ),
             "-device".into(),
             "vmware-svga,vgamem_mb=256".into(),
         ]);
@@ -309,9 +306,10 @@ pub fn build_macos_qemu_command_with_display(
     // 6. Native macOS VirtIO-Net (reims-vgpu) or vmxnet3 networking + Guest Agent & safaridriver port forwarding
     let net_queues = vcpus.min(8);
     let (_, agent_port) = split_host_port(&config.daemon.guest_agent_addr);
+    let wd_port = config.daemon.webdriver_port;
     let netdev = match config.vm.network_mode {
         NetworkMode::UserSlirp => format!(
-            "user,id=net0,hostname=orchard,ipv6=off,hostfwd=tcp:127.0.0.1:{agent_port}-:47901,hostfwd=tcp:127.0.0.1:4444-:4444,hostfwd=tcp:127.0.0.1:3000-:3000,hostfwd=tcp:127.0.0.1:8080-:8080"
+            "user,id=net0,hostname=orchard,ipv6=off,hostfwd=tcp:127.0.0.1:{agent_port}-:47901,hostfwd=tcp:127.0.0.1:{wd_port}-:4444"
         ),
         NetworkMode::Bridged => "bridge,id=net0,br=wsmbr0".to_string(),
         NetworkMode::VirtioVhost => {
@@ -319,7 +317,7 @@ pub fn build_macos_qemu_command_with_display(
                 format!("tap,id=net0,vhost=on,queues={net_queues}")
             } else {
                 format!(
-                    "user,id=net0,hostname=orchard,ipv6=off,hostfwd=tcp:127.0.0.1:{agent_port}-:47901,hostfwd=tcp:127.0.0.1:4444-:4444,hostfwd=tcp:127.0.0.1:3000-:3000,hostfwd=tcp:127.0.0.1:8080-:8080"
+                    "user,id=net0,hostname=orchard,ipv6=off,hostfwd=tcp:127.0.0.1:{agent_port}-:47901,hostfwd=tcp:127.0.0.1:{wd_port}-:4444"
                 )
             }
         }
@@ -416,26 +414,10 @@ pub fn build_macos_qemu_command_with_display(
         }
     }
 
-    // 10. Host Shared Folders (VirtIO-9p / VirtIO-fs descriptors)
-    for (idx, folder) in config.shared_folders.iter().enumerate() {
-        if host_os == HostOs::Linux {
-            let ro = if folder.read_only { ",readonly=on" } else { "" };
-            args.extend([
-                "-fsdev".into(),
-                format!(
-                    "local,id=fsdev{idx},path={},security_model=mapped-xattr{ro}",
-                    folder.host_path.display()
-                ),
-                "-device".into(),
-                format!(
-                    "virtio-9p-pci,id=fs{idx},fsdev=fsdev{idx},mount_tag={}",
-                    folder.tag
-                ),
-            ]);
-        }
-    }
+    // 10. Host folders are not passed to QEMU: macOS has no 9p / virtiofs client. They are served
+    // by wsmd's host bridge over WebDAV and mounted by orchard-agent at /Volumes/Host.
 
-    // 11. QMP Control Socket (for live pause/resume, ballooning, hotplug, snapshots)
+    // 11. QMP Control Socket (pause/resume, hotplug, dynamic localhost port forwarding)
     let (qmp_host, qmp_port) = split_host_port(&config.daemon.qmp_addr);
     args.extend([
         "-qmp".into(),
@@ -448,6 +430,34 @@ pub fn build_macos_qemu_command_with_display(
         hypervisor,
         host_os,
     }
+}
+
+/// Round the configured vCPU count down to an even number between 2 and 64.
+fn even_vcpus(configured: u32) -> u32 {
+    let v = configured.clamp(2, 64);
+    v - (v % 2)
+}
+
+/// Installed macOS disks are many GiB; an image below this is still waiting for an install.
+const FRESH_DISK_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Installer media to attach, if macOS has not been installed onto the disk yet: the configured
+/// `vm.install_media`, else the recovery image fetched by `wsm setup --download`.
+fn select_install_media(config: &WsmConfig) -> Option<PathBuf> {
+    let disk_is_fresh = std::fs::metadata(&config.vm.disk_image)
+        .map(|m| m.len() < FRESH_DISK_MAX_BYTES)
+        .unwrap_or(true);
+    if !disk_is_fresh {
+        return None;
+    }
+    if let Some(media) = config.vm.install_media.as_ref().filter(|p| p.is_file()) {
+        return Some(media.clone());
+    }
+    let recovery_dir = wsm_core::default_data_dir().join("runtime").join("recovery");
+    ["BaseSystem.img", "BaseSystem.dmg"]
+        .iter()
+        .map(|n| recovery_dir.join(n))
+        .find(|p| p.is_file())
 }
 
 fn parse_usb_vid_pid(spec: &str) -> Option<(&str, &str)> {
@@ -480,8 +490,9 @@ mod tests {
         let spec = build_macos_qemu_command(&cfg, HostOs::Windows, HypervisorKind::Whpx);
         let cmd = spec.to_command_line();
         assert!(cmd.contains("accel=whpx,kernel-irqchip=off"));
-        assert!(cmd.contains("isa-applesmc"));
-        assert!(cmd.contains("virtio-balloon-pci"));
+        assert!(cmd.contains("isa-applesmc,osk=<apple-smc-key>"), "key must be masked: {cmd}");
+        assert!(spec.args.iter().any(|a| a.starts_with("isa-applesmc,osk=") && !a.contains('<')));
+        assert!(!cmd.contains("virtio-balloon-pci"), "macOS has no balloon driver");
         assert!(cmd.contains("dsound,id=audio0"));
         assert!(cmd.contains("iothread,id=iothread-disk0"));
         assert!(cmd.contains("hostfwd=tcp:127.0.0.1:4444-:4444"));
@@ -503,7 +514,7 @@ mod tests {
         assert!(cmd.contains("memory-backend-ram,id=ram"));
         assert!(cmd.contains("max-ram-below-4g=1G"));
         assert!(cmd.contains("detect-zeroes=on,l2-cache-size=32M"));
-        assert!(cmd.contains("virtio-balloon-pci,id=balloon0,free-page-reporting=on,addr=0x8"));
+        assert!(!cmd.contains("virtio-balloon-pci"));
     }
 
     #[test]
@@ -533,5 +544,76 @@ mod tests {
         assert!(cmd.contains("usb-host,bus=xhci.0,vendorid=0x8087,productid=0x0033"));
         assert!(cmd.contains("usb-host,bus=xhci.0,vendorid=0x046d,productid=0x085e"));
         assert!(cmd.contains("usb-host,bus=xhci.0,vendorid=0x05ac,productid=0x12a8"));
+        // VNC has no password: it must never listen beyond loopback, even in WSL2 mode.
+        assert!(cmd.contains("-vnc 127.0.0.1:0"));
+        assert!(!cmd.contains("-vnc :0"));
+    }
+
+    #[test]
+    fn never_claims_common_dev_server_ports_or_unusable_devices() {
+        let mut cfg = WsmConfig::default();
+        cfg.vm.reims_rom = None;
+        cfg.shared_folders.push(wsm_core::SharedFolderConfig {
+            tag: "proj".into(),
+            host_path: std::env::temp_dir(),
+            guest_mount: "/Volumes/Host/Proj".into(),
+            read_only: false,
+        });
+        for (os, hv) in [
+            (HostOs::Windows, HypervisorKind::Whpx),
+            (HostOs::Linux, HypervisorKind::Kvm),
+            (HostOs::Windows, HypervisorKind::WslKvm),
+        ] {
+            let cmd = build_macos_qemu_command(&cfg, os, hv).to_command_line();
+            assert!(!cmd.contains(":3000-"), "{cmd}");
+            assert!(!cmd.contains(":8080-"), "{cmd}");
+            assert!(!cmd.contains("virtio-9p"), "macOS cannot mount 9p: {cmd}");
+            assert!(!cmd.contains("-fsdev"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn keeps_configured_even_vcpu_count() {
+        assert_eq!(even_vcpus(6), 6);
+        assert_eq!(even_vcpus(8), 8);
+        assert_eq!(even_vcpus(7), 6);
+        assert_eq!(even_vcpus(1), 2);
+        assert_eq!(even_vcpus(12), 12);
+        assert_eq!(even_vcpus(500), 64);
+        let mut cfg = WsmConfig::default();
+        cfg.vm.reims_rom = None;
+        cfg.vm.vcpus = 6;
+        let cmd = build_macos_qemu_command(&cfg, HostOs::Linux, HypervisorKind::Kvm).to_command_line();
+        assert!(cmd.contains("-smp 6,sockets=1,cores=6,threads=1"), "{cmd}");
+    }
+
+    #[test]
+    fn attaches_install_media_only_while_disk_is_fresh() {
+        let dir = std::env::temp_dir().join(format!("wsm-media-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("Installer.dmg");
+        std::fs::write(&media, b"dmg").unwrap();
+        let disk = dir.join("macos.qcow2");
+
+        let tmp_rom = dir.join("reims.rom");
+        std::fs::write(&tmp_rom, b"ROM").unwrap();
+        let mut cfg = WsmConfig::default();
+        cfg.vm.disk_image = disk.clone();
+        cfg.vm.install_media = Some(media.clone());
+        cfg.vm.reims_rom = Some(tmp_rom);
+
+        // No disk yet (about to install): media attached, also with the reims vGPU.
+        let cmd = build_macos_qemu_command(&cfg, HostOs::Windows, HypervisorKind::Whpx).to_command_line();
+        assert!(cmd.contains("id=MacRecovery,if=none,format=dmg,readonly=on"), "{cmd}");
+        assert!(cmd.contains("ide-cd,bus=sata.4,drive=MacRecovery"), "{cmd}");
+
+        // Disk already holds an installed macOS (sparse file > 2 GiB): media is left out.
+        let f = std::fs::File::create(&disk).unwrap();
+        f.set_len(FRESH_DISK_MAX_BYTES + 1).unwrap();
+        drop(f);
+        let cmd = build_macos_qemu_command(&cfg, HostOs::Windows, HypervisorKind::Whpx).to_command_line();
+        assert!(!cmd.contains("MacRecovery"), "{cmd}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

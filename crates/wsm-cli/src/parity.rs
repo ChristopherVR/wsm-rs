@@ -56,10 +56,7 @@ pub fn validate_resource_limits(
         bail!("choose between 2 and {max_cpus} vCPU cores (host has {host_cpus} logical CPUs)");
     }
     let reserve = (host_memory_mb / 3).max(4096);
-    let max_mb = host_memory_mb
-        .saturating_sub(reserve)
-        .min(65536)
-        .max(4096);
+    let max_mb = host_memory_mb.saturating_sub(reserve).clamp(4096, 65536);
     if memory_mb < 4096 || memory_mb > max_mb {
         bail!(
             "choose between 4096 MB and {max_mb} MB of RAM (host has {host_memory_mb} MB total)"
@@ -91,8 +88,8 @@ pub fn cmd_resources(
         println!("Orchard macOS Runtime Resources ({}):", cfg_path.display());
         println!("  vCPUs:              {} (host: {})", config.vm.vcpus, caps.logical_cpus);
         println!(
-            "  Memory:             {} MB (host: {} MB, balloon min: {} MB)",
-            config.vm.memory_mb, caps.total_memory_mb, config.vm.balloon_min_mb
+            "  Memory:             {} MB (host: {} MB)",
+            config.vm.memory_mb, caps.total_memory_mb
         );
         println!("  Display Resolution: {}", config.vm.display_resolution);
         println!("  UI Scale:           {}", config.compositor.ui_scale);
@@ -159,11 +156,16 @@ pub fn cmd_trim(config: &WsmConfig, sudo_password: Option<String>, force: bool) 
     let script = build_guest_trim_script(sudo_password.as_deref(), force);
     let b64 = b64_encode(script.as_bytes());
     let run_cmd = format!(
-        "printf '%s' '{b64}' | base64 -D > /tmp/orchard-trim.zsh && zsh /tmp/orchard-trim.zsh; rc=$?; rm -f /tmp/orchard-trim.zsh; exit $rc"
+        "f=$(mktemp /tmp/orchard-trim.XXXXXX) && printf '%s' '{b64}' | base64 -D > \"$f\" && zsh \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
     );
 
     println!("Applying Orchard / WSM guest performance profile inside macOS...");
-    let (code, stdout, stderr) = exec_agent_long(&agent, &run_cmd, Duration::from_secs(90))?;
+    let env: Vec<(&str, &str)> = sudo_password
+        .as_deref()
+        .map(|pw| vec![("ORCHARD_SUDO_PW", pw)])
+        .unwrap_or_default();
+    let (code, stdout, stderr) =
+        exec_agent_long_env(&agent, &run_cmd, &env, Duration::from_secs(300))?;
     if !stdout.is_empty() {
         print!("{stdout}");
     }
@@ -239,27 +241,56 @@ pub fn cmd_install_live(config: &WsmConfig, host_path: &Path) -> Result<()> {
         .context("invalid file name")?
         .to_string();
 
-    // Stage file into drops/to-macos so macOS fetches it over 10.0.2.2:47905 (or via /Volumes/Host)
+    // Stage the file into drops/to-macos under a random ASCII name (so no file name can break
+    // the URL); macOS downloads it from wsmd's host bridge at 10.0.2.2:47905.
     let drops_dir = default_data_dir().join("drops").join("to-macos");
     std::fs::create_dir_all(&drops_dir)?;
-    let staged = drops_dir.join(&file_name);
-    if abs != staged {
-        if abs.is_dir() {
-            bail!("directory bundle install: zip '{}' first or pass .dmg/.pkg/.zip/.xip", abs.display());
+    let token = wsm_integration::agent::load_or_create_agent_token()?;
+    let stage_id = format!("install-{}", wsm_integration::random_token_hex(12)?);
+    let staged = drops_dir.join(&stage_id);
+    let pkg_name = if abs.is_dir() {
+        // A host-side `.app` folder: pack it (tar ships with Windows 10+ and every Linux) so
+        // it reaches macOS intact; the guest script unpacks .tar.gz archives.
+        println!("Packing '{file_name}' for transfer...");
+        let parent = abs.parent().context("bundle has no parent directory")?;
+        let status = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&staged)
+            .arg("-C")
+            .arg(parent)
+            .arg(&file_name)
+            .status()
+            .context("failed to run `tar` to pack the bundle")?;
+        if !status.success() {
+            bail!("`tar` could not pack {}", abs.display());
         }
-        println!("Staging '{}' to host bridge...", file_name);
+        format!("{file_name}.tar.gz")
+    } else {
+        println!("Staging '{file_name}' to the host bridge...");
         std::fs::copy(&abs, &staged)
             .with_context(|| format!("failed to copy {} to {}", abs.display(), staged.display()))?;
-    }
-
-    let script = build_guest_install_script(&file_name);
-    let b64 = b64_encode(script.as_bytes());
-    let run_cmd = format!(
-        "printf '%s' '{b64}' | base64 -D > /tmp/orchard-install.zsh && zsh /tmp/orchard-install.zsh; rc=$?; rm -f /tmp/orchard-install.zsh; exit $rc"
+        file_name.clone()
+    };
+    let url = format!(
+        "http://10.0.2.2:{}/{token}/to-macos/{stage_id}",
+        config.daemon.bridge_drops_port
     );
 
-    println!("Installing '{}' inside macOS...", file_name);
-    let (code, stdout, stderr) = exec_agent_long(&agent, &run_cmd, Duration::from_secs(600))?;
+    let script = build_guest_install_script();
+    let b64 = b64_encode(script.as_bytes());
+    let run_cmd = format!(
+        "f=$(mktemp /tmp/orchard-install.XXXXXX) && printf '%s' '{b64}' | base64 -D > \"$f\" && zsh \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
+    );
+
+    println!("Installing '{file_name}' inside macOS...");
+    let result = exec_agent_long_env(
+        &agent,
+        &run_cmd,
+        &[("ORCHARD_PKG_NAME", pkg_name.as_str()), ("ORCHARD_PKG_URL", url.as_str())],
+        Duration::from_secs(1800),
+    );
+    let _ = std::fs::remove_file(&staged);
+    let (code, stdout, stderr) = result?;
     if !stdout.is_empty() {
         print!("{stdout}");
     }
@@ -351,6 +382,14 @@ fn reg_set_hkcu(subkey: &str, value_name: &str, data: &str) -> Result<()> {
 
 /// Compact `macos.qcow2` with zstd compression while the VM is stopped (WSM `RuntimeHost::compact` parity).
 pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
+    // The agent does not answer while macOS is paused or booting, and QEMU on Windows does
+    // not lock its disk image, so ask wsmd for the real VM state before rewriting the disk.
+    if let Some(state) = daemon_vm_state(&config.daemon.control_addr)
+        && state != "Stopped"
+        && state != "Error"
+    {
+        bail!("the macOS VM is {state}. Run `wsm stop` before `wsm compact`.");
+    }
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);
     if agent.ping() {
         bail!("the macOS runtime is still running. Run `wsm stop` before `wsm compact`.");
@@ -516,29 +555,29 @@ pub fn cmd_autologin(
         bail!("orchard-agent is not reachable at {}. Sign in to macOS first.", config.daemon.guest_agent_addr);
     }
 
-    let pw_esc = password.replace('\'', "'\\''");
+    // Secrets travel in the exec environment ($ORCHARD_PW, $ORCHARD_KC_B64), never in a
+    // command line other macOS users could see with `ps`.
+    let kc_b64 = b64_encode(&encode_kcpassword(password));
     let cmd = if disable {
-        format!(
-            "printf '%s\\n' '{pw_esc}' | sudo -S -p '' defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true; \
-             printf '%s\\n' '{pw_esc}' | sudo -S -p '' rm -f /etc/kcpassword; \
-             echo 'Automatic login disabled.'"
-        )
+        "S() { printf '%s\\n' \"$ORCHARD_PW\" | sudo -S -p '' \"$@\"; }; \
+         S defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true; \
+         S rm -f /etc/kcpassword && echo 'Automatic login disabled.'"
+            .to_string()
     } else {
-        let kc = encode_kcpassword(password);
-        let kc_b64 = b64_encode(&kc);
-        let user_esc = user.replace('\'', "'\\''");
-        format!(
-            "printf '%s' '{kc_b64}' | base64 -D > /tmp/orchard.kc && \
-             printf '%s\\n' '{pw_esc}' | sudo -S -p '' mv /tmp/orchard.kc /etc/kcpassword && \
-             printf '%s\\n' '{pw_esc}' | sudo -S -p '' chmod 600 /etc/kcpassword && \
-             printf '%s\\n' '{pw_esc}' | sudo -S -p '' chown root:wheel /etc/kcpassword && \
-             printf '%s\\n' '{pw_esc}' | sudo -S -p '' defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string '{user_esc}' && \
-             printf '%s\\n' '{pw_esc}' | sudo -S -p '' defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true && \
-             echo 'Automatic login enabled for {user_esc}.'"
-        )
+        "set -e; umask 077; S() { printf '%s\\n' \"$ORCHARD_PW\" | sudo -S -p '' \"$@\"; }; \
+         kc=$(mktemp /tmp/orchard.kc.XXXXXX); printf '%s' \"$ORCHARD_KC_B64\" | base64 -D > \"$kc\"; \
+         S mv \"$kc\" /etc/kcpassword; S chmod 600 /etc/kcpassword; S chown root:wheel /etc/kcpassword; \
+         S defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string \"$ORCHARD_USER\"; \
+         S defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true; \
+         echo \"Automatic login enabled for $ORCHARD_USER.\""
+            .to_string()
     };
-
-    let (code, stdout, stderr) = exec_agent_long(&agent, &cmd, Duration::from_secs(30))?;
+    let env = [
+        ("ORCHARD_PW", password),
+        ("ORCHARD_KC_B64", kc_b64.as_str()),
+        ("ORCHARD_USER", user),
+    ];
+    let (code, stdout, stderr) = exec_agent_long_env(&agent, &cmd, &env, Duration::from_secs(60))?;
     if !stdout.is_empty() {
         print!("{stdout}");
     }
@@ -663,35 +702,29 @@ fn exec_agent_long(
     script: &str,
     timeout: Duration,
 ) -> Result<(i32, String, String)> {
-    let v = agent.request_with_timeout(
-        serde_json::json!({
-            "cmd": "exec",
-            "command": script,
-            "args": [],
-        }),
-        timeout,
-    )?;
-    let code = v.get("exit_code").and_then(|c| c.as_i64()).unwrap_or(1) as i32;
-    let stdout = v
-        .get("stdout")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
-    let stderr = v
-        .get("stderr")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
-    Ok((code, stdout, stderr))
+    exec_agent_long_env(agent, script, &[], timeout)
+}
+
+fn exec_agent_long_env(
+    agent: &AgentClient,
+    script: &str,
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<(i32, String, String)> {
+    let r = agent.exec_shell_env(script, env, timeout)?;
+    if r.timed_out {
+        bail!("macOS command timed out after {}s", timeout.as_secs());
+    }
+    Ok((r.exit_code, r.stdout, r.stderr))
 }
 
 fn build_guest_trim_script(sudo_password: Option<&str>, force: bool) -> String {
-    let sudo_prefix = match sudo_password {
-        Some(pw) => {
-            let esc = pw.replace('\'', "'\\''");
-            format!("S() {{ printf '%s\\n' '{esc}' | sudo -S -p '' \"$@\" 2>/dev/null; }}")
-        }
-        None => "S() { sudo -n \"$@\" 2>/dev/null; }".to_string(),
+    // The password (if any) arrives in $ORCHARD_SUDO_PW from the exec environment, so it is
+    // never written into this script file or into any process's arguments.
+    let sudo_prefix = if sudo_password.is_some() {
+        "S() { printf '%s\\n' \"$ORCHARD_SUDO_PW\" | sudo -S -p '' \"$@\" 2>/dev/null; }".to_string()
+    } else {
+        "S() { sudo -n \"$@\" 2>/dev/null; }".to_string()
     };
     let force_flag = if force { "1" } else { "0" };
     format!(
@@ -791,22 +824,23 @@ echo "Orchard guest trim applied ($ok background jobs trimmed, force=$FORCE)."
     )
 }
 
-fn build_guest_install_script(file_name: &str) -> String {
-    let safe = file_name.replace('\'', "'\\''");
-    format!(
-        r#"#!/bin/zsh
+/// The in-guest installer script. The package name and download URL arrive in the exec
+/// environment (`$ORCHARD_PKG_NAME`, `$ORCHARD_PKG_URL`) and are only ever expanded inside
+/// double quotes, so no file name can inject shell code.
+fn build_guest_install_script() -> String {
+    r#"#!/bin/zsh
 setopt NULL_GLOB
 work=$(mktemp -d /tmp/orchard-install.XXXXXX)
 mounts=()
-cleanup() {{ for m in $mounts; do hdiutil detach "$m" -force -quiet 2>/dev/null; done; rm -rf "$work"; }}
+cleanup() { for m in $mounts; do hdiutil detach "$m" -force -quiet 2>/dev/null; done; rm -rf "$work"; }
 trap cleanup EXIT
 
-src="$work/{safe}"
-curl -fLsS "http://10.0.2.2:47905/to-macos/{safe}" -o "$src" || {{ echo "ERROR: failed to download {safe} from host bridge" >&2; exit 1; }}
+src="$work/${ORCHARD_PKG_NAME:t}"
+curl -fLsS "$ORCHARD_PKG_URL" -o "$src" || { echo "ERROR: failed to download $ORCHARD_PKG_NAME from the host bridge (is wsmd running?)" >&2; exit 1; }
 
 typeset -a installed
 
-fixup_app() {{
+fixup_app() {
   local a="$1" plist="$1/Contents/Info.plist" exe bin archs bid
   [[ -f "$plist" ]] || return 0
   xattr -dr com.apple.quarantine "$a" 2>/dev/null || true
@@ -816,7 +850,7 @@ fixup_app() {{
   if [[ -n "$exe" && -f "$bin" ]]; then
     archs=$(lipo -archs "$bin" 2>/dev/null)
     if [[ -n "$archs" && "$archs" != *x86_64* ]]; then
-      echo "ERROR: ${{a:t:r}} is Apple Silicon only ($archs) and cannot run on x86_64 macOS" >&2
+      echo "ERROR: ${a:t:r} is Apple Silicon only ($archs) and cannot run on x86_64 macOS" >&2
       return 2
     fi
   fi
@@ -834,61 +868,249 @@ fixup_app() {{
   fi
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$a" >/dev/null 2>&1 || true
   echo "INSTALLED: $a ($bid)"
-}}
+}
 
-install_app() {{
-  local s="$1" dst="/Applications/${{1:t}}"
+install_app() {
+  local s="$1" dst="/Applications/${1:t}"
   rm -rf "$dst" 2>/dev/null || sudo -n rm -rf "$dst" 2>/dev/null
-  ditto "$s" "$dst" || sudo -n ditto "$s" "$dst" || {{ echo "ERROR: could not copy ${{1:t}}" >&2; exit 1; }}
+  ditto "$s" "$dst" || sudo -n ditto "$s" "$dst" || { echo "ERROR: could not copy ${1:t}" >&2; exit 1; }
   installed+=("$dst")
-}}
+}
 
-handle_dir() {{
+handle_dir() {
   local d="$1" found=0
   for a in "$d"/*.app "$d"/*/*.app; do
-    [[ -L "$a" || -L "${{a:h}}" ]] && continue
+    [[ -L "$a" || -L "${a:h}" ]] && continue
     install_app "$a"; found=1
   done
   (( found )) && return 0
   for p in "$d"/*.pkg "$d"/*.mpkg; do
     [[ -L "$p" ]] && continue
-    sudo -n installer -pkg "$p" -target / || {{ echo "ERROR: installer failed for ${{p:t}}" >&2; exit 1; }}
+    sudo -n installer -pkg "$p" -target / || { echo "ERROR: installer failed for ${p:t}" >&2; exit 1; }
     found=1
   done
-  (( found )) || {{ echo "ERROR: no .app or .pkg found inside archive" >&2; exit 1; }}
-}}
+  (( found )) || { echo "ERROR: no .app or .pkg found inside archive" >&2; exit 1; }
+}
 
-case "${{src:l}}" in
+case "${src:l}" in
   *.dmg)
     mp="$work/mnt"
     mkdir -p "$mp"
-    yes | hdiutil attach -nobrowse -readonly -noautoopen -noverify -mountpoint "$mp" "$src" >/dev/null 2>&1 || {{ echo "ERROR: failed to mount dmg" >&2; exit 1; }}
+    yes | hdiutil attach -nobrowse -readonly -noautoopen -noverify -mountpoint "$mp" "$src" >/dev/null 2>&1 || { echo "ERROR: failed to mount dmg" >&2; exit 1; }
     mounts+=("$mp")
     handle_dir "$mp" ;;
   *.pkg|*.mpkg)
-    sudo -n installer -pkg "$src" -target / || {{ echo "ERROR: package installer failed" >&2; exit 1; }} ;;
+    sudo -n installer -pkg "$src" -target / || { echo "ERROR: package installer failed" >&2; exit 1; } ;;
   *.zip)
     out="$work/zip"; mkdir -p "$out"
-    ditto -x -k "$src" "$out" || {{ echo "ERROR: unzip failed" >&2; exit 1; }}
+    ditto -x -k "$src" "$out" || { echo "ERROR: unzip failed" >&2; exit 1; }
     rm -rf "$out/__MACOSX"
     handle_dir "$out" ;;
   *.xip)
     out="$work/xip"; mkdir -p "$out"
-    ( cd "$out" && xip --expand "$src" ) || {{ echo "ERROR: xip expand failed" >&2; exit 1; }}
+    ( cd "$out" && xip --expand "$src" ) || { echo "ERROR: xip expand failed" >&2; exit 1; }
     handle_dir "$out" ;;
   *.tar|*.tar.gz|*.tgz|*.tar.xz|*.tar.bz2)
     out="$work/tar"; mkdir -p "$out"
-    tar -xf "$src" -C "$out" || {{ echo "ERROR: tar extract failed" >&2; exit 1; }}
+    tar -xf "$src" -C "$out" || { echo "ERROR: tar extract failed" >&2; exit 1; }
     handle_dir "$out" ;;
   *)
-    echo "ERROR: unsupported installer format: {safe}" >&2; exit 1 ;;
+    echo "ERROR: unsupported installer format: $ORCHARD_PKG_NAME" >&2; exit 1 ;;
 esac
 
-for a in ${{(u)installed}}; do
+for a in ${(u)installed}; do
   fixup_app "$a"
 done
-"#
-    )
+"#.to_string()
+}
+
+/// orchard-agent source and its in-guest installer, embedded so `wsm` can always deploy the
+/// agent version it was built with.
+pub const AGENT_SOURCE: &str = include_str!("../../../scripts/orchard-agent.swift");
+pub const AGENT_INSTALLER: &str = include_str!("../../../scripts/install-agent.sh");
+pub const WSMHOST_SHIM: &str = include_str!("../../../scripts/wsmhost.py");
+
+/// Upload `data` to `guest_path` through the running agent in base64 chunks. Chunks stay well
+/// under the 64 KiB request-line limit of agent versions before 2.0.
+fn push_guest_file(agent: &AgentClient, data: &[u8], guest_path: &str) -> Result<()> {
+    let b64 = b64_encode(data);
+    let q = crate::mcp::sh_quote(guest_path);
+    let first = agent.exec_shell(&format!("umask 077; : > {q}.b64"), Duration::from_secs(30))?;
+    if first.exit_code != 0 {
+        bail!("could not write {guest_path} in macOS: {}", first.stderr.trim());
+    }
+    for chunk in b64.as_bytes().chunks(40_000) {
+        let chunk = std::str::from_utf8(chunk).expect("base64 is ASCII");
+        let r = agent.exec_shell(
+            &format!("printf '%s' '{chunk}' >> {q}.b64"),
+            Duration::from_secs(30),
+        )?;
+        if r.exit_code != 0 {
+            bail!("upload to {guest_path} failed: {}", r.stderr.trim());
+        }
+    }
+    let r = agent.exec_shell(
+        &format!("base64 -D -i {q}.b64 -o {q} && rm -f {q}.b64"),
+        Duration::from_secs(30),
+    )?;
+    if r.exit_code != 0 {
+        bail!("decoding {guest_path} failed: {}", r.stderr.trim());
+    }
+    Ok(())
+}
+
+/// `wsm agent install` / `wsm --update`: push the embedded orchard-agent source plus the host's
+/// agent token into macOS through the running agent, compile it there, and restart it.
+pub fn cmd_agent_install(config: &WsmConfig) -> Result<()> {
+    let addr = &config.daemon.guest_agent_addr;
+    let token = wsm_integration::agent::load_or_create_agent_token()?;
+    // An agent that predates tokens ignores the field; a current one must already know it.
+    let agent = AgentClient::new(addr);
+    if !agent.ping() {
+        bail!(
+            "orchard-agent is not reachable at {addr}. For a first install, see README \"Installing orchard-agent\"."
+        );
+    }
+    let before = agent.version().ok();
+    println!("Uploading orchard-agent to macOS...");
+    let work = agent.exec_shell(
+        "d=$HOME/.orchard/install; rm -rf \"$d\"; mkdir -p \"$d\" && chmod 700 \"$d\" && printf '%s' \"$d\"",
+        Duration::from_secs(30),
+    )?;
+    let dir = work.stdout.trim().to_string();
+    if work.exit_code != 0 || dir.is_empty() {
+        bail!("could not create a staging folder in macOS: {}", work.stderr.trim());
+    }
+    push_guest_file(&agent, AGENT_SOURCE.as_bytes(), &format!("{dir}/orchard-agent.swift"))?;
+    push_guest_file(&agent, AGENT_INSTALLER.as_bytes(), &format!("{dir}/install-agent.sh"))?;
+    push_guest_file(&agent, token.as_bytes(), &format!("{dir}/agent-token"))?;
+    push_guest_file(&agent, WSMHOST_SHIM.as_bytes(), &format!("{dir}/wsmhost.py"))?;
+
+    println!("Compiling orchard-agent inside macOS (about a minute)...");
+    let q = crate::mcp::sh_quote(&dir);
+    let port = config.daemon.bridge_drops_port;
+    let r = agent.exec_shell(
+        &format!(
+            "cd {q} && zsh ./install-agent.sh ./orchard-agent.swift ./agent-token {port} ./wsmhost.py >/dev/null 2>./install.err; rc=$?; cat ./install.err >&2; cd /; rm -rf {q}; exit $rc"
+        ),
+        Duration::from_secs(900),
+    )?;
+    if r.exit_code != 0 {
+        bail!("installing orchard-agent failed (exit {}):\n{}", r.exit_code, r.stderr.trim());
+    }
+
+    // Wait for the restarted agent to answer with the new protocol and the host token.
+    let fresh = AgentClient::with_token(addr.clone(), Some(token));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    std::thread::sleep(Duration::from_secs(2));
+    loop {
+        if let Ok(v) = fresh.version()
+            && v.get("protocol").and_then(serde_json::Value::as_u64).unwrap_or(0) >= 2
+        {
+            println!(
+                "orchard-agent {} is running (was {}).",
+                v.get("version").and_then(serde_json::Value::as_str).unwrap_or("?"),
+                before
+                    .as_ref()
+                    .and_then(|b| b.get("version").and_then(serde_json::Value::as_str))
+                    .unwrap_or("1.x")
+            );
+            request_guest_permissions(config, &fresh);
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("orchard-agent was installed but did not come back within 60s; see /tmp/orchard-agent.log in macOS");
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Script touching everything macOS guards with a privacy prompt that Orchard needs: the host
+/// drives (network volume) and the user folders commands commonly use.
+/// Prints `missing` if any of them is still blocked (prompt pending or denied).
+const PERMISSION_PROBE: &str = "m=0; for d in /Volumes/Host ~/Desktop ~/Documents ~/Downloads; do \
+     ls \"$d\" >/dev/null 2>&1 || m=1; done; [ $m = 0 ] && echo granted || echo missing";
+
+/// Ask macOS for the agent's privacy permissions right after installing it, while the user is
+/// watching. In seamless mode macOS's permission dialogs are not visible, so a command that
+/// first touches /Volumes/Host or ~/Downloads would otherwise hang behind a hidden prompt.
+/// The agent is signed with a stable identity, so this is needed only once per Mac.
+fn request_guest_permissions(config: &WsmConfig, agent: &AgentClient) {
+    let _ = agent.setup_host_integration(config.daemon.bridge_webdav_port);
+    let granted = |secs| {
+        agent
+            .exec_shell(PERMISSION_PROBE, Duration::from_secs(secs))
+            .map(|r| !r.timed_out && r.stdout.trim() == "granted")
+    };
+    match granted(8) {
+        Ok(true) | Err(_) => return,
+        Ok(false) => {}
+    }
+    println!(
+        "macOS is asking whether orchard-agent may use the host drives and your folders.\n\
+         Opening the macOS desktop: click Allow on each prompt (this is needed only once)."
+    );
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .arg("view")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    while std::time::Instant::now() < deadline {
+        if matches!(granted(20), Ok(true)) {
+            println!("Permissions granted. You can close the macOS desktop window.");
+            return;
+        }
+    }
+    println!(
+        "Some folders are still blocked. Run `wsm view` and click Allow, or allow orchard-agent in \
+         macOS System Settings > Privacy & Security > Files and Folders."
+    );
+}
+
+/// `wsm agent bootstrap`: first-time install when no agent runs in macOS yet. Stages the agent
+/// source, installer, and token on the host bridge and prints the one command to paste into
+/// macOS Terminal.
+pub fn cmd_agent_bootstrap(config: &WsmConfig) -> Result<()> {
+    let token = wsm_integration::agent::load_or_create_agent_token()?;
+    let drops = default_data_dir().join("drops").join("to-macos");
+    std::fs::create_dir_all(&drops)?;
+    let id = wsm_integration::random_token_hex(6)?;
+    let files = [
+        (format!("agent-{id}.swift"), AGENT_SOURCE.as_bytes()),
+        (format!("agent-{id}.sh"), AGENT_INSTALLER.as_bytes()),
+        (format!("agent-{id}.token"), token.as_bytes()),
+        (format!("agent-{id}.py"), WSMHOST_SHIM.as_bytes()),
+    ];
+    for (name, data) in &files {
+        wsm_integration::write_private_file(&drops.join(name), data)?;
+    }
+    let port = config.daemon.bridge_drops_port;
+    let base = format!("http://10.0.2.2:{port}/{token}/to-macos");
+    println!("Staged orchard-agent on the host bridge (wsmd must be running: `wsm start`).");
+    println!("In macOS, open Terminal and run this one line:\n");
+    println!(
+        "  mkdir -p ~/.orchard/install && cd ~/.orchard/install && for f in swift sh token py; do curl -fsS -o a.$f {base}/agent-{id}.$f || break; done && zsh a.sh a.swift a.token {port} a.py && cd && rm -rf ~/.orchard/install\n"
+    );
+    println!("The Command Line Tools are needed to compile it (`xcode-select --install`).");
+    println!("Then check it with `wsm agent status`.");
+    Ok(())
+}
+
+/// VM state as reported by a running wsmd (`None` when no daemon is listening).
+fn daemon_vm_state(control_addr: &str) -> Option<String> {
+    use std::io::{BufRead, Write};
+    let addr = control_addr.parse().ok()?;
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream.write_all(b"\"Status\"\n").ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(stream).read_line(&mut line).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&line).ok()?;
+    v.pointer("/Status/state")?.as_str().map(str::to_string)
 }
 
 #[cfg(test)]

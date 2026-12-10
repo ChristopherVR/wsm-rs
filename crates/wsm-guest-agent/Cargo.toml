@@ -3,6 +3,9 @@ name = "wsm-guest-agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "macOS guest-side agent (wsm-agent) and high-fidelity simulator for WSM-RS"
 
 [[bin]]

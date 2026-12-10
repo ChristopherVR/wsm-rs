@@ -19,32 +19,68 @@ for arg in "$@"; do
   esac
 done
 
-mkdir -p "$INSTALL_DIR"
-
-if [ "$VERSION" = "latest" ]; then
+if [ -n "${WSM_BASE_URL:-}" ]; then
+  BASE_URL="$WSM_BASE_URL"
+elif [ "$VERSION" = "latest" ]; then
   BASE_URL="https://github.com/$REPO/releases/latest/download"
 else
   BASE_URL="https://github.com/$REPO/releases/download/$VERSION"
 fi
 
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA256="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+  SHA256="shasum -a 256"
+else
+  echo "ERROR: sha256sum (or shasum) is required to verify the download." >&2
+  exit 1
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Fetch the published checksums first: this also tells us whether a release exists at all.
+if ! curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt"; then
+  echo "No Orchard release '$VERSION' is published for $REPO yet." >&2
+  echo "Build from source instead: cargo install --path crates/wsm-cli" >&2
+  exit 1
+fi
+
+# fetch_verified <asset-name>: download into $TMP_DIR and verify against SHA256SUMS.txt.
+fetch_verified() {
+  local name="$1" expected actual
+  expected="$(awk -v n="$name" '{ f=$2; sub(/^\*/, "", f); if (f == n) print $1 }' "$TMP_DIR/SHA256SUMS.txt")"
+  if [ -z "$expected" ]; then
+    echo "ERROR: SHA256SUMS.txt has no entry for $name" >&2
+    return 1
+  fi
+  echo "Downloading $name..."
+  curl -fsSL "$BASE_URL/$name" -o "$TMP_DIR/$name"
+  actual="$($SHA256 "$TMP_DIR/$name" | awk '{ print $1 }')"
+  if [ "$actual" != "$expected" ]; then
+    echo "ERROR: checksum mismatch for $name (expected $expected, got $actual). Aborting." >&2
+    return 1
+  fi
+}
+
+has_asset() {
+  awk '{ f=$2; sub(/^\*/, "", f); print f }' "$TMP_DIR/SHA256SUMS.txt" | grep -qx "$1"
+}
+
+mkdir -p "$INSTALL_DIR"
 echo "Installing Orchard (wsm-rs) to $INSTALL_DIR..."
 
 if [ "$FULL" -eq 1 ]; then
-  TMP_TAR="$(mktemp /tmp/orchard-wsm-XXXXXX.tar.gz)"
-  echo "Downloading all-in-one bundle (wsm + QEMU + OVMF) from $BASE_URL/orchard-wsm-linux-x86_64-full.tar.gz..."
-  curl -fsSL "$BASE_URL/orchard-wsm-linux-x86_64-full.tar.gz" -o "$TMP_TAR"
-  tar -xzf "$TMP_TAR" -C "$INSTALL_DIR"
-  rm -f "$TMP_TAR"
+  fetch_verified "orchard-wsm-linux-x86_64-full.tar.gz"
+  tar -xzf "$TMP_DIR/orchard-wsm-linux-x86_64-full.tar.gz" -C "$INSTALL_DIR"
   chmod +x "$INSTALL_DIR/wsm"
   [ -f "$INSTALL_DIR/wsmd" ] && chmod +x "$INSTALL_DIR/wsmd"
 else
-  echo "Downloading wsm from $BASE_URL/wsm-linux-x86_64..."
-  curl -fsSL "$BASE_URL/wsm-linux-x86_64" -o "$INSTALL_DIR/wsm"
-  chmod +x "$INSTALL_DIR/wsm"
-  if curl -fsSL "$BASE_URL/wsmd-linux-x86_64" -o "$INSTALL_DIR/wsmd" 2>/dev/null; then
-    chmod +x "$INSTALL_DIR/wsmd"
-  else
-    rm -f "$INSTALL_DIR/wsmd"
+  fetch_verified "wsm-linux-x86_64"
+  install -m 0755 "$TMP_DIR/wsm-linux-x86_64" "$INSTALL_DIR/wsm"
+  if has_asset "wsmd-linux-x86_64"; then
+    fetch_verified "wsmd-linux-x86_64"
+    install -m 0755 "$TMP_DIR/wsmd-linux-x86_64" "$INSTALL_DIR/wsmd"
   fi
 fi
 
@@ -78,5 +114,5 @@ echo ""
 echo "Next steps:"
 echo "  1. Open a new shell (or run: export PATH=\"$INSTALL_DIR:\$PATH\")"
 echo "  2. Check host readiness:  wsm doctor"
-echo "  3. Set up macOS:          wsm setup --macos sequoia --download"
+echo "  3. Set up macOS:          wsm setup --download"
 echo "  4. Start and run an app:  wsm start && wsm run safari"

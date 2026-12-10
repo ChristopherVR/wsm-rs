@@ -11,6 +11,8 @@
 //! - Input hardening (held key/button flush on WM_KILLFOCUS, auto-repeat & AltGr filters)
 //! - Two-way drag & drop (Windows Explorer -> macOS via WM_DROPFILES, macOS -> Windows via CF_HDROP)
 
+// Only `vnc_addr` is read by the non-Windows fallback viewer.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct ViewerOptions {
     pub vnc_addr: String,
@@ -61,7 +63,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     use std::collections::{HashMap, HashSet};
     use std::io::{Read, Write};
     use std::net::TcpStream;
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -84,8 +86,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        DragDetect, GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_LBUTTON, VK_MENU,
-        VK_SHIFT,
+        DragDetect, GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL,
+        VK_LBUTTON, VK_LCONTROL, VK_MENU, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{
         DragAcceptFiles, DragFinish, DragQueryFileW, HDROP,
@@ -94,23 +96,25 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_DBLCLKS, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyWindow,
         DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetForegroundWindow,
-        GetMessageTime, GetSystemMetrics, GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
+        GetSystemMetrics, GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
         HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT,
-        HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS,
-        IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
-        MA_NOACTIVATE, MINMAXINFO, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, RegisterClassW,
-        SC_CLOSE, SC_SIZE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-        SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongW,
-        SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
-        WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WNDCLASSW, WM_ACTIVATE, WM_CAPTURECHANGED,
+        HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW,
+        IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, IsZoomed,
+        KillTimer, LoadCursorW, MA_NOACTIVATE, MINMAXINFO, MSG, PM_NOREMOVE, PM_REMOVE,
+        PeekMessageW, RegisterClassW, SC_CLOSE, SC_KEYMENU, SC_SIZE, SM_CXMAXTRACK, SM_CXSCREEN,
+        SM_CYMAXTRACK, SM_CYSCREEN, SW_HIDE,
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor,
+        SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
+        WINDOW_EX_STYLE, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+        WNDCLASSW, WM_ACTIVATE,
         WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
         WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
-        WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+        WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
         WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDBLCLK,
         WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW,
         WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
@@ -210,20 +214,26 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     // 1. RFB 3.8 Handshake
     let mut ver = [0u8; 12];
     stream.read_exact(&mut ver)?;
+    if !ver.starts_with(b"RFB ") {
+        bail!("{} is not an RFB/VNC server", opts.vnc_addr);
+    }
     stream.write_all(b"RFB 003.008\n")?;
 
     let mut sec_count = [0u8; 1];
     stream.read_exact(&mut sec_count)?;
     if sec_count[0] == 0 {
-        bail!("VNC server rejected connection");
+        let reason = read_rfb_reason(&mut stream);
+        bail!("VNC server rejected connection: {reason}");
     }
     let mut sec_types = vec![0u8; sec_count[0] as usize];
     stream.read_exact(&mut sec_types)?;
-    stream.write_all(&[1u8])?;
+    let sec_type = choose_rfb_security(&sec_types).map_err(|e| anyhow::anyhow!(e))?;
+    stream.write_all(&[sec_type])?;
     let mut sec_result = [0u8; 4];
     stream.read_exact(&mut sec_result)?;
     if u32::from_be_bytes(sec_result) != 0 {
-        bail!("VNC security handshake failed");
+        let reason = read_rfb_reason(&mut stream);
+        bail!("VNC security handshake failed: {reason}");
     }
 
     // ClientInit (shared = 1)
@@ -335,6 +345,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         menubar_click_at: Mutex<Option<Instant>>,
         is_seamless: bool,
         borderless: bool,
+        use_dcomp: bool,
+        /// Guest framebuffer (width, height) packed with `pack_dims`, readable without
+        /// taking the `fb` lock (e.g. from `WM_SIZING` while the reader thread holds it).
+        fb_dims: AtomicU64,
     }
 
     impl ViewerShared {
@@ -378,12 +392,38 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             }
         }
 
+        /// Map a client point to guest coordinates `(gx, gy, rx, ry)` using exactly the layout
+        /// the presenter uses. Returns `None` for points in letterbox bars (outside the presented
+        /// image) so hover and clicks there never reach macOS (Dock, hot corners).
         fn map_client_point(
             &self,
             hwnd: HWND,
             cx: i32,
             cy: i32,
             clamp_interior: bool,
+        ) -> Option<(u16, u16, i32, i32)> {
+            self.map_client_point_ex(hwnd, cx, cy, clamp_interior, false)
+        }
+
+        /// Like `map_client_point`, but points outside the presented image are clamped onto
+        /// its edge. Only for events that must always reach macOS (button releases, drags).
+        fn map_client_point_clamped(
+            &self,
+            hwnd: HWND,
+            cx: i32,
+            cy: i32,
+            clamp_interior: bool,
+        ) -> Option<(u16, u16, i32, i32)> {
+            self.map_client_point_ex(hwnd, cx, cy, clamp_interior, true)
+        }
+
+        fn map_client_point_ex(
+            &self,
+            hwnd: HWND,
+            cx: i32,
+            cy: i32,
+            clamp_interior: bool,
+            allow_outside: bool,
         ) -> Option<(u16, u16, i32, i32)> {
             let mut cr = RECT::default();
             let _ = unsafe { GetClientRect(hwnd, &mut cr) };
@@ -395,20 +435,24 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             if let Some(c) = g.crop {
                 let cw = c.w.max(1) as i32;
                 let ch = c.h.max(1) as i32;
-                let (rx, ry) = if zoomed && (dst_w != cw || dst_h != ch) {
-                    // Uniform aspect-preserving fullscreen viewport (matches DirectComposition layout)
-                    let scale = (dst_w as f64 / cw as f64).min(dst_h as f64 / ch as f64);
-                    let vw = cw as f64 * scale;
-                    let vh = ch as f64 * scale;
-                    let ox = (dst_w as f64 - vw) * 0.5;
-                    let oy = (dst_h as f64 - vh) * 0.5;
-                    let sx = (((cx as f64 - ox) / vw).clamp(0.0, 1.0) * cw as f64) as i32;
-                    let sy = (((cy as f64 - oy) / vh).clamp(0.0, 1.0) * ch as f64) as i32;
-                    (sx, sy)
-                } else {
-                    let ox = if g.anchor_right { dst_w - cw } else { 0 };
-                    (cx - ox, cy)
-                };
+                let layout = present_layout(
+                    self.use_dcomp,
+                    self.is_seamless,
+                    zoomed,
+                    g.anchor_right,
+                    dst_w,
+                    cw,
+                );
+                let (rx, ry) = map_client_to_source(
+                    layout,
+                    cx,
+                    cy,
+                    dst_w,
+                    dst_h,
+                    cw as u32,
+                    ch as u32,
+                    allow_outside,
+                )?;
                 let pad = if clamp_interior { 3 } else { 0 };
                 let max_x = (cw - 1 - pad).max(pad);
                 let max_y = (ch - 1 - pad).max(pad);
@@ -418,11 +462,30 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 let gy = (c.y as i32 + safe_ry).clamp(0, g.height as i32 - 1) as u16;
                 Some((gx, gy, rx, ry))
             } else {
-                let rx = ((cx as f64 / dst_w as f64).clamp(0.0, 1.0) * g.width as f64) as i32;
-                let ry = ((cy as f64 / dst_h as f64).clamp(0.0, 1.0) * g.height as f64) as i32;
+                let fw = g.width.max(1);
+                let fh = g.height.max(1);
+                // No crop: the presenter never right-anchors (anchor_right is crop-only).
+                let layout = present_layout(
+                    self.use_dcomp,
+                    self.is_seamless,
+                    zoomed,
+                    false,
+                    dst_w,
+                    fw as i32,
+                );
+                let (rx, ry) = map_client_to_source(
+                    layout,
+                    cx,
+                    cy,
+                    dst_w,
+                    dst_h,
+                    fw,
+                    fh,
+                    allow_outside,
+                )?;
                 Some((
-                    rx.clamp(0, g.width as i32 - 1) as u16,
-                    ry.clamp(0, g.height as i32 - 1) as u16,
+                    rx.clamp(0, fw as i32 - 1) as u16,
+                    ry.clamp(0, fh as i32 - 1) as u16,
                     rx,
                     ry,
                 ))
@@ -430,9 +493,13 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         }
 
         fn hit_caption(&self, rx: i32, ry: i32) -> i32 {
-            let g = match self.fb.try_lock() {
-                Ok(g) => g,
-                Err(_) => return 0,
+            // Bounded wait instead of a bare try_lock: a click on the yellow/green traffic
+            // light must reliably resolve to HTMINBUTTON/HTMAXBUTTON even while the reader
+            // thread is copying a rect, or it falls through to macOS (minimizing the window
+            // inside the guest instead of the host window).
+            let Some(g) = lock_within(&self.fb, UI_LOCK_BUDGET)
+            else {
+                return 0;
             };
             let Some(c) = g.crop else {
                 return 0;
@@ -598,6 +665,14 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     let (input_tx, input_rx) = unbounded::<InputEv>();
     let (frame_tx, frame_rx) = unbounded::<bool>();
 
+    // Initialize shared D3D11 + DirectComposition GPU device (falls back cleanly to GDI if unavailable)
+    let dcomp_dev = if !opts.windows_frame {
+        DCompDevice::new()
+    } else {
+        None
+    };
+    let use_dcomp = dcomp_dev.is_some();
+
     let shared = Arc::new(ViewerShared {
         fb: Arc::clone(&fb),
         input_tx: input_tx.clone(),
@@ -608,6 +683,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         menubar_click_at: Mutex::new(None),
         is_seamless,
         borderless: !opts.windows_frame,
+        use_dcomp,
+        fb_dims: AtomicU64::new(pack_dims(init_w.max(640), init_h.max(480))),
     });
 
     let send_macos_chord = |tx: &Sender<InputEv>, keysyms: &[u32]| {
@@ -730,6 +807,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     // Reader thread: decodes Zlib (6), CopyRect (1), Raw (0), DesktopSize (-223)
     // and auto-detects the macOS menu bar height + app menu text span (WSM pattern).
     let fb_reader = Arc::clone(&fb);
+    let shared_reader = Arc::clone(&shared);
     std::thread::spawn(move || {
         let mut zlib_dec = Decompress::new(true);
         let mut msg_type = [0u8; 1];
@@ -760,6 +838,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             let mut g = fb_reader.lock().unwrap_or_else(|e| e.into_inner());
                             g.width = rw.max(1);
                             g.height = rh_px.max(1);
+                            shared_reader
+                                .fb_dims
+                                .store(pack_dims(g.width, g.height), Ordering::Relaxed);
                             g.pixels = vec![0u8; (g.width as usize) * (g.height as usize) * 4];
                             g.dirty = true;
                             g.menubar_dirty = true;
@@ -793,6 +874,27 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             g.dirty = true;
                         } else if enc == 0 || enc == 6 {
                             let byte_len = (rw as usize) * (rh_px as usize) * 4;
+                            // A rect larger than the whole framebuffer is a protocol violation:
+                            // skip its payload instead of allocating up to 16 GiB for it.
+                            let fb_bytes = {
+                                let (fw, fh) =
+                                    unpack_dims(shared_reader.fb_dims.load(Ordering::Relaxed));
+                                (fw as usize) * (fh as usize) * 4
+                            };
+                            if byte_len > fb_bytes {
+                                let skip = if enc == 0 {
+                                    Ok(byte_len as u64)
+                                } else {
+                                    let mut zlen_b = [0u8; 4];
+                                    stream
+                                        .read_exact(&mut zlen_b)
+                                        .map(|_| u32::from_be_bytes(zlen_b) as u64)
+                                };
+                                match skip {
+                                    Ok(n) if discard_exact(&mut stream, n).is_ok() => continue,
+                                    _ => return,
+                                }
+                            }
                             let rect_buf = if enc == 0 {
                                 let mut buf = vec![0u8; byte_len];
                                 if stream.read_exact(&mut buf).is_err() {
@@ -805,6 +907,13 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                     return;
                                 }
                                 let zlen = u32::from_be_bytes(zlen_b) as usize;
+                                if zlen > byte_len.saturating_mul(2).saturating_add(4096) {
+                                    // Implausible compressed size: skip without allocating
+                                    if discard_exact(&mut stream, zlen as u64).is_err() {
+                                        return;
+                                    }
+                                    continue;
+                                }
                                 let mut zbuf = vec![0u8; zlen];
                                 if stream.read_exact(&mut zbuf).is_err() {
                                     return;
@@ -928,9 +1037,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     if stream.read_exact(&mut hdr).is_err() {
                         break;
                     }
-                    let len = u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]) as usize;
-                    let mut skip = vec![0u8; len];
-                    if stream.read_exact(&mut skip).is_err() {
+                    // ServerCutText: clipboard sync goes through the guest agent, so the text is
+                    // streamed into a sink (never allocated, whatever length the server claims).
+                    let len = u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]) as u64;
+                    if discard_exact(&mut stream, len).is_err() {
                         break;
                     }
                 }
@@ -1358,10 +1468,6 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         });
     }
 
-    // Initialize shared D3D11 + DirectComposition GPU device (falls back cleanly to GDI if unavailable)
-    let dcomp_dev = DCompDevice::new();
-    let use_dcomp = dcomp_dev.is_some() && !opts.windows_frame;
-
     // Helper: present a rectangular macOS framebuffer crop to an overlay HWND (menu bar or dropdown)
     fn present_overlay_crop(
         hwnd: HWND,
@@ -1649,16 +1755,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 };
                 (ox, 0.0f32, 1.0f32, 1.0f32)
             } else {
-                // Uniform aspect-preserving fullscreen scale (centered, razor-sharp 2x integer on 4K)
-                let scale = (dst_w as f32 / src_w as f32).min(dst_h as f32 / src_h as f32);
-                let vw = src_w as f32 * scale;
-                let vh = src_h as f32 * scale;
-                (
-                    (dst_w as f32 - vw) * 0.5,
-                    (dst_h as f32 - vh) * 0.5,
-                    scale,
-                    scale,
-                )
+                // Uniform aspect-preserving scale (centered, razor-sharp 2x integer on 4K)
+                let (ox, oy, vw, _vh) =
+                    compute_viewport_rect(dst_w, dst_h, src_w as u32, src_h as u32);
+                let scale = (vw / (src_w.max(1) as f64)) as f32;
+                (ox as f32, oy as f32, scale, scale)
             };
 
             if dcomp_surf.is_none() {
@@ -1675,6 +1776,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     scale_x,
                     scale_y,
                 ) {
+                    // Full desktop: opaque backdrop so letterbox bars (maximized / snapped)
+                    // are solid black instead of transparent holes in the window.
+                    if !shared.is_seamless {
+                        surf.set_backdrop(dev, Some((dst_w as u32, dst_h as u32)));
+                    }
                     return true;
                 }
             }
@@ -1788,6 +1894,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     static WINDOW_SHOWN_FLAG: AtomicBool = AtomicBool::new(false);
     static NEEDS_REPAINT: AtomicBool = AtomicBool::new(false);
     static NEEDS_FOCUS: AtomicBool = AtomicBool::new(false);
+    // Set by wnd_proc on WM_KILLFOCUS (a sent message, so it never reaches the PeekMessage
+    // switch); the main loop then drops its local button/AltGr/drag state to match the
+    // released inputs from `flush_held_inputs`.
+    static FOCUS_LOST: AtomicBool = AtomicBool::new(false);
     static PROG_RESIZE_W: AtomicI32 = AtomicI32::new(0);
     static PROG_RESIZE_H: AtomicI32 = AtomicI32::new(0);
     static ACTIVE_VIEWER: Mutex<Option<Arc<ViewerShared>>> = Mutex::new(None);
@@ -1797,6 +1907,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     WINDOW_SHOWN_FLAG.store(false, Ordering::SeqCst);
     NEEDS_REPAINT.store(false, Ordering::SeqCst);
     NEEDS_FOCUS.store(false, Ordering::SeqCst);
+    FOCUS_LOST.store(false, Ordering::SeqCst);
     PROG_RESIZE_W.store(0, Ordering::SeqCst);
     PROG_RESIZE_H.store(0, Ordering::SeqCst);
     *ACTIVE_VIEWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&shared));
@@ -1906,12 +2017,18 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         mmi.ptMinTrackSize.y = 200;
                         if let Some(s) = &shared_opt {
                             if s.is_seamless {
-                                if let Ok(g) = s.fb.try_lock() {
-                                    let max_w = (g.width as i32).max(640);
-                                    let max_h = (g.height.saturating_sub(g.menubar_h) as i32).max(480);
-                                    mmi.ptMaxTrackSize.x = max_w;
-                                    mmi.ptMaxTrackSize.y = max_h;
-                                }
+                                // Always constrain the track size (maximize, snap, drag) to the
+                                // guest display: wait briefly for the lock, then fall back to the
+                                // lock-free dimensions with the default menu bar height.
+                                let (gw, gh, mb_h) = match lock_within(&s.fb, UI_LOCK_BUDGET) {
+                                    Some(g) => (g.width, g.height, g.menubar_h),
+                                    None => {
+                                        let (w, h) = unpack_dims(s.fb_dims.load(Ordering::Relaxed));
+                                        (w, h, 25)
+                                    }
+                                };
+                                mmi.ptMaxTrackSize.x = (gw as i32).max(640);
+                                mmi.ptMaxTrackSize.y = (gh.saturating_sub(mb_h) as i32).max(480);
                             }
                         }
                         return LRESULT(0);
@@ -1929,6 +2046,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 if let Some(s) = &shared_opt {
                     s.flush_held_inputs();
                 }
+                FOCUS_LOST.store(true, Ordering::SeqCst);
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_NCCALCSIZE => {
@@ -1968,24 +2086,54 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     let corner = 16;
                     let l = pt.x < band;
                     let r = pt.x >= cw - band;
-                    let b = pt.y >= ch - band && pt.y > 52;
                     let cl = pt.x < corner;
                     let cr_edge = pt.x >= cw - corner;
-                    let cb = pt.y >= ch - corner && pt.y > 52;
-                    if cb && cl {
-                        return LRESULT(HTBOTTOMLEFT as isize);
+                    if s.is_seamless {
+                        // Single-app seamless mode reserves the top 52px for macOS traffic lights
+                        // and titlebar dragging, and resizes from left/right/bottom edges.
+                        let b = pt.y >= ch - band && pt.y > 52;
+                        let cb = pt.y >= ch - corner && pt.y > 52;
+                        if cb && cl {
+                            return LRESULT(HTBOTTOMLEFT as isize);
+                        }
+                        if cb && cr_edge {
+                            return LRESULT(HTBOTTOMRIGHT as isize);
+                        }
+                        if b {
+                            return LRESULT(HTBOTTOM as isize);
+                        }
+                        if pt.y > 52 && l {
+                            return LRESULT(HTLEFT as isize);
+                        }
+                        if pt.y > 52 && r {
+                            return LRESULT(HTRIGHT as isize);
+                        }
+                    } else if let Some(edge) = desktop_resize_hit(pt.x, pt.y, cw, ch) {
+                        // Full macOS desktop viewer (`wsm view`): all 8 edges resize, but the
+                        // top band is only a few pixels so the macOS menu bar stays clickable.
+                        let ht = match edge {
+                            ResizeEdge::Left => HTLEFT,
+                            ResizeEdge::Right => HTRIGHT,
+                            ResizeEdge::Top => HTTOP,
+                            ResizeEdge::TopLeft => HTTOPLEFT,
+                            ResizeEdge::TopRight => HTTOPRIGHT,
+                            ResizeEdge::Bottom => HTBOTTOM,
+                            ResizeEdge::BottomLeft => HTBOTTOMLEFT,
+                            ResizeEdge::BottomRight => HTBOTTOMRIGHT,
+                        };
+                        return LRESULT(ht as isize);
                     }
-                    if cb && cr_edge {
-                        return LRESULT(HTBOTTOMRIGHT as isize);
-                    }
-                    if b {
-                        return LRESULT(HTBOTTOM as isize);
-                    }
-                    if pt.y > 52 && l {
-                        return LRESULT(HTLEFT as isize);
-                    }
-                    if pt.y > 52 && r {
-                        return LRESULT(HTRIGHT as isize);
+                }
+
+                // Desktop letterbox bars (maximized / snapped to a different aspect ratio):
+                // they show the opaque backdrop, so treat them as window caption for moving
+                // instead of clamping the pointer onto the macOS screen edge.
+                if !s.is_seamless && s.use_dcomp {
+                    let (fw, fh) = unpack_dims(s.fb_dims.load(Ordering::Relaxed));
+                    if map_client_to_source(PresentLayout::Fit, pt.x, pt.y, cw, ch, fw, fh, false)
+                        .is_none()
+                    {
+                        return LRESULT(HTCAPTION as isize);
                     }
                 }
 
@@ -2005,11 +2153,20 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     return LRESULT(HTCLIENT as isize);
                 }
 
-                if !zoomed
-                    && pt.y >= 0
-                    && pt.y < 24
-                    && pt.x > (cw * 35 / 100)
-                    && pt.x < (cw * 75 / 100)
+                // Full desktop viewer: only EMPTY stretches of the macOS menu bar (no menu
+                // titles, status items, clock) act as a drag handle for the host window. Every
+                // pixel with content stays HTCLIENT so macOS receives the click, and a plain
+                // click (no drag) on an empty stretch is still replayed to macOS by the
+                // WM_NCLBUTTONDOWN handler.
+                // The desktop viewer never crops, so map lock-free from `fb_dims` and only touch
+                // the framebuffer lock for points inside the menu bar strip.
+                let (fw, fh) = unpack_dims(s.fb_dims.load(Ordering::Relaxed));
+                let layout = present_layout(s.use_dcomp, false, zoomed, false, cw, fw as i32);
+                if let Some((gx, gy)) =
+                    map_client_to_source(layout, pt.x, pt.y, cw, ch, fw, fh, false)
+                    && gy < DESKTOP_MENUBAR_SRC_H
+                    && let Some(g) = lock_within(&s.fb, UI_LOCK_BUDGET)
+                    && desktop_menubar_is_empty(&g.pixels, g.width, g.height, gx, gy)
                 {
                     return LRESULT(HTCAPTION as isize);
                 }
@@ -2021,9 +2178,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 let ht = (lparam.0 & 0xFFFF) as u32;
                 let cur_id = match ht {
                     HTLEFT | HTRIGHT => Some(IDC_SIZEWE),
-                    HTBOTTOM => Some(IDC_SIZENS),
-                    HTBOTTOMLEFT => Some(IDC_SIZENESW),
-                    HTBOTTOMRIGHT => Some(IDC_SIZENWSE),
+                    HTTOP | HTBOTTOM => Some(IDC_SIZENS),
+                    HTTOPLEFT | HTBOTTOMRIGHT => Some(IDC_SIZENWSE),
+                    HTTOPRIGHT | HTBOTTOMLEFT => Some(IDC_SIZENESW),
                     _ => None,
                 };
                 if let Some(id) = cur_id {
@@ -2038,8 +2195,25 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 // Pre-hover the matching macOS window edge BEFORE the user clicks down so macOS
                 // WindowServer immediately enters resize-border mode with zero lag/resistance!
                 let ht = wparam.0 as u32;
+                // Desktop viewer: keep macOS hover tracking alive over empty menu bar
+                // stretches (open-menu tracking, auto-hidden menu bar reveal).
+                if ht == HTCAPTION
+                    && let Some(s) = shared_opt.as_ref().filter(|s| s.borderless && !s.is_seamless)
+                {
+                    let mut cpt = POINT {
+                        x: (lparam.0 & 0xFFFF) as i16 as i32,
+                        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    let _ = unsafe { ScreenToClient(hwnd, &mut cpt) };
+                    if let Some((gx, gy, _, _)) = s.map_client_point(hwnd, cpt.x, cpt.y, false) {
+                        s.send_ptr(0, gx, gy);
+                    }
+                }
                 if ht == HTLEFT
                     || ht == HTRIGHT
+                    || ht == HTTOP
+                    || ht == HTTOPLEFT
+                    || ht == HTTOPRIGHT
                     || ht == HTBOTTOM
                     || ht == HTBOTTOMLEFT
                     || ht == HTBOTTOMRIGHT
@@ -2112,6 +2286,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 }
                 if ht == HTLEFT
                     || ht == HTRIGHT
+                    || ht == HTTOP
+                    || ht == HTTOPLEFT
+                    || ht == HTTOPRIGHT
                     || ht == HTBOTTOM
                     || ht == HTBOTTOMLEFT
                     || ht == HTBOTTOMRIGHT
@@ -2143,7 +2320,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 }
                 if ht == HTCAPTION {
                     if let Some(s) = &shared_opt {
-                        if s.is_seamless {
+                        // Seamless titlebars and the desktop viewer's empty menu bar stretches
+                        // (both borderless) share this handler, so a plain click there always
+                        // still reaches macOS. Letterbox bars map to no guest point: no replay.
+                        if s.borderless || s.is_seamless {
                             // Zero-macOS-drag HTCAPTION handler:
                             // NEVER send LBUTTONDOWN to macOS before DragDetect decides!
                             // - Drag: macOS receives ZERO pointer events; Windows moves natively!
@@ -2316,6 +2496,33 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 s.send_ptr(1, tx, ty);
                             }
                         }
+                    } else if !s.is_seamless && s.borderless && lparam.0 != 0 {
+                        // Lock-free dims: never skip the aspect lock because the VNC reader
+                        // thread happens to hold the framebuffer mutex.
+                        let (fw, fh) = unpack_dims(s.fb_dims.load(Ordering::Relaxed));
+                        if fw > 0 && fh > 0 {
+                            let edge = wparam.0 as u32;
+                            let r = unsafe { &mut *(lparam.0 as *mut RECT) };
+                            let locked = compute_aspect_locked_rect(
+                                edge,
+                                (r.left, r.top, r.right, r.bottom),
+                                fw,
+                                fh,
+                                320,
+                                200,
+                            );
+                            // Stay within the max tracking size (the WM_GETMINMAXINFO default
+                            // for desktop mode) so Windows never clamps just one axis afterwards.
+                            let (max_w, max_h) = unsafe {
+                                (GetSystemMetrics(SM_CXMAXTRACK), GetSystemMetrics(SM_CYMAXTRACK))
+                            };
+                            let (nl, nt, nr, nb) =
+                                fit_aspect_rect_within(edge, locked, fw, fh, max_w, max_h);
+                            r.left = nl;
+                            r.top = nt;
+                            r.right = nr;
+                            r.bottom = nb;
+                        }
                     }
                 }
                 if let Ok(guard) = MODAL_PAINT_FN.try_lock() {
@@ -2369,7 +2576,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     if nw > 100 && nh > 80 {
                         let in_drag = shared_opt
                             .as_ref()
-                            .and_then(|s| s.fb.try_lock().ok())
+                            .and_then(|s| lock_within(&s.fb, UI_LOCK_BUDGET))
                             .map(|g| g.in_size_move || g.sizing_edge != 0)
                             .unwrap_or(false);
                         if !in_drag {
@@ -2407,6 +2614,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 if (wparam.0 & 0xFFF0) == (SC_CLOSE as usize) {
                     CLOSED_FLAG.store(true, Ordering::SeqCst);
                     let _ = unsafe { DestroyWindow(hwnd) };
+                    return LRESULT(0);
+                }
+                // Alt / Alt+key is Option for macOS: never enter Win32 menu mode (which would
+                // swallow the next keystroke and beep on unknown mnemonics).
+                if (wparam.0 & 0xFFF0) == (SC_KEYMENU as usize) {
                     return LRESULT(0);
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2537,6 +2749,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     } else if use_dcomp && is_seamless {
         WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
     } else {
+        // The full desktop viewer keeps WS_THICKFRAME at rest so Win+Arrow / Aero Snap work.
+        // WM_NCCALCSIZE returns 0 (no non-client area) and DWM border color is NONE, so no
+        // frame is drawn; letterbox bars from snapping are filled by the DComp backdrop.
         WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
     };
     let ex_style = if use_dcomp {
@@ -2552,10 +2767,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             (c.h as i32).clamp(160, (screen_h - 40).max(160)),
         )
     } else {
-        (
-            (init_w as i32).clamp(1024, (screen_w - 80).max(1024)),
-            (init_h as i32).clamp(640, (screen_h - 80).max(640)),
-        )
+        compute_desktop_initial_size(init_w, init_h, screen_w, screen_h)
     };
     let win_x = ((screen_w - win_w) / 2).max(0);
     let win_y = ((screen_h - win_h) / 2).max(0);
@@ -2852,6 +3064,26 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     // Fields: (start_cx, start_cy, guest_gx, guest_gy, in_url_text)
     let mut pending_topbar_press: Option<(i32, i32, u16, u16, bool)> = None;
     let mut url_bar_focused_at: Option<Instant> = None;
+    // Wheel remainders (WHEEL_DELTA units) for vertical and horizontal scrolling
+    let mut wheel_acc_v: i32 = 0;
+    let mut wheel_acc_h: i32 = 0;
+    // AltGr (synthetic LCtrl + RAlt) currently held: neither modifier is forwarded and the
+    // Ctrl -> Cmd shortcut path is bypassed so WM_CHAR delivers the composed character.
+    let mut altgr_active = false;
+    let mut last_lctrl_down_time: Option<u32> = None;
+    // Pending high surrogate from WM_CHAR (supplementary-plane characters)
+    let mut pending_high_surrogate: Option<u16> = None;
+    // macOS -> Windows drag-out probe: at most one agent query per left-drag gesture, run off
+    // the UI thread. `drag_out_gen` identifies the gesture whose result is awaited.
+    #[derive(PartialEq, Eq)]
+    enum DragOut {
+        Idle,
+        Pending(u64),
+        Done,
+    }
+    let mut drag_out = DragOut::Idle;
+    let mut drag_out_gen: u64 = 0;
+    let (drag_out_tx, drag_out_rx) = unbounded::<(u64, Vec<String>)>();
 
     while !CLOSED_FLAG.load(Ordering::SeqCst) {
         if fb.lock().unwrap_or_else(|e| e.into_inner()).closed {
@@ -2860,6 +3092,60 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
         if NEEDS_FOCUS.swap(false, Ordering::Relaxed) {
             let _ = agent_tx.send(AgentAction::Focus);
+        }
+
+        // Focus loss already released every held key/button in macOS (flush_held_inputs);
+        // drop the matching local state so the next mouse move does not re-press a button.
+        macro_rules! reset_after_focus_loss {
+            () => {
+                if FOCUS_LOST.swap(false, Ordering::SeqCst) {
+                    btn_mask = 0;
+                    pending_topbar_press = None;
+                    altgr_active = false;
+                    last_lctrl_down_time = None;
+                    pending_high_surrogate = None;
+                    wheel_acc_v = 0;
+                    wheel_acc_h = 0;
+                    drag_out = DragOut::Idle;
+                }
+            };
+        }
+        reset_after_focus_loss!();
+
+        // macOS -> Windows drag-out: the agent answered for this drag gesture.
+        while let Ok((gesture, win_files)) = drag_out_rx.try_recv() {
+            if drag_out != DragOut::Pending(gesture) {
+                continue;
+            }
+            drag_out = DragOut::Done;
+            let still_held = (btn_mask & 1) != 0
+                && unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            if win_files.is_empty() || !still_held {
+                continue;
+            }
+            let _ = unsafe { ReleaseCapture() };
+            btn_mask &= !1;
+            // Cleanly cancel the macOS drag ghost (Escape + mouse-up)
+            let _ = input_tx.send(InputEv::Key {
+                down: true,
+                keysym: 0xFF1B,
+            });
+            let _ = input_tx.send(InputEv::Key {
+                down: false,
+                keysym: 0xFF1B,
+            });
+            let mut cur = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cur) };
+            let _ = unsafe { ScreenToClient(hwnd, &mut cur) };
+            if let Some((gx, gy, _, _)) =
+                shared.map_client_point_clamped(hwnd, cur.x, cur.y, is_seamless)
+            {
+                shared.send_ptr(btn_mask, gx, gy);
+            }
+            // Hand off directly into native Windows Explorer drag-and-drop (OLE needs the
+            // UI thread). DoDragDrop consumes the button release, so re-arm for the next drag.
+            let _ = crate::ole_drag::start_windows_file_drag(&win_files);
+            drag_out = DragOut::Idle;
         }
 
         // Programmatic resizes (Maximize / Restore / Snap)
@@ -2974,13 +3260,16 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         // Pump Win32 messages (both main HWND and overlay HWNDs!)
         unsafe {
             let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            'pump: while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                // Sent messages (WM_KILLFOCUS) are delivered inside PeekMessageW/DispatchMessageW
+                reset_after_focus_loss!();
                 // Only intercept client input messages aimed at our MAIN app window;
                 // overlay HWNDs handle their own input inside `overlay_wnd_proc`!
                 if msg.hwnd == hwnd {
                     match msg.message {
                         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP
-                        | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP => {
+                        | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP | WM_MBUTTONDOWN
+                        | WM_MBUTTONDBLCLK | WM_MBUTTONUP => {
                             let cx = (msg.lParam.0 & 0xFFFF) as i16 as i32;
                             let cy = ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32;
 
@@ -3008,6 +3297,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK;
                             let is_r_down =
                                 msg.message == WM_RBUTTONDOWN || msg.message == WM_RBUTTONDBLCLK;
+                            let is_m_down =
+                                msg.message == WM_MBUTTONDOWN || msg.message == WM_MBUTTONDBLCLK;
+                            let is_up = msg.message == WM_LBUTTONUP
+                                || msg.message == WM_RBUTTONUP
+                                || msg.message == WM_MBUTTONUP;
 
                             // Layer 2: Ironclad Top-Bar Deferred-Click Shield (0 <= ry < 56) for
                             // ALL seamless HTCLIENT pixels (URL bar border, icons, margins, etc.).
@@ -3110,13 +3404,26 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 }
                             }
 
-                            if is_l_down || is_r_down {
+                            // Letterbox bars: presses and hover outside the presented image never
+                            // reach macOS (clamping them onto the screen edge would trigger the Dock
+                            // and hot corners). While a button is held, keep tracking clamped so
+                            // drags and releases are never lost.
+                            let strict_pt = shared.map_client_point(hwnd, cx, cy, is_seamless);
+                            if strict_pt.is_none()
+                                && (btn_mask == 0 || is_l_down || is_r_down || is_m_down)
+                            {
+                                continue;
+                            }
+
+                            if is_l_down || is_r_down || is_m_down {
                                 let _ = SetCapture(hwnd);
-                            } else if msg.message == WM_LBUTTONUP || msg.message == WM_RBUTTONUP {
+                            } else if is_up {
                                 let next_mask = if msg.message == WM_LBUTTONUP {
                                     btn_mask & !1
-                                } else {
+                                } else if msg.message == WM_RBUTTONUP {
                                     btn_mask & !4
+                                } else {
+                                    btn_mask & !2
                                 };
                                 if next_mask == 0 {
                                     let _ = ReleaseCapture();
@@ -3125,91 +3432,107 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
                             if is_l_down {
                                 btn_mask |= 1;
+                                drag_out = DragOut::Idle;
                             } else if msg.message == WM_LBUTTONUP {
                                 btn_mask &= !1;
+                                drag_out = DragOut::Idle;
                             } else if is_r_down {
                                 btn_mask |= 4;
                             } else if msg.message == WM_RBUTTONUP {
                                 btn_mask &= !4;
+                            } else if is_m_down {
+                                btn_mask |= 2;
+                            } else if msg.message == WM_MBUTTONUP {
+                                btn_mask &= !2;
                             }
 
                             // Native macOS -> Windows Drag-Out (OLE DoDragDrop):
                             // When dragging with Left Mouse Button held past the edge of the Orchard
-                            // window onto the Windows desktop/Explorer, pull the dragged file(s) from
-                            // macOS's drag pasteboard and hand straight into Win32 DoDragDrop!
-                            if msg.message == WM_MOUSEMOVE && (btn_mask & 1) != 0 {
+                            // window onto the Windows desktop/Explorer, ask macOS (once per drag
+                            // gesture, on a worker thread) for the dragged file(s); the result is
+                            // handed to Win32 DoDragDrop at the top of the main loop.
+                            if msg.message == WM_MOUSEMOVE
+                                && (btn_mask & 1) != 0
+                                && drag_out == DragOut::Idle
+                            {
                                 let mut cr = RECT::default();
                                 let _ = GetClientRect(hwnd, &mut cr);
                                 let cw = cr.right - cr.left;
                                 let ch = cr.bottom - cr.top;
                                 if cx < -6 || cy < -6 || cx > cw + 6 || cy > ch + 6 {
-                                    if let Some(ag) = &agent {
-                                        if let Ok(win_files) = ag.export_drag_files() {
-                                            if !win_files.is_empty() {
-                                                let _ = ReleaseCapture();
-                                                btn_mask &= !1;
-                                                // Cleanly cancel the macOS drag ghost (Escape + mouse-up)
-                                                let _ = input_tx.send(InputEv::Key {
-                                                    down: true,
-                                                    keysym: 0xFF1B,
-                                                });
-                                                let _ = input_tx.send(InputEv::Key {
-                                                    down: false,
-                                                    keysym: 0xFF1B,
-                                                });
-                                                if let Some((gx, gy, _, _)) =
-                                                    shared.map_client_point(hwnd, cx, cy, is_seamless)
-                                                {
-                                                    shared.send_ptr(0, gx, gy);
-                                                }
-                                                // Hand off directly into native Windows Explorer drag-and-drop!
-                                                let _ = crate::ole_drag::start_windows_file_drag(
-                                                    &win_files,
-                                                );
-                                                continue;
-                                            }
-                                        }
+                                    if let Some(ag) = agent.clone() {
+                                        drag_out_gen += 1;
+                                        let gesture = drag_out_gen;
+                                        drag_out = DragOut::Pending(gesture);
+                                        let tx = drag_out_tx.clone();
+                                        std::thread::spawn(move || {
+                                            let files = ag.export_drag_files().unwrap_or_default();
+                                            let _ = tx.send((gesture, files));
+                                        });
                                     }
                                 }
                             }
 
-                            if let Some((gx, gy, _, _)) =
-                                shared.map_client_point(hwnd, cx, cy, is_seamless)
-                            {
+                            let mapped = strict_pt.or_else(|| {
+                                shared.map_client_point_clamped(hwnd, cx, cy, is_seamless)
+                            });
+                            if let Some((gx, gy, _, _)) = mapped {
                                 shared.send_ptr(btn_mask, gx, gy);
                             }
                         }
-                        WM_MOUSEWHEEL => {
-                            let delta = ((msg.wParam.0 >> 16) & 0xFFFF) as i16;
-                            let wheel_bit = if delta > 0 { 8u8 } else { 16u8 };
-                            let mut pt = POINT {
-                                x: (msg.lParam.0 & 0xFFFF) as i16 as i32,
-                                y: ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32,
+                        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                            let delta = ((msg.wParam.0 >> 16) & 0xFFFF) as i16 as i32;
+                            let horizontal = msg.message == WM_MOUSEHWHEEL;
+                            let notches = if horizontal {
+                                accumulate_wheel(&mut wheel_acc_h, delta)
+                            } else {
+                                accumulate_wheel(&mut wheel_acc_v, delta)
                             };
-                            let _ = ScreenToClient(hwnd, &mut pt);
-                            if let Some((gx, gy, _, _)) =
-                                shared.map_client_point(hwnd, pt.x, pt.y, is_seamless)
-                            {
-                                let _ = input_tx.send(InputEv::Pointer {
-                                    mask: btn_mask | wheel_bit,
-                                    x: gx,
-                                    y: gy,
-                                });
-                                let _ = input_tx.send(InputEv::Pointer {
-                                    mask: btn_mask,
-                                    x: gx,
-                                    y: gy,
-                                });
+                            if notches != 0 {
+                                // RFB buttons 4/5 = up/down, 6/7 = left/right
+                                let wheel_bit: u8 = match (horizontal, notches > 0) {
+                                    (false, true) => 0x08,
+                                    (false, false) => 0x10,
+                                    (true, true) => 0x40,
+                                    (true, false) => 0x20,
+                                };
+                                let mut pt = POINT {
+                                    x: (msg.lParam.0 & 0xFFFF) as i16 as i32,
+                                    y: ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32,
+                                };
+                                let _ = ScreenToClient(hwnd, &mut pt);
+                                if let Some((gx, gy, _, _)) =
+                                    shared.map_client_point(hwnd, pt.x, pt.y, is_seamless)
+                                {
+                                    for _ in 0..notches.unsigned_abs().min(20) {
+                                        let _ = input_tx.send(InputEv::Pointer {
+                                            mask: btn_mask | wheel_bit,
+                                            x: gx,
+                                            y: gy,
+                                        });
+                                        let _ = input_tx.send(InputEv::Pointer {
+                                            mask: btn_mask,
+                                            x: gx,
+                                            y: gy,
+                                        });
+                                    }
+                                }
                             }
+                            // Handled: do not let DefWindowProc bubble the wheel elsewhere
+                            continue;
                         }
-                        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => 'key: {
                             let down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
                             let vk = msg.wParam.0 as u32;
+                            let extended = (msg.lParam.0 & (1 << 24)) != 0;
                             let is_repeat = down && ((msg.lParam.0 & (1 << 30)) != 0);
 
-                            if vk == VK_CONTROL.0 as u32 && (msg.lParam.0 & (1 << 24)) == 0 {
+                            // AltGr = synthetic LCtrl + RAlt. Neither is forwarded (macOS would
+                            // see Ctrl+Option), and `break 'key` still runs TranslateMessage so
+                            // WM_CHAR delivers the composed character (e.g. AltGr+Q = '@').
+                            if vk == VK_CONTROL.0 as u32 && !extended {
                                 let mut next = MSG::default();
-                                if PeekMessageW(
+                                let next_info = if PeekMessageW(
                                     &mut next,
                                     Some(hwnd),
                                     WM_KEYFIRST,
@@ -3217,16 +3540,58 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                     PM_NOREMOVE,
                                 )
                                 .as_bool()
-                                    && next.wParam.0 as u32 == VK_MENU.0 as u32
-                                    && (next.lParam.0 & (1 << 24)) != 0
-                                    && next.time == GetMessageTime() as u32
                                 {
-                                    continue;
+                                    Some((
+                                        next.wParam.0 as u32,
+                                        (next.lParam.0 & (1 << 24)) != 0,
+                                        next.time,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                if is_altgr_synthetic_ctrl(vk, extended, msg.time, next_info) {
+                                    if down {
+                                        altgr_active = true;
+                                    }
+                                    break 'key;
+                                }
+                                if altgr_active {
+                                    // Synthetic LCtrl release/repeat while AltGr is held
+                                    break 'key;
+                                }
+                                if down {
+                                    last_lctrl_down_time = Some(msg.time);
+                                }
+                            }
+                            if vk == VK_MENU.0 as u32 && extended {
+                                if down
+                                    && !altgr_active
+                                    && last_lctrl_down_time == Some(msg.time)
+                                    && (GetKeyState(VK_LCONTROL.0 as i32) as u16 & 0x8000) != 0
+                                {
+                                    // RAlt was queued after its synthetic LCtrl had already been
+                                    // forwarded as Control: switch to AltGr and release Control.
+                                    altgr_active = true;
+                                    let ctrl_held = shared
+                                        .held_keys
+                                        .lock()
+                                        .map(|hk| hk.contains(&0xFFE3))
+                                        .unwrap_or(false);
+                                    if ctrl_held {
+                                        shared.send_key(false, 0xFFE3);
+                                    }
+                                }
+                                if altgr_active {
+                                    if !down {
+                                        altgr_active = false;
+                                        last_lctrl_down_time = None;
+                                    }
+                                    break 'key;
                                 }
                             }
 
-                            let ctrl_down =
-                                (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                            let ctrl_down = !altgr_active
+                                && (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                             let shift_down =
                                 (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
@@ -3241,26 +3606,26 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                     };
                                     let _ = ShowWindow(hwnd, cmd);
                                 }
-                                continue;
+                                continue 'pump;
                             }
                             // Esc exits host fullscreen/maximized mode when zoomed (WSM parity).
                             if vk == 0x1B && IsZoomed(hwnd).as_bool() {
                                 if down && !is_repeat {
                                     let _ = ShowWindow(hwnd, SW_RESTORE);
                                 }
-                                continue;
+                                continue 'pump;
                             }
                             if vk == 0x7B || (ctrl_down && shift_down && vk == b'I' as u32) {
                                 if down && !is_repeat {
                                     send_macos_chord(&input_tx, &[0xFFEB, 0xFFE9, b'i' as u32]);
                                 }
-                                continue;
+                                continue 'pump;
                             }
                             if vk == 0x74 {
                                 if down && !is_repeat {
                                     send_macos_chord(&input_tx, &[0xFFEB, b'r' as u32]);
                                 }
-                                continue;
+                                continue 'pump;
                             }
                             if ctrl_down && (b'A' as u32..=b'Z' as u32).contains(&vk) {
                                 if down && !is_repeat {
@@ -3320,7 +3685,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                         }
                                     }
                                 }
-                                continue;
+                                continue 'pump;
                             }
 
                             if let Some(ks) = vk_to_x11_keysym(vk) {
@@ -3331,21 +3696,48 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                         .map(|hk| hk.contains(&ks))
                                         .unwrap_or(false)
                                 {
-                                    continue;
+                                    continue 'pump;
                                 }
                                 shared.send_key(down, ks);
                             }
                         }
+                        WM_SYSCHAR => {
+                            // Alt(+Shift)+key: Option is already held in macOS, so typing the
+                            // plain character produces the Option-modified one. Never dispatch
+                            // it: DefWindowProc would look for a menu mnemonic and beep.
+                            let unit = msg.wParam.0 as u32;
+                            let ctrl_down =
+                                (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                            if syschar_should_type(unit, altgr_active, ctrl_down) {
+                                if let Some(ks) = feed_utf16_unit(&mut pending_high_surrogate, unit)
+                                    .and_then(unicode_to_keysym)
+                                {
+                                    let _ = input_tx.send(InputEv::Key {
+                                        down: true,
+                                        keysym: ks,
+                                    });
+                                    let _ = input_tx.send(InputEv::Key {
+                                        down: false,
+                                        keysym: ks,
+                                    });
+                                }
+                            }
+                            continue 'pump;
+                        }
                         WM_CHAR => {
-                            let ch = msg.wParam.0 as u32;
-                            if (0x20..=0x7E).contains(&ch) {
+                            // Any Unicode character (incl. AltGr / dead-key compositions and
+                            // UTF-16 surrogate pairs) is typed via its X11 keysym.
+                            let unit = msg.wParam.0 as u32;
+                            if let Some(ks) = feed_utf16_unit(&mut pending_high_surrogate, unit)
+                                .and_then(unicode_to_keysym)
+                            {
                                 let _ = input_tx.send(InputEv::Key {
                                     down: true,
-                                    keysym: ch,
+                                    keysym: ks,
                                 });
                                 let _ = input_tx.send(InputEv::Key {
                                     down: false,
-                                    keysym: ch,
+                                    keysym: ks,
                                 });
                             }
                         }
@@ -3374,9 +3766,6 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                     );
                                 });
                             }
-                        }
-                        WM_KILLFOCUS | WM_CAPTURECHANGED => {
-                            pending_topbar_press = None;
                         }
                         _ => {}
                     }
@@ -3904,7 +4293,12 @@ fn stage_macos_files_to_windows_clipboard(win_paths: &[String]) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
+    crate::viewer_linux::run_viewer_with_options_linux(opts)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     println!(
         "Connect any VNC/RFB client to {} (native Win32 viewer is Windows-only).",
@@ -4074,11 +4468,553 @@ pub(crate) fn classify_same_app_child(
     ChildWindowRole::DetachedWindow
 }
 
+/// Compute the centered, aspect-preserving viewport `(offset_x, offset_y, vw, vh)` for
+/// presenting a `src_w x src_h` framebuffer inside a `dst_w x dst_h` client area.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn compute_viewport_rect(
+    dst_w: i32,
+    dst_h: i32,
+    src_w: u32,
+    src_h: u32,
+) -> (f64, f64, f64, f64) {
+    let dw = dst_w.max(1) as f64;
+    let dh = dst_h.max(1) as f64;
+    let sw = src_w.max(1) as f64;
+    let sh = src_h.max(1) as f64;
+    let scale = (dw / sw).min(dh / sh);
+    let vw = (sw * scale).max(1.0);
+    let vh = (sh * scale).max(1.0);
+    ((dw - vw) * 0.5, (dh - vh) * 0.5, vw, vh)
+}
+
+/// Compute the initial window size for the full macOS desktop viewer (`wsm view`),
+/// uniformly scaling down to fit inside the host screen while preserving exact aspect ratio
+/// so borderless DirectComposition windows never open with transparent side/vertical margins.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn compute_desktop_initial_size(
+    fb_w: u32,
+    fb_h: u32,
+    screen_w: i32,
+    screen_h: i32,
+) -> (i32, i32) {
+    let sw = fb_w.max(640) as f64;
+    let sh = fb_h.max(480) as f64;
+    let max_w = (screen_w - 80).max(640) as f64;
+    let max_h = (screen_h - 80).max(400) as f64;
+    let scale = (max_w / sw).min(max_h / sh).min(1.0);
+    let w = (sw * scale).round() as i32;
+    let h = (sh * scale).round() as i32;
+    (w.max(320), h.max(200))
+}
+
+/// Constrain a Win32 `WM_SIZING` rectangle `(left, top, right, bottom)` to match the guest
+/// framebuffer's aspect ratio `fb_w / fb_h` according to the dragged `WMSZ_*` edge (1..=8).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn compute_aspect_locked_rect(
+    edge: u32,
+    rect: (i32, i32, i32, i32),
+    fb_w: u32,
+    fb_h: u32,
+    min_w: i32,
+    min_h: i32,
+) -> (i32, i32, i32, i32) {
+    let (mut left, mut top, mut right, mut bottom) = rect;
+    let sw = fb_w.max(1) as f64;
+    let sh = fb_h.max(1) as f64;
+    let aspect = sw / sh;
+    let eff_min_w = min_w.max(((min_h as f64) * aspect).round() as i32).max(1);
+    let eff_min_h = min_h.max(((min_w as f64) / aspect).round() as i32).max(1);
+
+    match edge {
+        // WMSZ_LEFT (1)
+        1 => {
+            let w = (right - left).max(eff_min_w);
+            let h = ((w as f64) / aspect).round() as i32;
+            left = right - w;
+            bottom = top + h.max(eff_min_h);
+        }
+        // WMSZ_RIGHT (2)
+        2 => {
+            let w = (right - left).max(eff_min_w);
+            let h = ((w as f64) / aspect).round() as i32;
+            right = left + w;
+            bottom = top + h.max(eff_min_h);
+        }
+        // WMSZ_TOP (3)
+        3 => {
+            let h = (bottom - top).max(eff_min_h);
+            let w = ((h as f64) * aspect).round() as i32;
+            top = bottom - h;
+            right = left + w.max(eff_min_w);
+        }
+        // WMSZ_BOTTOM (6)
+        6 => {
+            let h = (bottom - top).max(eff_min_h);
+            let w = ((h as f64) * aspect).round() as i32;
+            bottom = top + h;
+            right = left + w.max(eff_min_w);
+        }
+        // Corners: WMSZ_TOPLEFT (4), WMSZ_TOPRIGHT (5), WMSZ_BOTTOMLEFT (7), WMSZ_BOTTOMRIGHT (8)
+        4 | 5 | 7 | 8 => {
+            let cur_w = (right - left).max(eff_min_w) as f64;
+            let cur_h = (bottom - top).max(eff_min_h) as f64;
+            let scale = ((cur_w / sw) + (cur_h / sh)) * 0.5;
+            let w = ((sw * scale).round() as i32).max(eff_min_w);
+            let h = (((w as f64) / aspect).round() as i32).max(eff_min_h);
+            match edge {
+                4 => {
+                    left = right - w;
+                    top = bottom - h;
+                }
+                5 => {
+                    right = left + w;
+                    top = bottom - h;
+                }
+                7 => {
+                    left = right - w;
+                    bottom = top + h;
+                }
+                _ => {
+                    right = left + w;
+                    bottom = top + h;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    (left, top, right, bottom)
+}
+
+/// Shrink an aspect-locked `WM_SIZING` rectangle so it never exceeds the window's maximum
+/// tracking size (`max_w x max_h`), keeping the edge opposite the dragged one anchored.
+/// Without this Windows clamps only the overflowing axis after `WM_SIZING`, breaking the ratio.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn fit_aspect_rect_within(
+    edge: u32,
+    rect: (i32, i32, i32, i32),
+    fb_w: u32,
+    fb_h: u32,
+    max_w: i32,
+    max_h: i32,
+) -> (i32, i32, i32, i32) {
+    let (left, top, right, bottom) = rect;
+    let w = right - left;
+    let h = bottom - top;
+    if max_w <= 0 || max_h <= 0 || (w <= max_w && h <= max_h) {
+        return rect;
+    }
+    let aspect = fb_w.max(1) as f64 / fb_h.max(1) as f64;
+    let mut nw = w.min(max_w);
+    let mut nh = ((nw as f64) / aspect).round() as i32;
+    if nh > max_h {
+        nh = max_h;
+        nw = ((nh as f64) * aspect).round() as i32;
+    }
+    // WMSZ_LEFT (1), WMSZ_TOPLEFT (4), WMSZ_BOTTOMLEFT (7) keep the right edge fixed;
+    // WMSZ_TOP (3), WMSZ_TOPLEFT (4), WMSZ_TOPRIGHT (5) keep the bottom edge fixed.
+    let anchor_right = matches!(edge, 1 | 4 | 7);
+    let anchor_bottom = matches!(edge, 3..=5);
+    let (nl, nr) = if anchor_right {
+        (right - nw, right)
+    } else {
+        (left, left + nw)
+    };
+    let (nt, nb) = if anchor_bottom {
+        (bottom - nh, bottom)
+    } else {
+        (top, top + nh)
+    };
+    (nl, nt, nr, nb)
+}
+
+/// How the presenter places the source image inside the host client area. Input mapping must
+/// use exactly the same layout, otherwise clicks land somewhere other than where they appear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) enum PresentLayout {
+    /// 1:1 pixels at horizontal offset `ox` (seamless app window, not maximized).
+    OneToOne { ox: i32 },
+    /// Centered, uniformly scaled and letterboxed (DirectComposition scaled path).
+    Fit,
+    /// Non-uniform stretch to fill the client area (GDI `StretchDIBits` fallback).
+    Stretch,
+}
+
+/// Mirror of the layout decision in `blit_viewer_frame` (both the DirectComposition and
+/// GDI branches): seamless and not maximized is 1:1, otherwise DComp letterboxes and GDI
+/// stretches.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn present_layout(
+    use_dcomp: bool,
+    is_seamless: bool,
+    zoomed: bool,
+    anchor_right: bool,
+    dst_w: i32,
+    src_w: i32,
+) -> PresentLayout {
+    if is_seamless && !zoomed {
+        PresentLayout::OneToOne {
+            ox: if anchor_right { dst_w - src_w } else { 0 },
+        }
+    } else if use_dcomp {
+        PresentLayout::Fit
+    } else {
+        PresentLayout::Stretch
+    }
+}
+
+/// Map a client-area point to source-image pixel coordinates for `layout`.
+/// `OneToOne` returns the raw (unclamped) offset point. `Fit` returns `None` for points in
+/// the letterbox bars unless `allow_outside` is set (then the point is clamped onto the image,
+/// which is only wanted while a button is held so releases are never lost).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_client_to_source(
+    layout: PresentLayout,
+    cx: i32,
+    cy: i32,
+    dst_w: i32,
+    dst_h: i32,
+    src_w: u32,
+    src_h: u32,
+    allow_outside: bool,
+) -> Option<(i32, i32)> {
+    let sw = src_w.max(1) as i32;
+    let sh = src_h.max(1) as i32;
+    match layout {
+        PresentLayout::OneToOne { ox } => Some((cx - ox, cy)),
+        PresentLayout::Fit => {
+            let (ox, oy, vw, vh) = compute_viewport_rect(dst_w, dst_h, src_w, src_h);
+            let fx = cx as f64 + 0.5 - ox;
+            let fy = cy as f64 + 0.5 - oy;
+            let inside = fx >= 0.0 && fy >= 0.0 && fx < vw && fy < vh;
+            if !inside && !allow_outside {
+                return None;
+            }
+            let rx = ((fx / vw).clamp(0.0, 1.0) * sw as f64) as i32;
+            let ry = ((fy / vh).clamp(0.0, 1.0) * sh as f64) as i32;
+            Some((rx.clamp(0, sw - 1), ry.clamp(0, sh - 1)))
+        }
+        PresentLayout::Stretch => {
+            let dw = dst_w.max(1) as f64;
+            let dh = dst_h.max(1) as f64;
+            let rx = (((cx as f64 + 0.5) / dw).clamp(0.0, 1.0) * sw as f64) as i32;
+            let ry = (((cy as f64 + 0.5) / dh).clamp(0.0, 1.0) * sh as f64) as i32;
+            Some((rx.clamp(0, sw - 1), ry.clamp(0, sh - 1)))
+        }
+    }
+}
+
+/// Borderless resize edges, independent of the Win32 `HT*` constants so it is testable anywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) enum ResizeEdge {
+    Left,
+    Right,
+    Top,
+    TopLeft,
+    TopRight,
+    Bottom,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Thin top resize band for the full desktop viewer: the macOS menu bar (Apple logo, app menus,
+/// status items) lives at the very top of the image, so anything thicker steals its clicks.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const DESKTOP_TOP_BAND: i32 = 4;
+
+/// Edge hit-test for the borderless full macOS desktop viewer (`wsm view`) in client pixels.
+/// Sides and bottom use a 10px band with 16px corners; the top uses a 4px band and its corners
+/// never extend below that band.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn desktop_resize_hit(x: i32, y: i32, cw: i32, ch: i32) -> Option<ResizeEdge> {
+    let band = 10;
+    let corner = 16;
+    let l = x < band;
+    let r = x >= cw - band;
+    let cl = x < corner;
+    let cr = x >= cw - corner;
+    let t = y < DESKTOP_TOP_BAND;
+    let b = y >= ch - band;
+    let cb = y >= ch - corner;
+    if t && cl {
+        return Some(ResizeEdge::TopLeft);
+    }
+    if t && cr {
+        return Some(ResizeEdge::TopRight);
+    }
+    if cb && cl {
+        return Some(ResizeEdge::BottomLeft);
+    }
+    if cb && cr {
+        return Some(ResizeEdge::BottomRight);
+    }
+    if t {
+        return Some(ResizeEdge::Top);
+    }
+    if b {
+        return Some(ResizeEdge::Bottom);
+    }
+    if l {
+        return Some(ResizeEdge::Left);
+    }
+    if r {
+        return Some(ResizeEdge::Right);
+    }
+    None
+}
+
+/// Accumulate a wheel delta (`WHEEL_DELTA` = 120 per detent) and return how many whole RFB
+/// notches to emit (signed). High-resolution touchpads send many small deltas; reversing
+/// direction discards the opposite-direction remainder.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn accumulate_wheel(acc: &mut i32, delta: i32) -> i32 {
+    if (*acc > 0 && delta < 0) || (*acc < 0 && delta > 0) {
+        *acc = 0;
+    }
+    *acc = acc.saturating_add(delta);
+    let notches = *acc / 120;
+    *acc -= notches * 120;
+    notches
+}
+
+/// Feed one UTF-16 code unit from `WM_CHAR` and return a complete Unicode scalar when available
+/// (BMP characters directly; supplementary characters once both surrogates have arrived).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn feed_utf16_unit(pending_high: &mut Option<u16>, unit: u32) -> Option<u32> {
+    let unit = (unit & 0xFFFF) as u16;
+    match unit {
+        0xD800..=0xDBFF => {
+            *pending_high = Some(unit);
+            None
+        }
+        0xDC00..=0xDFFF => {
+            let high = pending_high.take()?;
+            Some(0x10000 + (((high as u32) - 0xD800) << 10) + ((unit as u32) - 0xDC00))
+        }
+        _ => {
+            *pending_high = None;
+            Some(unit as u32)
+        }
+    }
+}
+
+/// Convert a Unicode scalar to an X11 keysym for RFB `KeyEvent`. Control characters return
+/// `None` (Return, Tab, Backspace, Escape are sent from `WM_KEYDOWN` instead).
+/// Latin-1 maps 1:1; everything else uses the `0x01000000 | codepoint` Unicode keysym range.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn unicode_to_keysym(cp: u32) -> Option<u32> {
+    match cp {
+        0x20..=0x7E | 0xA0..=0xFF => Some(cp),
+        0x00..=0x1F | 0x7F..=0x9F | 0xD800..=0xDFFF => None,
+        0x100..=0x10FFFF => Some(0x0100_0000 | cp),
+        _ => None,
+    }
+}
+
+/// AltGr on Windows is delivered as a synthetic left-Ctrl key message immediately followed by
+/// an extended (right) Alt message carrying the same timestamp. Returns true when the current
+/// key message is that synthetic left Ctrl.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_altgr_synthetic_ctrl(
+    vk: u32,
+    extended: bool,
+    time: u32,
+    next: Option<(u32, bool, u32)>,
+) -> bool {
+    const VK_CONTROL: u32 = 0x11;
+    const VK_MENU: u32 = 0x12;
+    if vk != VK_CONTROL || extended {
+        return false;
+    }
+    matches!(next, Some((nvk, true, ntime)) if nvk == VK_MENU && ntime == time)
+}
+
+/// Pick the RFB security type. Only `None` (1) is implemented; VNC password authentication
+/// (type 2) and other schemes are rejected with an actionable error.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn choose_rfb_security(offered: &[u8]) -> Result<u8, String> {
+    if offered.contains(&1) {
+        return Ok(1);
+    }
+    let pw_hint = if offered.contains(&2) {
+        " The server requires VNC password authentication (type 2), which the Orchard viewer does not support:"
+    } else {
+        ""
+    };
+    Err(format!(
+        "VNC server does not offer security type None (offered types: {offered:?}).{pw_hint} \
+         run the QEMU display without a VNC password on loopback (e.g. -vnc 127.0.0.1:0)."
+    ))
+}
+
+/// Read and discard exactly `len` bytes without allocating a buffer of that size.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn discard_exact<R: std::io::Read>(r: &mut R, len: u64) -> std::io::Result<()> {
+    let copied = std::io::copy(&mut <&mut R as std::io::Read>::take(r, len), &mut std::io::sink())?;
+    if copied != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "RFB stream ended early",
+        ));
+    }
+    Ok(())
+}
+
+/// Read an RFB failure reason (`u32` length + text), keeping at most 4 KiB of it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn read_rfb_reason<R: std::io::Read>(r: &mut R) -> String {
+    let mut len_b = [0u8; 4];
+    if r.read_exact(&mut len_b).is_err() {
+        return "no reason given".to_string();
+    }
+    let len = u32::from_be_bytes(len_b) as u64;
+    let keep = len.min(4096);
+    let mut buf = vec![0u8; keep as usize];
+    if r.read_exact(&mut buf).is_err() {
+        return "no reason given".to_string();
+    }
+    let _ = discard_exact(r, len - keep);
+    String::from_utf8_lossy(&buf).trim().to_string()
+}
+
+/// Pack framebuffer dimensions for lock-free reads from the UI thread.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn pack_dims(w: u32, h: u32) -> u64 {
+    ((w as u64) << 32) | (h as u64)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn unpack_dims(v: u64) -> (u32, u32) {
+    ((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32)
+}
+
+/// Upper bound for UI-thread waits on the shared framebuffer lock. The RFB reader only holds
+/// it for short memcpys, so a few milliseconds of polling nearly always succeeds without the
+/// window procedure ever blocking (or deadlocking on a re-entrant lock held by this thread).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const UI_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(12);
+
+/// Acquire `m` by polling `try_lock` for at most `budget`. A plain `try_lock` silently gives
+/// up whenever the reader thread happens to be copying a rect; this retries until the lock
+/// frees, and returns `None` only when it is still held after `budget`. Poisoning is ignored.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn lock_within<T>(
+    m: &std::sync::Mutex<T>,
+    budget: std::time::Duration,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    use std::sync::TryLockError;
+    let start = std::time::Instant::now();
+    let mut spins = 0u32;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if start.elapsed() >= budget {
+            return None;
+        }
+        spins += 1;
+        if spins < 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+}
+
+/// Height (guest pixels) of the macOS menu bar strip that the full desktop viewer may use as
+/// a host-window drag area.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const DESKTOP_MENUBAR_SRC_H: i32 = 24;
+
+/// Half-width (guest pixels) of the neighbourhood that must be empty around a menu bar point.
+/// macOS menu titles and status items pad their hit areas by roughly 8-10px, so 14px keeps a
+/// drag well clear of anything clickable.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const DESKTOP_MENUBAR_HALF_W: i32 = 14;
+
+/// True when guest pixel `(x, y)` of a 32bpp framebuffer (`fw` x `fh`) lies in an empty stretch
+/// of the macOS menu bar: across the bar's full height and +-`DESKTOP_MENUBAR_HALF_W` pixels
+/// around `x` there are no edges (no Apple logo, menu titles, status icons or clock). Only such
+/// spots may act as `HTCAPTION`; everything else in the menu bar must reach macOS.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn desktop_menubar_is_empty(px: &[u8], fw: u32, fh: u32, x: i32, y: i32) -> bool {
+    let fw = fw as i32;
+    let fh = fh as i32;
+    let bar_h = DESKTOP_MENUBAR_SRC_H.min(fh);
+    if fw <= 0 || bar_h < 4 || x < 0 || y < 0 || x >= fw || y >= bar_h {
+        return false;
+    }
+    if px.len() < (fw as usize) * (bar_h as usize) * 4 {
+        return false;
+    }
+    let at = |xx: i32, yy: i32| -> &[u8] {
+        let off = ((yy * fw + xx) * 4) as usize;
+        &px[off..off + 3]
+    };
+    let diff = |a: &[u8], b: &[u8]| -> i32 {
+        a.iter()
+            .zip(b)
+            .map(|(p, q)| (*p as i32 - *q as i32).abs())
+            .max()
+            .unwrap_or(0)
+    };
+    // Skip the outermost rows (screen edge, bottom separator line of the bar).
+    let y0 = 1;
+    let y1 = bar_h - 2;
+    let x0 = (x - DESKTOP_MENUBAR_HALF_W).max(0);
+    let x1 = (x + DESKTOP_MENUBAR_HALF_W).min(fw - 1);
+    for yy in y0..=y1 {
+        for xx in x0..=x1 {
+            let p = at(xx, yy);
+            if xx < x1 && diff(p, at(xx + 1, yy)) > 10 {
+                return false;
+            }
+            if yy < y1 && diff(p, at(xx, yy + 1)) > 10 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether a `WM_SYSCHAR` code unit should be typed into macOS. `WM_SYSCHAR` arrives for
+/// Alt+key: the matching Alt (Option) key is already held in macOS via `WM_SYSKEYDOWN`, so
+/// typing the plain character yields the Option-modified character (Option+e, Option+a = a-ring)
+/// exactly like a Mac keyboard. Real Ctrl+Alt chords are already sent as Cmd chords from
+/// `WM_SYSKEYDOWN`, and control characters (Alt+Backspace, Alt+Enter) are sent as keys, so
+/// both are skipped here. While AltGr is held the unit is the composed character and is
+/// typed as-is (AltGr itself is never forwarded, so it can never become Cmd or Option).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn syschar_should_type(unit: u32, altgr_active: bool, ctrl_down: bool) -> bool {
+    let unit = unit & 0xFFFF;
+    if unit < 0x20 || unit == 0x7F {
+        return false;
+    }
+    altgr_active || !ctrl_down
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ChildWindowRole, classify_same_app_child, select_primary_window_index};
+    use super::{
+        ChildWindowRole, DESKTOP_TOP_BAND, PresentLayout, ResizeEdge, accumulate_wheel,
+        choose_rfb_security, classify_same_app_child, compute_aspect_locked_rect,
+        compute_desktop_initial_size, compute_viewport_rect, desktop_resize_hit, discard_exact,
+        feed_utf16_unit, fit_aspect_rect_within, is_altgr_synthetic_ctrl, map_client_to_source,
+        pack_dims, present_layout, read_rfb_reason, select_primary_window_index,
+        unicode_to_keysym, unpack_dims,
+    };
+    use super::{
+        DESKTOP_MENUBAR_HALF_W, DESKTOP_MENUBAR_SRC_H, desktop_menubar_is_empty, lock_within,
+        syschar_should_type,
+    };
     use crate::agent_client::GuestWindowInfo;
 
+    #[allow(clippy::too_many_arguments)]
     fn mk(id: u32, owner: &str, title: &str, x: i32, y: i32, w: u32, h: u32, layer: i32) -> GuestWindowInfo {
         GuestWindowInfo {
             id,
@@ -4160,5 +5096,367 @@ mod tests {
             classify_same_app_child(&other, &store, false),
             ChildWindowRole::DetachedWindow
         );
+    }
+
+    #[test]
+    fn desktop_initial_size_preserves_aspect_ratio_without_transparent_margins() {
+        // 1920x1080 guest on a 1920x1080 host must fit inside 1840x1000 with exact 16:9 ratio
+        let (w, h) = compute_desktop_initial_size(1920, 1080, 1920, 1080);
+        assert_eq!((w, h), (1778, 1000));
+        let (ox, oy, vw, vh) = compute_viewport_rect(w, h, 1920, 1080);
+        assert!(ox.abs() < 1.0 && oy.abs() < 1.0);
+        assert!((vw - w as f64).abs() < 1.0 && (vh - h as f64).abs() < 1.0);
+
+        // 1920x1080 guest on a 2560x1440 host opens 1:1
+        assert_eq!(
+            compute_desktop_initial_size(1920, 1080, 2560, 1440),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn aspect_locked_rect_supports_all_eight_edges_and_corners() {
+        // Dragging right edge inward from 1920x1080 -> 1280 width adjusts bottom to 720 height
+        let r = compute_aspect_locked_rect(2, (100, 100, 1380, 1180), 1920, 1080, 320, 200);
+        assert_eq!(r, (100, 100, 1380, 820));
+
+        // Dragging bottom edge upward adjusts width proportionally
+        let b = compute_aspect_locked_rect(6, (100, 100, 2020, 640), 1920, 1080, 320, 200);
+        assert_eq!(b, (100, 100, 1060, 640));
+
+        // Dragging top edge downward keeps bottom anchored and adjusts width proportionally
+        let t = compute_aspect_locked_rect(3, (100, 540, 2020, 1080), 1920, 1080, 320, 200);
+        assert_eq!(t, (100, 540, 1060, 1080));
+
+        // Dragging top-left corner keeps bottom-right anchored
+        let tl = compute_aspect_locked_rect(4, (400, 280, 1680, 1000), 1920, 1080, 320, 200);
+        assert_eq!(tl.2, 1680);
+        assert_eq!(tl.3, 1000);
+        assert_eq!((tl.2 - tl.0, tl.3 - tl.1), (1280, 720));
+
+        // Enforces minimum size while preserving aspect ratio
+        let tiny = compute_aspect_locked_rect(8, (0, 0, 100, 50), 1920, 1080, 320, 200);
+        assert!(tiny.2 - tiny.0 >= 320);
+        assert!(tiny.3 - tiny.1 >= 200);
+    }
+
+    #[test]
+    fn aspect_rect_is_shrunk_to_max_track_size_without_breaking_ratio() {
+        // 16:10 guest dragged by the right edge to 1940 wide on a 1100-high max track
+        let r = compute_aspect_locked_rect(2, (0, 0, 1940, 900), 1920, 1200, 320, 200);
+        assert_eq!(r, (0, 0, 1940, 1213));
+        let f = fit_aspect_rect_within(2, r, 1920, 1200, 1940, 1100);
+        assert_eq!(f, (0, 0, 1760, 1100));
+        // Top-left drag keeps the bottom-right corner anchored
+        let tl = fit_aspect_rect_within(4, (-500, -400, 1600, 1000), 1600, 1000, 1200, 1100);
+        assert_eq!((tl.2, tl.3), (1600, 1000));
+        assert_eq!((tl.2 - tl.0, tl.3 - tl.1), (1200, 750));
+        // Already inside the limits: unchanged
+        assert_eq!(
+            fit_aspect_rect_within(8, (0, 0, 800, 450), 1920, 1080, 1940, 1100),
+            (0, 0, 800, 450)
+        );
+    }
+
+    #[test]
+    fn layout_mirrors_presenter() {
+        // Seamless not maximized is always 1:1, even without a crop and with DComp
+        assert_eq!(
+            present_layout(true, true, false, false, 900, 800),
+            PresentLayout::OneToOne { ox: 0 }
+        );
+        assert_eq!(
+            present_layout(true, true, false, true, 900, 800),
+            PresentLayout::OneToOne { ox: 100 }
+        );
+        assert_eq!(present_layout(true, true, true, false, 900, 800), PresentLayout::Fit);
+        assert_eq!(present_layout(true, false, false, false, 900, 800), PresentLayout::Fit);
+        assert_eq!(
+            present_layout(false, false, false, false, 900, 800),
+            PresentLayout::Stretch
+        );
+    }
+
+    #[test]
+    fn fit_mapping_rejects_letterbox_bars() {
+        // 1920x1080 guest in a 2000x1080 client: 40px pillarbox bars on each side
+        let fit = PresentLayout::Fit;
+        assert_eq!(map_client_to_source(fit, 10, 500, 2000, 1080, 1920, 1080, false), None);
+        assert_eq!(map_client_to_source(fit, 1990, 500, 2000, 1080, 1920, 1080, false), None);
+        assert_eq!(
+            map_client_to_source(fit, 40, 0, 2000, 1080, 1920, 1080, false),
+            Some((0, 0))
+        );
+        assert_eq!(
+            map_client_to_source(fit, 1959, 1079, 2000, 1080, 1920, 1080, false),
+            Some((1919, 1079))
+        );
+        // While a button is held, outside points clamp onto the image edge
+        assert_eq!(
+            map_client_to_source(fit, 10, 500, 2000, 1080, 1920, 1080, true),
+            Some((0, 500))
+        );
+        // Half-size window maps 2:1 into the guest
+        assert_eq!(
+            map_client_to_source(fit, 480, 270, 960, 540, 1920, 1080, false),
+            Some((961, 541))
+        );
+        // 1:1 layout passes the offset point through unclamped
+        assert_eq!(
+            map_client_to_source(
+                PresentLayout::OneToOne { ox: 100 },
+                50,
+                20,
+                900,
+                600,
+                800,
+                600,
+                false
+            ),
+            Some((-50, 20))
+        );
+        // Stretch never rejects
+        assert_eq!(
+            map_client_to_source(PresentLayout::Stretch, 999, 0, 1000, 500, 2000, 1000, false),
+            Some((1999, 1))
+        );
+    }
+
+    #[test]
+    fn desktop_hit_test_keeps_menu_bar_clickable() {
+        let (cw, ch) = (1778, 1000);
+        // Apple logo / menu bar row (y = 6..20) is never a resize edge away from the sides
+        for y in DESKTOP_TOP_BAND..24 {
+            assert_eq!(desktop_resize_hit(20, y, cw, ch), None, "y={y}");
+            assert_eq!(desktop_resize_hit(cw - 20, y, cw, ch), None, "y={y}");
+        }
+        assert_eq!(desktop_resize_hit(800, 0, cw, ch), Some(ResizeEdge::Top));
+        assert_eq!(desktop_resize_hit(800, 4, cw, ch), None);
+        assert_eq!(desktop_resize_hit(12, 2, cw, ch), Some(ResizeEdge::TopLeft));
+        assert_eq!(desktop_resize_hit(cw - 12, 3, cw, ch), Some(ResizeEdge::TopRight));
+        // Top corners do not extend below the thin band
+        assert_eq!(desktop_resize_hit(12, 8, cw, ch), None);
+        assert_eq!(desktop_resize_hit(5, 8, cw, ch), Some(ResizeEdge::Left));
+        assert_eq!(desktop_resize_hit(12, ch - 12, cw, ch), Some(ResizeEdge::BottomLeft));
+        assert_eq!(desktop_resize_hit(cw - 3, ch - 3, cw, ch), Some(ResizeEdge::BottomRight));
+        assert_eq!(desktop_resize_hit(800, ch - 5, cw, ch), Some(ResizeEdge::Bottom));
+        assert_eq!(desktop_resize_hit(800, 500, cw, ch), None);
+    }
+
+    #[test]
+    fn wheel_accumulator_emits_one_notch_per_120() {
+        let mut acc = 0;
+        assert_eq!(accumulate_wheel(&mut acc, 120), 1);
+        assert_eq!(acc, 0);
+        // Precision touchpad: 8 x 15 = one notch
+        let mut total = 0;
+        for _ in 0..8 {
+            total += accumulate_wheel(&mut acc, 15);
+        }
+        assert_eq!(total, 1);
+        assert_eq!(acc, 0);
+        assert_eq!(accumulate_wheel(&mut acc, 60), 0);
+        // Reversing direction drops the opposite remainder
+        assert_eq!(accumulate_wheel(&mut acc, -100), 0);
+        assert_eq!(acc, -100);
+        assert_eq!(accumulate_wheel(&mut acc, -20), -1);
+        assert_eq!(accumulate_wheel(&mut acc, -360), -3);
+        assert_eq!(acc, 0);
+    }
+
+    #[test]
+    fn unicode_chars_map_to_x11_keysyms() {
+        assert_eq!(unicode_to_keysym('a' as u32), Some(0x61));
+        assert_eq!(unicode_to_keysym('@' as u32), Some(0x40));
+        assert_eq!(unicode_to_keysym(0xE9), Some(0xE9)); // e acute, Latin-1
+        assert_eq!(unicode_to_keysym(0x20AC), Some(0x0100_20AC)); // euro sign
+        assert_eq!(unicode_to_keysym(0x0D), None);
+        assert_eq!(unicode_to_keysym(0x7F), None);
+        assert_eq!(unicode_to_keysym(0x85), None);
+        assert_eq!(unicode_to_keysym(0xD83D), None);
+
+        // U+1F600 arrives as the surrogate pair D83D DE00
+        let mut pending = None;
+        assert_eq!(feed_utf16_unit(&mut pending, 0xD83D), None);
+        let cp = feed_utf16_unit(&mut pending, 0xDE00);
+        assert_eq!(cp, Some(0x1F600));
+        assert_eq!(unicode_to_keysym(cp.unwrap()), Some(0x0101_F600));
+        assert_eq!(pending, None);
+        // Lone low surrogate is dropped; BMP chars pass straight through
+        assert_eq!(feed_utf16_unit(&mut pending, 0xDE00), None);
+        assert_eq!(feed_utf16_unit(&mut pending, 0x00FC), Some(0xFC));
+        // A dangling high surrogate is discarded by the next BMP char
+        assert_eq!(feed_utf16_unit(&mut pending, 0xD83D), None);
+        assert_eq!(feed_utf16_unit(&mut pending, 'x' as u32), Some('x' as u32));
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn altgr_synthetic_ctrl_detection() {
+        // LCtrl (not extended) followed by extended VK_MENU with the same timestamp
+        assert!(is_altgr_synthetic_ctrl(0x11, false, 1000, Some((0x12, true, 1000))));
+        // Real LCtrl followed later by RAlt
+        assert!(!is_altgr_synthetic_ctrl(0x11, false, 1000, Some((0x12, true, 1040))));
+        // LCtrl followed by left Alt
+        assert!(!is_altgr_synthetic_ctrl(0x11, false, 1000, Some((0x12, false, 1000))));
+        // Right Ctrl is never synthetic
+        assert!(!is_altgr_synthetic_ctrl(0x11, true, 1000, Some((0x12, true, 1000))));
+        assert!(!is_altgr_synthetic_ctrl(0x11, false, 1000, None));
+        assert!(!is_altgr_synthetic_ctrl(0x41, false, 1000, Some((0x12, true, 1000))));
+    }
+
+    #[test]
+    fn rfb_security_requires_none() {
+        assert_eq!(choose_rfb_security(&[2, 1]), Ok(1));
+        let err = choose_rfb_security(&[2]).unwrap_err();
+        assert!(err.contains("password"));
+        assert!(choose_rfb_security(&[19]).is_err());
+    }
+
+    #[test]
+    fn rfb_discard_and_reason_do_not_overallocate() {
+        let data = vec![7u8; 100];
+        let mut cur = std::io::Cursor::new(&data);
+        discard_exact(&mut cur, 60).unwrap();
+        assert_eq!(cur.position(), 60);
+        assert!(discard_exact(&mut cur, 41).is_err());
+
+        let mut msg = (5u32).to_be_bytes().to_vec();
+        msg.extend_from_slice(b"nope!");
+        assert_eq!(read_rfb_reason(&mut std::io::Cursor::new(msg)), "nope!");
+        // Claimed 4 GiB reason with a short stream: no huge allocation, no panic
+        let bogus = u32::MAX.to_be_bytes().to_vec();
+        assert_eq!(read_rfb_reason(&mut std::io::Cursor::new(bogus)), "no reason given");
+    }
+
+    #[test]
+    fn dims_pack_roundtrip() {
+        assert_eq!(unpack_dims(pack_dims(3840, 2160)), (3840, 2160));
+    }
+    fn menubar_fb(w: u32, h: u32) -> Vec<u8> {
+        // Flat light-grey menu bar over a darker desktop.
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let v = if (y as i32) < DESKTOP_MENUBAR_SRC_H { 230 } else { 40 };
+                px[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        px
+    }
+
+    fn draw_glyph(px: &mut [u8], w: u32, x0: u32, x1: u32) {
+        for y in 6..16u32 {
+            for x in x0..x1 {
+                let off = ((y * w + x) * 4) as usize;
+                px[off..off + 3].copy_from_slice(&[20, 20, 20]);
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_menubar_empty_only_away_from_menu_titles() {
+        let (w, h) = (400u32, 120u32);
+        let mut px = menubar_fb(w, h);
+        // "File" menu title at x 40..70, a status icon at x 360..372
+        draw_glyph(&mut px, w, 40, 70);
+        draw_glyph(&mut px, w, 360, 372);
+        // Empty middle of the bar is a drag area at any height within the bar.
+        assert!(desktop_menubar_is_empty(&px, w, h, 200, 2));
+        assert!(desktop_menubar_is_empty(&px, w, h, 200, 12));
+        // On a title, or within the padding around it, macOS must get the click.
+        assert!(!desktop_menubar_is_empty(&px, w, h, 55, 12));
+        assert!(!desktop_menubar_is_empty(&px, w, h, 70 + DESKTOP_MENUBAR_HALF_W - 1, 3));
+        assert!(desktop_menubar_is_empty(&px, w, h, 70 + DESKTOP_MENUBAR_HALF_W + 2, 3));
+        assert!(!desktop_menubar_is_empty(&px, w, h, 366, 12));
+        // Below the menu bar is never a caption.
+        assert!(!desktop_menubar_is_empty(&px, w, h, 200, DESKTOP_MENUBAR_SRC_H));
+        assert!(!desktop_menubar_is_empty(&px, w, h, 200, 80));
+        // Out of range / short buffers are rejected.
+        assert!(!desktop_menubar_is_empty(&px, w, h, -1, 5));
+        assert!(!desktop_menubar_is_empty(&px, w, h, w as i32, 5));
+        assert!(!desktop_menubar_is_empty(&px[..100], w, h, 200, 5));
+    }
+
+    #[test]
+    fn desktop_menubar_tolerates_smooth_gradients() {
+        let (w, h) = (300u32, 60u32);
+        let mut px = menubar_fb(w, h);
+        // Translucent bar over a horizontal wallpaper gradient: 1 level per 2 pixels.
+        for y in 0..DESKTOP_MENUBAR_SRC_H as u32 {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let v = (100 + x / 2) as u8;
+                px[off..off + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        assert!(desktop_menubar_is_empty(&px, w, h, 150, 10));
+    }
+
+    #[test]
+    fn syschar_types_option_characters_but_not_control_or_cmd_chords() {
+        // Alt+e / Alt+Shift+A: typed while Option is held in macOS.
+        assert!(syschar_should_type('e' as u32, false, false));
+        assert!(syschar_should_type('A' as u32, false, false));
+        assert!(syschar_should_type(' ' as u32, false, false));
+        // Ctrl+Alt+letter is already a Cmd chord from WM_SYSKEYDOWN.
+        assert!(!syschar_should_type('e' as u32, false, true));
+        // AltGr composed characters (AltGr is synthetic LCtrl + RAlt) are typed as-is.
+        assert!(syschar_should_type('@' as u32, true, true));
+        assert!(syschar_should_type(0x20AC, true, false));
+        // Control characters are sent as keys from WM_SYSKEYDOWN instead.
+        assert!(!syschar_should_type(0x08, false, false));
+        assert!(!syschar_should_type(0x0D, false, false));
+        assert!(!syschar_should_type(0x7F, false, false));
+    }
+
+    #[test]
+    fn lock_within_waits_for_brief_holders_and_gives_up_on_long_ones() {
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::time::{Duration, Instant};
+
+        let m = Arc::new(Mutex::new(5u32));
+        assert_eq!(*lock_within(&m, Duration::from_millis(1)).unwrap(), 5);
+
+        // A brief holder (like the RFB reader copying a rect) is waited out.
+        let barrier = Arc::new(Barrier::new(2));
+        let (m2, b2) = (Arc::clone(&m), Arc::clone(&barrier));
+        let t = std::thread::spawn(move || {
+            let mut g = m2.lock().unwrap();
+            b2.wait();
+            std::thread::sleep(Duration::from_millis(20));
+            *g = 6;
+        });
+        barrier.wait();
+        let g = lock_within(&m, Duration::from_secs(5)).expect("brief holder waited out");
+        assert_eq!(*g, 6);
+        drop(g);
+        t.join().unwrap();
+
+        // A long holder makes it return None after roughly the budget, never blocking.
+        let barrier = Arc::new(Barrier::new(2));
+        let (m3, b3) = (Arc::clone(&m), Arc::clone(&barrier));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let t = std::thread::spawn(move || {
+            let _g = m3.lock().unwrap();
+            b3.wait();
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+        });
+        barrier.wait();
+        let start = Instant::now();
+        assert!(lock_within(&m, Duration::from_millis(15)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        done_tx.send(()).unwrap();
+        t.join().unwrap();
+
+        // Poisoned locks are still usable.
+        let m4 = Arc::clone(&m);
+        let _ = std::thread::spawn(move || {
+            let _g = m4.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(lock_within(&m, Duration::from_millis(1)).is_some());
     }
 }

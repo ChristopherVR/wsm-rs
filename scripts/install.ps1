@@ -7,40 +7,64 @@ param(
     [string]$Repo = "ChristopherVR/wsm-rs",
     [string]$Version = "latest",
     [string]$InstallDir = "$env:LOCALAPPDATA\wsm-rs\bin",
-    [switch]$Full
+    [switch]$Full,
+    # Override the download location (mirrors, testing). Defaults to the GitHub release.
+    [string]$BaseUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "Installing Orchard (wsm-rs) to $InstallDir..." -ForegroundColor Cyan
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-
-$baseUrl = if ($Version -eq "latest") {
+$baseUrl = if ($BaseUrl) {
+    $BaseUrl.TrimEnd("/")
+} elseif ($Version -eq "latest") {
     "https://github.com/$Repo/releases/latest/download"
 } else {
     "https://github.com/$Repo/releases/download/$Version"
 }
 
+# Fetch the published checksums first: this also tells us whether a release exists at all.
+$sums = @{}
+try {
+    $sumText = (Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -UseBasicParsing).Content
+    if ($sumText -is [byte[]]) { $sumText = [Text.Encoding]::UTF8.GetString($sumText) }
+    foreach ($line in ($sumText -split "`n")) {
+        $parts = $line.Trim() -split "\s+", 2
+        if ($parts.Count -eq 2) { $sums[$parts[1].TrimStart("*")] = $parts[0].ToLowerInvariant() }
+    }
+} catch {
+    # `throw`, not `exit`: under `irm | iex` an exit would close the user's PowerShell window.
+    throw "No Orchard release '$Version' is published for $Repo yet. Build from source instead: cargo install --path crates/wsm-cli"
+}
+
+function Get-VerifiedAsset([string]$Name, [string]$Destination) {
+    if (-not $sums.ContainsKey($Name)) { throw "SHA256SUMS.txt has no entry for $Name" }
+    $tmp = Join-Path $env:TEMP ("wsm-dl-" + [Guid]::NewGuid().ToString("N"))
+    try {
+        Write-Host "Downloading $Name..."
+        Invoke-WebRequest -Uri "$baseUrl/$Name" -OutFile $tmp -UseBasicParsing
+        $actual = (Get-FileHash -Algorithm SHA256 -Path $tmp).Hash.ToLowerInvariant()
+        if ($actual -ne $sums[$Name]) {
+            throw "Checksum mismatch for $Name (expected $($sums[$Name]), got $actual). Aborting."
+        }
+        Move-Item -Force -Path $tmp -Destination $Destination
+    } finally {
+        Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host "Installing Orchard (wsm-rs) to $InstallDir..." -ForegroundColor Cyan
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
 if ($Full) {
-    $zipUrl = "$baseUrl/orchard-wsm-windows-x86_64-full.zip"
     $tmpZip = Join-Path $env:TEMP "orchard-wsm-windows-x86_64-full.zip"
-    Write-Host "Downloading all-in-one bundle (wsm + QEMU + OVMF) from $zipUrl..."
-    Invoke-WebRequest -Uri $zipUrl -OutFile $tmpZip -UseBasicParsing
+    Get-VerifiedAsset "orchard-wsm-windows-x86_64-full.zip" $tmpZip
     Expand-Archive -Path $tmpZip -DestinationPath $InstallDir -Force
     Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
 } else {
-    $wsmUrl = "$baseUrl/wsm-windows-x86_64.exe"
-    $wsmDst = Join-Path $InstallDir "wsm.exe"
-    Write-Host "Downloading wsm.exe from $wsmUrl..."
-    Invoke-WebRequest -Uri $wsmUrl -OutFile $wsmDst -UseBasicParsing
-
-    # Also fetch wsmd.exe if published with this release (optional; `wsm` also auto-starts `wsm daemon`)
-    try {
-        $wsmdUrl = "$baseUrl/wsmd-windows-x86_64.exe"
-        $wsmdDst = Join-Path $InstallDir "wsmd.exe"
-        Invoke-WebRequest -Uri $wsmdUrl -OutFile $wsmdDst -UseBasicParsing
-    } catch {
-        # Standalone wsm.exe includes the built-in daemon (`wsm daemon`)
+    Get-VerifiedAsset "wsm-windows-x86_64.exe" (Join-Path $InstallDir "wsm.exe")
+    # wsmd.exe is optional: `wsm` also auto-starts the built-in daemon (`wsm daemon`).
+    if ($sums.ContainsKey("wsmd-windows-x86_64.exe")) {
+        Get-VerifiedAsset "wsmd-windows-x86_64.exe" (Join-Path $InstallDir "wsmd.exe")
     }
 }
 
@@ -72,5 +96,5 @@ Write-Host "Orchard (wsm-rs) installed successfully!" -ForegroundColor Green
 Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Cyan
 Write-Host "  1. Open a new terminal (or use this one) and run: wsm doctor"
-Write-Host "  2. Set up macOS:                                  wsm setup --macos sequoia --download"
+Write-Host "  2. Set up macOS:                                  wsm setup --download"
 Write-Host "  3. Start and launch an app:                       wsm start && wsm run safari"

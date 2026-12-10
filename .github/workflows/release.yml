@@ -36,15 +36,32 @@ jobs:
         shell: pwsh
         run: .\scripts\build-bundle.ps1
 
+      # Keep every uploaded file directly under dist/ so the release assets stay flat
+      # (installers download them by bare name and verify them against SHA256SUMS.txt).
+      - name: Stage installer next to binaries
+        shell: pwsh
+        run: Copy-Item scripts/install.ps1 dist/install.ps1
+
+      # GPL-2.0 3(a): ship the QEMU source matching the bundled binaries.
+      - name: Fetch corresponding QEMU source
+        shell: pwsh
+        run: |
+          $line = Get-Content dist/orchard-wsm-windows-x86_64-full/runtime/licenses/QEMU-VERSION.txt -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $line) { $line = (& "C:\Program Files\qemu\qemu-system-x86_64.exe" --version | Select-Object -First 1) }
+          if ($line -notmatch 'version (\d+\.\d+\.\d+)') { throw "cannot parse QEMU version from: $line" }
+          Invoke-WebRequest "https://download.qemu.org/qemu-$($Matches[1]).tar.xz" -OutFile dist/qemu-source-windows.tar.xz
+
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-release
+          if-no-files-found: error
           path: |
             dist/orchard-wsm-windows-x86_64-full.zip
             dist/wsm-windows-x86_64.exe
             dist/wsmd-windows-x86_64.exe
-            scripts/install.ps1
+            dist/install.ps1
+            dist/qemu-source-windows.tar.xz
 
   build-linux-bundle:
     name: Build Linux Release (wsm + wsmd + QEMU + OVMF)
@@ -61,20 +78,36 @@ jobs:
       - name: Install QEMU x86_64 & OVMF for bundling
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev \
+            libxi-dev libx11-xcb-dev libxcb1-dev
 
       - name: Build all-in-one Linux release bundle
         run: bash ./scripts/build-bundle.sh
+
+      - name: Stage installer next to binaries
+        run: cp scripts/install.sh dist/install.sh
+
+      # GPL-2.0 3(a): ship the exact source packages of the bundled QEMU and OVMF.
+      - name: Fetch corresponding QEMU and OVMF source
+        run: |
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update
+          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          apt-get source --download-only qemu edk2
+          tar -cf "$GITHUB_WORKSPACE/dist/qemu-ovmf-source-linux.tar" .
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: linux-release
+          if-no-files-found: error
           path: |
             dist/orchard-wsm-linux-x86_64-full.tar.gz
             dist/wsm-linux-x86_64
             dist/wsmd-linux-x86_64
-            scripts/install.sh
+            dist/install.sh
+            dist/qemu-ovmf-source-linux.tar
 
   publish-release:
     name: Publish GitHub Release
@@ -90,7 +123,9 @@ jobs:
       - name: Generate SHA-256 checksums
         run: |
           cd artifacts
-          sha256sum * > SHA256SUMS.txt
+          ls -la
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -105,6 +140,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Image references must be lowercase; the repository owner (ChristopherVR) is not.
+      - name: Compute image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/orchard-wsm" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         if: startsWith(github.ref, 'refs/tags/v')
@@ -117,5 +156,5 @@ jobs:
           context: .
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
           tags: |
-            ghcr.io/${{ github.repository_owner }}/orchard-wsm:latest
-            ghcr.io/${{ github.repository_owner }}/orchard-wsm:${{ github.ref_name }}
+            ${{ steps.image.outputs.name }}:latest
+            ${{ steps.image.outputs.name }}:${{ github.ref_name }}

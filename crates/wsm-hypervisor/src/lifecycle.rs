@@ -41,6 +41,9 @@ pub struct VmStatusReport {
     pub memory_mb: u64,
     pub uptime_secs: u64,
     pub pid: Option<u32>,
+    /// Why the VM last stopped unexpectedly (QEMU crashed or exited on its own), if it did.
+    #[serde(default)]
+    pub last_exit: Option<String>,
 }
 
 struct InnerState {
@@ -49,13 +52,49 @@ struct InnerState {
     started_at: Option<Instant>,
     child: Option<Child>,
     last_command: Option<QemuCommandSpec>,
+    last_exit: Option<String>,
 }
+
+impl InnerState {
+    /// Notice a QEMU process that exited on its own (crash, guest shutdown, bad arguments) and
+    /// move to `Stopped`/`Error` instead of reporting a VM that no longer exists as running.
+    fn reap_exited_child(&mut self) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        let Ok(Some(status)) = child.try_wait() else {
+            return;
+        };
+        self.child = None;
+        self.started_at = None;
+        if self.state == VmState::Stopping {
+            self.state = VmState::Stopped;
+            return;
+        }
+        if status.success() {
+            self.state = VmState::Stopped;
+            self.last_exit = Some("QEMU exited (guest shut down)".into());
+        } else {
+            self.state = VmState::Error;
+            self.last_exit = Some(format!(
+                "QEMU exited unexpectedly ({status}); see the QEMU log in the data dir"
+            ));
+        }
+        warn!(?status, "QEMU process exited");
+    }
+}
+
+/// How long `stop` waits for macOS to power off after an ACPI shutdown request.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Thread-safe VM lifecycle manager orchestrating QEMU (WHPX/KVM) or the in-process simulator.
 pub struct VmLifecycleManager {
     config: WsmConfig,
     caps: HostCapabilities,
     inner: Arc<RwLock<InnerState>>,
+    /// Serializes start/stop so two concurrent `start` calls can never spawn two QEMUs (the
+    /// second `Child` would replace the first and `kill_on_drop` would kill the working VM).
+    transition: tokio::sync::Mutex<()>,
 }
 
 impl VmLifecycleManager {
@@ -86,7 +125,9 @@ impl VmLifecycleManager {
                 started_at: None,
                 child: None,
                 last_command: None,
+                last_exit: None,
             })),
+            transition: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -95,7 +136,8 @@ impl VmLifecycleManager {
     }
 
     pub fn status(&self) -> VmStatusReport {
-        let guard = self.inner.read();
+        let mut guard = self.inner.write();
+        guard.reap_exited_child();
         let uptime_secs = guard
             .started_at
             .map(|t| t.elapsed().as_secs())
@@ -109,6 +151,7 @@ impl VmLifecycleManager {
             memory_mb: self.config.vm.memory_mb,
             uptime_secs,
             pid,
+            last_exit: guard.last_exit.clone(),
         }
     }
 
@@ -117,9 +160,11 @@ impl VmLifecycleManager {
     }
 
     pub async fn start_with_display(&self, gui: bool) -> Result<()> {
+        let _transition = self.transition.lock().await;
         let mut resume_paused = false;
         let backend = {
             let mut guard = self.inner.write();
+            guard.reap_exited_child();
             if guard.state == VmState::Paused {
                 let exited = guard
                     .child
@@ -146,12 +191,13 @@ impl VmLifecycleManager {
             }
             if !resume_paused {
                 guard.state = VmState::Starting;
+                guard.last_exit = None;
             }
             guard.backend
         };
 
         if resume_paused {
-            return self.resume().await;
+            return self.resume_locked().await;
         }
 
         if backend == VmBackendKind::InProcessSimulator {
@@ -162,6 +208,8 @@ impl VmLifecycleManager {
             return Ok(());
         }
 
+        // macOS will not boot without the user's Apple SMC key; say so instead of hanging.
+        wsm_core::smc_key::load_apple_smc_key().map_err(|e| anyhow::anyhow!("{e}"))?;
         let spec = build_macos_qemu_command_with_display(
             &self.config,
             self.caps.os,
@@ -170,14 +218,16 @@ impl VmLifecycleManager {
         );
 
         let child = if backend == VmBackendKind::QemuWslKvm {
-            // Enable kvm.ignore_msrs=1 and grant /dev/kvm access so normal WSL user can run QEMU + WSLg GUI
+            // Enable kvm.ignore_msrs=1 (macOS reads MSRs KVM does not emulate) and, only if the
+            // default WSL user cannot open /dev/kvm yet, grant it access. Never kill other QEMUs:
+            // this daemon only manages the VM it started.
             let _ = Command::new("wsl")
                 .args([
                     "-u",
                     "root",
                     "bash",
                     "-c",
-                    "echo 1 > /sys/module/kvm/parameters/ignore_msrs; chmod 666 /dev/kvm; pkill -9 qemu-system-x86_64 2>/dev/null || true",
+                    "echo 1 > /sys/module/kvm/parameters/ignore_msrs; [ -w /dev/kvm ] || chmod 666 /dev/kvm",
                 ])
                 .status()
                 .await;
@@ -194,15 +244,18 @@ impl VmLifecycleManager {
             ];
             wsl_args.extend(spec.args.clone());
             info!(gui, "spawning QEMU macOS guest via WSL2 hardware KVM (/dev/kvm + WSLg)");
-            Command::new("wsl")
-                .args(&wsl_args)
-                .kill_on_drop(true)
-                .spawn()
-                .context("failed to spawn QEMU inside WSL2 KVM")?
+            match Command::new("wsl").args(&wsl_args).kill_on_drop(true).spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    self.inner.write().state = VmState::Error;
+                    return Err(e).context("failed to spawn QEMU inside WSL2 KVM");
+                }
+            }
         } else {
             if !spec.binary.exists() && self.caps.qemu_path.is_none() {
                 let mut guard = self.inner.write();
                 guard.state = VmState::Error;
+                guard.last_exit = Some("QEMU binary not found".into());
                 bail!(
                     "QEMU binary '{}' not found. Install QEMU or use the all-in-one bundle.",
                     spec.binary.display()
@@ -231,8 +284,14 @@ impl VmLifecycleManager {
                 }
             }
             info!(binary = %binary.display(), gui, log = %log_path.display(), "spawning native QEMU macOS guest");
-            cmd.spawn()
-                .with_context(|| format!("failed to spawn QEMU binary {}", binary.display()))?
+            match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    self.inner.write().state = VmState::Error;
+                    return Err(e)
+                        .with_context(|| format!("failed to spawn QEMU binary {}", binary.display()));
+                }
+            }
         };
 
         let mut guard = self.inner.write();
@@ -254,28 +313,50 @@ impl VmLifecycleManager {
         Ok(())
     }
 
+    /// Pause the VM's vCPUs. Fails (and leaves the state untouched) if QEMU cannot be reached,
+    /// instead of reporting a pause that did not happen.
     pub async fn pause(&self) -> Result<()> {
-        let backend = self.inner.read().backend;
-        if backend != VmBackendKind::InProcessSimulator {
-            if let Ok(mut qmp) = QmpClient::connect(&self.config.daemon.qmp_addr).await {
-                qmp.pause_vm().await?;
-                let _ = qmp.set_balloon_mb(self.config.vm.balloon_min_mb).await;
-            } else {
-                warn!("QMP unavailable during pause; updating local state only");
+        let _transition = self.transition.lock().await;
+        let backend = {
+            let mut guard = self.inner.write();
+            guard.reap_exited_child();
+            if guard.state != VmState::Running {
+                bail!("cannot pause: VM is {:?}", guard.state);
             }
+            guard.backend
+        };
+        if backend != VmBackendKind::InProcessSimulator {
+            let mut qmp = QmpClient::connect(&self.config.daemon.qmp_addr)
+                .await
+                .context("QEMU control socket (QMP) is unreachable; VM not paused")?;
+            qmp.pause_vm().await.context("QMP stop failed")?;
         }
         self.inner.write().state = VmState::Paused;
-        info!(vm = %self.config.vm.name, "VM paused for idle power savings");
+        info!(vm = %self.config.vm.name, "VM paused");
         Ok(())
     }
 
     pub async fn resume(&self) -> Result<()> {
-        let backend = self.inner.read().backend;
-        if backend != VmBackendKind::InProcessSimulator {
-            if let Ok(mut qmp) = QmpClient::connect(&self.config.daemon.qmp_addr).await {
-                let _ = qmp.set_balloon_mb(self.config.vm.memory_mb).await;
-                qmp.resume_vm().await?;
+        let _transition = self.transition.lock().await;
+        self.resume_locked().await
+    }
+
+    async fn resume_locked(&self) -> Result<()> {
+        let backend = {
+            let mut guard = self.inner.write();
+            guard.reap_exited_child();
+            match guard.state {
+                VmState::Paused => {}
+                VmState::Running => return Ok(()),
+                other => bail!("cannot resume: VM is {other:?}"),
             }
+            guard.backend
+        };
+        if backend != VmBackendKind::InProcessSimulator {
+            let mut qmp = QmpClient::connect(&self.config.daemon.qmp_addr)
+                .await
+                .context("QEMU control socket (QMP) is unreachable; VM not resumed")?;
+            qmp.resume_vm().await.context("QMP cont failed")?;
         }
         self.inner.write().state = VmState::Running;
         info!(vm = %self.config.vm.name, "VM resumed");
@@ -283,8 +364,10 @@ impl VmLifecycleManager {
     }
 
     pub async fn stop(&self, force: bool) -> Result<()> {
+        let _transition = self.transition.lock().await;
         let backend = {
             let mut guard = self.inner.write();
+            guard.reap_exited_child();
             if guard.state == VmState::Stopped {
                 return Ok(());
             }
@@ -293,17 +376,29 @@ impl VmLifecycleManager {
         };
 
         if backend != VmBackendKind::InProcessSimulator {
+            let mut graceful = false;
             if let Ok(mut qmp) = QmpClient::connect(&self.config.daemon.qmp_addr).await {
                 if force {
                     let _ = qmp.quit().await;
                 } else {
-                    let _ = qmp.system_powerdown().await;
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    graceful = qmp.system_powerdown().await.is_ok();
                 }
             }
             let child = self.inner.write().child.take();
             if let Some(mut c) = child {
-                let _ = c.kill().await;
+                // Give macOS time to flush APFS and power off on its own: killing QEMU right after
+                // the ACPI request risks corrupting the writeback-cached disk image.
+                let exited = graceful
+                    && matches!(
+                        tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, c.wait()).await,
+                        Ok(Ok(_))
+                    );
+                if !exited {
+                    if graceful {
+                        warn!(vm = %self.config.vm.name, "macOS did not power off in time; killing QEMU");
+                    }
+                    let _ = c.kill().await;
+                }
             }
         }
 
@@ -312,5 +407,78 @@ impl VmLifecycleManager {
         guard.started_at = None;
         info!(vm = %self.config.vm.name, "VM stopped");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wsm_core::detect_host_capabilities;
+
+    fn simulator() -> Arc<VmLifecycleManager> {
+        Arc::new(VmLifecycleManager::new(
+            WsmConfig::default(),
+            detect_host_capabilities(),
+            true,
+        ))
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_leave_exactly_one_running_vm() {
+        let vm = simulator();
+        let a = tokio::spawn({
+            let vm = Arc::clone(&vm);
+            async move { vm.start().await }
+        });
+        let b = tokio::spawn({
+            let vm = Arc::clone(&vm);
+            async move { vm.start().await }
+        });
+        a.await.unwrap().unwrap();
+        b.await.unwrap().unwrap();
+        assert_eq!(vm.status().state, VmState::Running);
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_report_real_state_transitions() {
+        let vm = simulator();
+        assert!(vm.pause().await.is_err(), "pausing a stopped VM must fail");
+        assert!(vm.resume().await.is_err(), "resuming a stopped VM must fail");
+        vm.start().await.unwrap();
+        vm.resume().await.unwrap(); // already running: no-op
+        vm.pause().await.unwrap();
+        assert_eq!(vm.status().state, VmState::Paused);
+        vm.start().await.unwrap(); // start on a paused VM resumes it
+        assert_eq!(vm.status().state, VmState::Running);
+        vm.stop(false).await.unwrap();
+        assert_eq!(vm.status().state, VmState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn crashed_qemu_is_reported_instead_of_running() {
+        let vm = simulator();
+        let child = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit 3"]).spawn().unwrap()
+        } else {
+            Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap()
+        };
+        {
+            let mut g = vm.inner.write();
+            g.child = Some(child);
+            g.state = VmState::Running;
+            g.started_at = Some(Instant::now());
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = vm.status();
+            if st.state != VmState::Running {
+                assert_eq!(st.state, VmState::Error);
+                assert!(st.last_exit.unwrap().contains("unexpectedly"));
+                assert!(st.pid.is_none());
+                break;
+            }
+            assert!(Instant::now() < deadline, "exit was never noticed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

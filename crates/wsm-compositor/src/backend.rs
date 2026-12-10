@@ -426,6 +426,13 @@ pub struct LinuxWaylandX11Compositor {
 }
 
 #[cfg(target_os = "linux")]
+impl Default for LinuxWaylandX11Compositor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl LinuxWaylandX11Compositor {
     pub fn new() -> Self {
         let display_protocol = if std::env::var_os("WAYLAND_DISPLAY").is_some() {

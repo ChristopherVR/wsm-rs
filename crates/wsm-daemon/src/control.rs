@@ -11,15 +11,28 @@ use wsm_proto::MacAppInfo;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DaemonRequest {
     Status,
-    StartVm { #[serde(default)] gui: bool },
-    StopVm { force: bool },
+    StartVm {
+        #[serde(default)]
+        gui: bool,
+    },
+    StopVm {
+        force: bool,
+    },
     PauseVm,
     ResumeVm,
     ListApps,
     ListWindows,
-    LaunchApp { target: String, args: Vec<String> },
-    InstallPackage { host_path: String },
-    ExecCommand { command: String, args: Vec<String> },
+    LaunchApp {
+        target: String,
+        args: Vec<String>,
+    },
+    InstallPackage {
+        host_path: String,
+    },
+    ExecCommand {
+        command: String,
+        args: Vec<String>,
+    },
     Telemetry,
     VgpuStats,
     /// Lightweight keepalive sent by active viewer windows so idle auto-pause never freezes
@@ -29,13 +42,24 @@ pub enum DaemonRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DaemonResponse {
-    Ok { message: String },
-    Error { message: String },
+    Ok {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
     Status(VmStatusReport),
     Apps(Vec<MacAppInfo>),
     Windows(Vec<WindowSummary>),
-    Launched { pid: Option<u32>, message: String },
-    ExecOutput { exit_code: i32, stdout: String, stderr: String },
+    Launched {
+        pid: Option<u32>,
+        message: String,
+    },
+    ExecOutput {
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+    },
     Telemetry(TelemetrySnapshot),
     Vgpu(VgpuStats),
 }

@@ -5,16 +5,21 @@ mod mcp;
 #[cfg(target_os = "windows")]
 mod ole_drag;
 mod parity;
+#[cfg(any(target_os = "linux", test))]
+mod rfb;
 mod shell;
 mod viewer;
+#[cfg(target_os = "linux")]
+mod viewer_linux;
 mod webdriver;
+mod wsl;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::Result;
 use bytes::BytesMut;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use wsm_core::{WsmConfig, default_config_path, detect_host_capabilities};
 use wsm_daemon::{DaemonRequest, DaemonResponse, WsmDaemon, send_daemon_request};
@@ -32,15 +37,29 @@ use wsm_proto::{
 #[command(
     name = "wsm",
     version,
-    about = "Orchard (wsm-rs) - High-performance, multi-threaded macOS Subsystem for Windows & Linux"
+    about = "Orchard (wsm-rs) - macOS Subsystem for Windows and Linux"
 )]
 struct Cli {
     /// Optional path to wsm.toml config file.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
+    /// macOS instance to use (WSL's `-d <distro>`; default: see `wsm --list`).
+    #[arg(long, global = true, value_name = "NAME")]
+    instance: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum AgentCommands {
+    /// Compile and (re)start the orchard-agent bundled with this `wsm` inside macOS.
+    Install,
+    /// Show the agent's version and what is keeping macOS busy.
+    Status,
+    /// Print the orchard-agent source and installer paths for a manual first install.
+    Bootstrap,
 }
 
 #[derive(Subcommand, Debug)]
@@ -112,9 +131,9 @@ enum Commands {
     },
     /// Open the native macOS display window for an already-running macOS runtime.
     View {
-        /// VNC/RFB address of the running QEMU display.
-        #[arg(long, default_value = "127.0.0.1:5900")]
-        addr: String,
+        /// VNC/RFB address of the running QEMU display (default: `daemon.vnc_addr` from config).
+        #[arg(long)]
+        addr: Option<String>,
         /// Optional: wrap the display in a standard Windows 11 title bar instead of pure macOS chrome.
         #[arg(long, default_value_t = false)]
         win_frame: bool,
@@ -124,12 +143,16 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Pause the macOS VM (reclaims memory via VirtIO ballooning).
+    /// Pause the macOS VM (stops its vCPUs so it uses no host CPU while idle).
     Pause,
     /// Resume a paused macOS VM.
     Resume,
-    /// Show VM lifecycle status and live performance telemetry.
-    Status,
+    /// Show the macOS VM's state, resources and integration settings (like `wsl --status`).
+    Status {
+        /// Print the raw daemon status and telemetry as JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// List installed macOS apps and optionally sync Start Menu / .desktop shortcuts.
     Apps {
         #[arg(long, default_value_t = false)]
@@ -153,6 +176,9 @@ enum Commands {
     /// Open an interactive macOS zsh shell inline inside this terminal (use --gui to open Terminal.app).
     #[command(alias = "terminal", alias = "term")]
     Shell {
+        /// Start in this directory (host paths such as C:\src are translated to macOS paths).
+        #[arg(long)]
+        cd: Option<String>,
         /// Launch the graphical macOS Terminal.app window instead of replacing this terminal view.
         #[arg(long, default_value_t = false)]
         gui: bool,
@@ -178,9 +204,9 @@ enum Commands {
         /// Read password from stdin (one line, for scripts/pipelines).
         #[arg(long, default_value_t = false)]
         password_stdin: bool,
-        /// QEMU QMP address for sending login keystrokes.
-        #[arg(long, default_value = "127.0.0.1:47902")]
-        qmp_addr: String,
+        /// QEMU QMP address for sending login keystrokes (default: `daemon.qmp_addr` from config).
+        #[arg(long)]
+        qmp_addr: Option<String>,
         /// Maximum seconds to wait for macOS desktop unlock (orchard-agent online).
         #[arg(long, default_value_t = 30)]
         wait_secs: u64,
@@ -254,11 +280,66 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         fetch: bool,
     },
-    /// Execute a command inside the macOS guest.
+    /// Execute a command inside the macOS guest (also: `wsm <program> [args]`, `wsm -- ...`).
     Exec {
+        /// Run as this macOS user (via sudo; WSL's `-u`).
+        #[arg(long)]
+        user: Option<String>,
+        /// Working directory; host paths are translated (WSL's `--cd`).
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Seconds before the command is killed (default 7200).
+        #[arg(long, default_value_t = 7200)]
+        timeout: u64,
+        /// WSL-style invocation: start in the current host directory when it is shared.
+        #[arg(long, hide = true, default_value_t = false)]
+        wsl: bool,
         command: String,
-        #[arg(trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// List macOS instances (WSL's `--list`).
+    List {
+        #[arg(long, short = 'v')]
+        verbose: bool,
+        #[arg(long)]
+        running: bool,
+        #[arg(long, short = 'q')]
+        quiet: bool,
+        /// List the macOS releases that can be installed.
+        #[arg(long, short = 'o')]
+        online: bool,
+        #[arg(long, hide = true)]
+        all: bool,
+    },
+    /// Gracefully stop every running macOS instance (WSL's `--shutdown`).
+    Shutdown,
+    /// Export an instance to a .tar archive (or just its disk, if FILE ends in .qcow2).
+    Export { name: String, file: PathBuf },
+    /// Import an instance exported with `wsm --export` (or a .qcow2 disk).
+    Import {
+        name: String,
+        install_dir: PathBuf,
+        file: PathBuf,
+        /// Register a .qcow2 disk where it is instead of copying it.
+        #[arg(long)]
+        in_place: bool,
+    },
+    /// Delete an instance and its disk (WSL's `--unregister`).
+    Unregister {
+        name: String,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Make an instance the default (WSL's `--set-default`).
+    SetDefault { name: String },
+    /// Update orchard-agent inside macOS to the version that ships with this `wsm`.
+    Update,
+    /// Manage orchard-agent, the helper that runs inside macOS.
+    Agent {
+        #[command(subcommand)]
+        action: AgentCommands,
     },
     /// Translate paths between Windows/Linux host and macOS guest (wslpath-style).
     Path {
@@ -286,11 +367,16 @@ enum Commands {
     },
     /// Start a Playwright-MCP-compatible stdio MCP server driving real macOS Safari via safaridriver.
     Mcp {
-        /// WebDriver endpoint URL (defaults to http://127.0.0.1:4444 forwarded from macOS safaridriver).
-        #[arg(long, default_value = "http://127.0.0.1:4444")]
-        webdriver_url: String,
+        /// WebDriver endpoint URL (default: http://127.0.0.1:<daemon.webdriver_port>, forwarded to macOS safaridriver).
+        #[arg(long)]
+        webdriver_url: Option<String>,
+        /// Directory where screenshots, PDFs, and snapshots requested by the MCP client are saved.
+        /// Requested file names are confined to this directory (default: <temp>/wsm-mcp-output).
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
     },
-    /// Benchmark real downloaded macOS .dmg/.pkg/.app packages + Safari through the full subsystem.
+    /// Benchmark package inspection and the frame pipeline (real .dmg/.pkg/.app files are
+    /// inspected; launches and frames run on the in-process simulator, not real macOS).
     BenchApps {
         /// Directory containing .dmg, .pkg, or .app packages.
         #[arg(default_value = "bench-apps")]
@@ -343,6 +429,72 @@ enum GpuCommands {
     },
 }
 
+/// Translate a host directory (`C:\\src`, `/home/me/src`, `~`) to the macOS path it is shared
+/// at. Paths that are already macOS paths pass through unchanged.
+fn translate_host_dir(config: &WsmConfig, dir: &str) -> String {
+    if dir == "~" || dir.starts_with('/') && !cfg!(unix) {
+        return dir.to_string();
+    }
+    // Relative host paths are relative to the host's current folder, as in `wsl --cd`.
+    let absolute = std::path::Path::new(dir);
+    let dir = if absolute.is_relative() && !dir.starts_with('~') {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(absolute).to_string_lossy().into_owned(),
+            Err(_) => dir.to_string(),
+        }
+    } else {
+        dir.to_string()
+    };
+    let caps = detect_host_capabilities();
+    PathTranslator::new(caps.os, config.shared_folders.clone()).host_to_guest(&dir)
+}
+
+/// The `--instance` (`-d`) this invocation targets, for messages.
+static INSTANCE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Config file this invocation uses, so an auto-started daemon uses the same one.
+static CONFIG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps idle auto-pause away while a long-running guest command (shell, exec, install, ...)
+/// is in progress: sends a `Heartbeat` to wsmd every 15 s until dropped.
+struct HeartbeatGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HeartbeatGuard {
+    fn start(control_addr: &str) -> Self {
+        use std::io::Write as _;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let addr = control_addr.to_string();
+        std::thread::spawn(move || {
+            let mut ticks = 15u32;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if ticks >= 15 {
+                    ticks = 0;
+                    if let Ok(sock) = addr.parse()
+                        && let Ok(mut s) = std::net::TcpStream::connect_timeout(
+                            &sock,
+                            std::time::Duration::from_millis(400),
+                        )
+                    {
+                        let _ = s.write_all(b"\"Heartbeat\"\n");
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                ticks += 1;
+            }
+        });
+        Self { stop }
+    }
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 async fn send_or_autostart(config: &WsmConfig, req: &DaemonRequest) -> Result<DaemonResponse> {
     if let Ok(resp) = send_daemon_request(&config.daemon.control_addr, req).await {
         return Ok(resp);
@@ -351,8 +503,11 @@ async fn send_or_autostart(config: &WsmConfig, req: &DaemonRequest) -> Result<Da
     // Single-binary auto-start: spawn `wsm daemon` in the background automatically
     let self_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wsm"));
     let mut cmd = std::process::Command::new(&self_exe);
-    cmd.arg("daemon")
-        .stdin(std::process::Stdio::null())
+    cmd.arg("daemon");
+    if let Some(path) = CONFIG_PATH.get() {
+        cmd.arg("--config").arg(path);
+    }
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let _ = cmd.spawn();
@@ -370,8 +525,14 @@ async fn send_or_autostart(config: &WsmConfig, req: &DaemonRequest) -> Result<Da
 
 /// Ensure the macOS VM is running (auto-resuming if paused or starting if stopped), wait for
 /// `orchard-agent` to come online past boot/login/standby, and wake the macOS display.
+/// Make sure macOS is running and orchard-agent answers, starting or resuming the VM if
+/// needed. Returns false if the agent is still unreachable after waiting.
 async fn ensure_guest_ready(config: &WsmConfig) -> bool {
     let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+    // Fast path: the agent answers, so the VM is running (whoever started it).
+    if agent.ping() {
+        return true;
+    }
 
     if let Ok(DaemonResponse::Status(st)) =
         send_or_autostart(config, &DaemonRequest::Status).await
@@ -383,41 +544,88 @@ async fn ensure_guest_ready(config: &WsmConfig) -> bool {
             }
             wsm_hypervisor::VmState::Stopped | wsm_hypervisor::VmState::Error => {
                 eprintln!("Starting macOS subsystem...");
-                let _ = send_or_autostart(config, &DaemonRequest::StartVm { gui: false }).await;
+                if let Ok(DaemonResponse::Error { message }) =
+                    send_or_autostart(config, &DaemonRequest::StartVm { gui: false }).await
+                {
+                    eprintln!("wsm: could not start macOS: {message}");
+                    return false;
+                }
             }
             _ => {}
         }
     }
 
-    if !agent.ping() {
-        eprintln!("Waiting for macOS session to finish booting (avoiding standby/boot screen)...");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        while std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-            if agent.ping() {
-                break;
-            }
+    if agent.ping() {
+        return true;
+    }
+    eprintln!("Waiting for macOS to finish booting and sign in...");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        if agent.ping() {
+            return true;
         }
     }
+    false
+}
 
-    if agent.ping() {
-        // Wake macOS display out of any standby/sleep state before attaching the seamless window
-        let _ = agent.exec_command("caffeinate", &["-u".into(), "-t".into(), "2".into()]);
-        true
-    } else {
-        false
+/// [`ensure_guest_ready`] plus waking the macOS display from standby, for commands that show
+/// macOS windows.
+async fn ensure_guest_display_ready(config: &WsmConfig) -> bool {
+    if !ensure_guest_ready(config).await {
+        return false;
     }
+    let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+    let _ = agent.exec_argv(
+        "caffeinate",
+        &["-u".into(), "-t".into(), "1".into()],
+        std::time::Duration::from_secs(5),
+    );
+    true
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Logs go to stderr: stdout carries command output and, for `wsm mcp`, the JSON-RPC stream.
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("warn".parse()?))
+        .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
-    let cfg_path = cli.config.unwrap_or_else(default_config_path);
+    let subcommands: Vec<String> = Cli::command()
+        .get_subcommands()
+        .flat_map(|c| {
+            std::iter::once(c.get_name().to_string())
+                .chain(c.get_all_aliases().map(str::to_string))
+        })
+        .collect();
+    let cli = Cli::parse_from(wsl::translate_args(std::env::args_os().collect(), &subcommands));
+    let cfg_path = match cli.config {
+        Some(p) => p,
+        None => wsl::resolve_config_path(cli.instance.as_deref())?,
+    };
+    let _ = default_config_path;
     let config = WsmConfig::load_or_default(&cfg_path)?;
+    let _ = CONFIG_PATH.set(cfg_path.clone());
+    let _ = INSTANCE_NAME.set(cli.instance.clone().unwrap_or_else(wsl::default_instance));
+
+    // Commands that keep macOS busy for a while must hold off idle auto-pause.
+    let _heartbeat = matches!(
+        cli.command,
+        Commands::Run { .. }
+            | Commands::Shell { .. }
+            | Commands::Exec { .. }
+            | Commands::Install { .. }
+            | Commands::Trim { .. }
+            | Commands::SimTune
+            | Commands::UpgradeMacos { .. }
+            | Commands::Safari { .. }
+            | Commands::View { .. }
+            | Commands::Start { gui: true, .. }
+            | Commands::Autologin { .. }
+            | Commands::Compact
+    )
+    .then(|| HeartbeatGuard::start(&config.daemon.control_addr));
 
     match cli.command {
         Commands::Daemon {
@@ -466,31 +674,32 @@ async fn main() -> Result<()> {
             let resp = send_or_autostart(&config, &DaemonRequest::StartVm { gui }).await?;
             print_response(resp);
             if gui {
-                let _ = ensure_guest_ready(&config).await;
+                let _ = ensure_guest_display_ready(&config).await;
                 let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
                 let _ = agent.exec_command(
                     "osascript",
                     &["-e".into(), "tell application \"Finder\" to activate".into()],
                 );
-                println!("Opening borderless native macOS display window (127.0.0.1:5900)...");
+                println!("Opening borderless native macOS display window ({})...", config.daemon.vnc_addr);
                 viewer::run_native_vnc_viewer(
-                    "127.0.0.1:5900",
-                    "Orchard - macOS 15 Sequoia",
+                    &config.daemon.vnc_addr,
+                    "Orchard - macOS",
                     win_frame,
                 )?;
             }
             Ok(())
         }
         Commands::View { addr, win_frame } => {
+            let addr = addr.unwrap_or_else(|| config.daemon.vnc_addr.clone());
             if addr.starts_with("127.0.0.1:") || addr.starts_with("localhost:") {
-                let _ = ensure_guest_ready(&config).await;
+                let _ = ensure_guest_display_ready(&config).await;
                 let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
                 let _ = agent.exec_command(
                     "osascript",
                     &["-e".into(), "tell application \"Finder\" to activate".into()],
                 );
             }
-            viewer::run_native_vnc_viewer(&addr, "Orchard - macOS 15 Sequoia", win_frame)
+            viewer::run_native_vnc_viewer(&addr, "Orchard - macOS", win_frame)
         }
         Commands::Stop { force } => {
             let resp = send_daemon_request(&config.daemon.control_addr, &DaemonRequest::StopVm { force }).await?;
@@ -507,14 +716,67 @@ async fn main() -> Result<()> {
             print_response(resp);
             Ok(())
         }
-        Commands::Status => {
-            let status = send_daemon_request(&config.daemon.control_addr, &DaemonRequest::Status).await?;
-            print_response(status);
-            if let Ok(tel) =
-                send_daemon_request(&config.daemon.control_addr, &DaemonRequest::Telemetry).await
-            {
-                print_response(tel);
+        Commands::Status { json } => {
+            let Ok(status) =
+                send_daemon_request(&config.daemon.control_addr, &DaemonRequest::Status).await
+            else {
+                println!(
+                    "{} is not running (wsmd is not listening on {}). Start it with `wsm start`.",
+                    config.vm.name, config.daemon.control_addr
+                );
+                return Ok(());
+            };
+            if json {
+                print_response(status);
+                if let Ok(tel) =
+                    send_daemon_request(&config.daemon.control_addr, &DaemonRequest::Telemetry)
+                        .await
+                {
+                    print_response(tel);
+                }
+                return Ok(());
             }
+            let v = serde_json::to_value(&status).unwrap_or_default();
+            let st = v.get("Status").cloned().unwrap_or(v);
+            let field = |k: &str| st.get(k).cloned().unwrap_or(serde_json::Value::Null);
+            let state = field("state").as_str().unwrap_or("Unknown").to_string();
+            let instance = INSTANCE_NAME.get().map(String::as_str).unwrap_or(wsl::DEFAULT_INSTANCE);
+            println!("{instance}: {state}");
+            println!(
+                "  Backend: {}   CPUs: {}   Memory: {} GiB   Uptime: {}",
+                field("backend").as_str().unwrap_or("-"),
+                field("vcpus").as_u64().unwrap_or(0),
+                field("memory_mb").as_u64().unwrap_or(0) / 1024,
+                human_duration(field("uptime_secs").as_u64().unwrap_or(0))
+            );
+            if let Some(exit) = field("last_exit").as_str() {
+                println!("  Last exit: {exit}");
+            }
+            let on_off = |b: bool| if b { "on" } else { "off" };
+            println!(
+                "  Host drives: {} at /Volumes/Host   Interop: {}   Localhost forwarding: {}",
+                if config.automount.enabled { "mounted automatically" } else { "manual (`wsm mount-host`)" },
+                on_off(config.interop.enabled),
+                on_off(config.vm.localhost_forwarding)
+            );
+            let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+            match agent.version() {
+                Ok(v) => println!(
+                    "  orchard-agent: {} (protocol {})",
+                    v.get("version").and_then(serde_json::Value::as_str).unwrap_or("?"),
+                    v.get("protocol").and_then(serde_json::Value::as_u64).unwrap_or(0)
+                ),
+                Err(_) if state == "Running" => {
+                    println!("  orchard-agent: not answering yet (macOS booting or signed out)")
+                }
+                Err(_) => {}
+            }
+            println!(
+                "  Control: {}   VNC: {}   WebDriver: {}",
+                config.daemon.control_addr,
+                config.daemon.vnc_addr,
+                config.daemon.webdriver_url()
+            );
             Ok(())
         }
         Commands::Apps { sync_shortcuts } => {
@@ -529,6 +791,23 @@ async fn main() -> Result<()> {
                         "  - {:<24} {:<36} v{:<10} {}",
                         app.name, app.bundle_id, app.version, app.path
                     );
+                }
+                #[cfg(target_os = "linux")]
+                if sync_shortcuts {
+                    // Linux: .desktop entries with real icons and a StartupWMClass that matches
+                    // the viewer's window class.
+                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wsm"));
+                    let report = wsm_integration::linux_launchers::sync_linux_launchers(
+                        &guest_apps,
+                        &agent,
+                        &exe,
+                    )?;
+                    println!(
+                        "Synced {} launchers into {}",
+                        report.created_or_updated,
+                        report.target_dir.display()
+                    );
+                    return Ok(());
                 }
                 if sync_shortcuts {
                     let converted: Vec<wsm_proto::MacAppInfo> = guest_apps
@@ -592,7 +871,7 @@ async fn main() -> Result<()> {
                 "terminal" | "terminal.app" | "com.apple.terminal" | "zsh" | "bash" | "sh" | "shell"
             );
             if is_terminal && !gui {
-                return shell::run_inline_macos_shell(&config.daemon.guest_agent_addr);
+                return shell::run_inline_macos_shell(&config.daemon.guest_agent_addr, None);
             }
             let candidate = PathBuf::from(&target);
             let ext = candidate
@@ -611,14 +890,13 @@ async fn main() -> Result<()> {
                     inspection.details,
                     if inspection.valid_signature { "VALID" } else { "UNVERIFIED" }
                 );
-                let install_resp = send_or_autostart(
-                    &config,
-                    &DaemonRequest::InstallPackage {
-                        host_path: abs.display().to_string(),
-                    },
-                )
-                .await?;
-                print_response(install_resp);
+                if !ensure_guest_ready(&config).await {
+                    anyhow::bail!(
+                        "macOS is not ready to install {}. Check `wsm status` and sign in with `wsm login`.",
+                        abs.display()
+                    );
+                }
+                parity::cmd_install_live(&config, &abs)?;
 
                 if let Some(app_info) = inspection.app_info {
                     app_info.name
@@ -637,18 +915,17 @@ async fn main() -> Result<()> {
 
             let first_arg = args.first().map(|s| s.as_str());
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-            if ensure_guest_ready(&config).await {
+            if ensure_guest_display_ready(&config).await {
                 if let Some(u) = first_arg
                     && let Some(port) = extract_localhost_port(u)
                 {
                     let _ = agent.forward_localhost_port(port);
                 }
                 println!(
-                    "Launching '{}' in Seamless App-Only Mode (zero macOS desktop chrome)...",
-                    launch_target
+                    "Launching '{launch_target}' in Seamless App-Only Mode (zero macOS desktop chrome)..."
                 );
                 viewer::run_seamless_app_viewer(
-                    "127.0.0.1:5900",
+                    &config.daemon.vnc_addr,
                     &config.daemon.guest_agent_addr,
                     &launch_target,
                     first_arg,
@@ -669,11 +946,12 @@ async fn main() -> Result<()> {
             print_response(resp);
             Ok(())
         }
-        Commands::Shell { gui, win_frame } => {
-            let _ = ensure_guest_ready(&config).await;
+        Commands::Shell { gui, win_frame, cd } => {
+            let cd = cd.map(|d| translate_host_dir(&config, &d));
+            let _ = ensure_guest_display_ready(&config).await;
             if gui {
                 viewer::run_seamless_app_viewer(
-                    "127.0.0.1:5900",
+                    &config.daemon.vnc_addr,
                     &config.daemon.guest_agent_addr,
                     "Terminal",
                     None,
@@ -682,7 +960,7 @@ async fn main() -> Result<()> {
                 )?;
                 Ok(())
             } else {
-                shell::run_inline_macos_shell(&config.daemon.guest_agent_addr)
+                shell::run_inline_macos_shell(&config.daemon.guest_agent_addr, cd.as_deref())
             }
         }
         Commands::Shortcut { app, desktop } => {
@@ -706,10 +984,19 @@ async fn main() -> Result<()> {
             password_stdin,
             qmp_addr,
             wait_secs,
-        } => cmd_login(&config, password, password_stdin, &qmp_addr, wait_secs),
+        } => {
+            let qmp_addr = qmp_addr.unwrap_or_else(|| config.daemon.qmp_addr.clone());
+            cmd_login(&config, password, password_stdin, &qmp_addr, wait_secs)
+        }
         Commands::MountHost => {
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-            let res = agent.setup_host_integration()?;
+            let res = agent.setup_host_integration(config.daemon.bridge_webdav_port)?;
+            if res.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+                anyhow::bail!(
+                    "macOS could not mount the host share: {}. Is wsmd running (`wsm status`)?",
+                    res.get("error").and_then(serde_json::Value::as_str).unwrap_or("unknown error")
+                );
+            }
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -724,19 +1011,12 @@ async fn main() -> Result<()> {
                 println!("  Details:   {}", inspection.details);
             }
             if !inspect_only {
-                let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-                if agent.ping() {
-                    parity::cmd_install_live(&config, &path)?;
-                    return Ok(());
+                if !ensure_guest_ready(&config).await {
+                    anyhow::bail!(
+                        "macOS is not ready. Check `wsm status` and sign in with `wsm login`, then retry."
+                    );
                 }
-                let resp = send_daemon_request(
-                    &config.daemon.control_addr,
-                    &DaemonRequest::InstallPackage {
-                        host_path: path.display().to_string(),
-                    },
-                )
-                .await?;
-                print_response(resp);
+                parity::cmd_install_live(&config, &path)?;
             }
             Ok(())
         }
@@ -766,28 +1046,105 @@ async fn main() -> Result<()> {
         Commands::UpgradeMacos { version, fetch } => {
             parity::cmd_upgrade_macos(&config, version, fetch)
         }
-        Commands::Exec { command, args } => {
-            let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-            if agent.ping() {
-                let (code, stdout, stderr) = agent.exec_command(&command, &args)?;
-                if !stdout.is_empty() {
-                    print!("{stdout}");
-                }
-                if !stderr.is_empty() {
-                    eprint!("{stderr}");
-                }
-                if code != 0 {
-                    std::process::exit(code);
-                }
-                return Ok(());
+        Commands::Exec {
+            user,
+            cwd,
+            timeout,
+            wsl,
+            command,
+            args,
+        } => {
+            if !ensure_guest_ready(&config).await {
+                anyhow::bail!("macOS is not ready. Check `wsm status` and sign in with `wsm login`.");
             }
-            let resp = send_daemon_request(
-                &config.daemon.control_addr,
-                &DaemonRequest::ExecCommand { command, args },
-            )
-            .await?;
-            print_response(resp);
+            // Like WSL: with --cd use that directory, otherwise (for `wsm <program>`) start in
+            // the current host directory when it is reachable from macOS.
+            let explicit_cwd = cwd.clone();
+            let cwd = match cwd {
+                Some(d) => Some(translate_host_dir(&config, &d)),
+                None if wsl => std::env::current_dir()
+                    .ok()
+                    .map(|d| translate_host_dir(&config, &d.display().to_string()))
+                    .filter(|d| d.starts_with("/Volumes/")),
+                None => None,
+            };
+            let (program, argv, shell) = match &user {
+                Some(u) => {
+                    let mut a = vec!["-n".to_string(), "-H".into(), "-u".into(), u.clone(), "--".into(), command.clone()];
+                    a.extend(args.iter().cloned());
+                    ("sudo".to_string(), a, false)
+                }
+                // `wsm exec "a | b"` (one argument) runs through zsh; more arguments are an argv.
+                None => (command.clone(), args.clone(), args.is_empty() && !wsl),
+            };
+            let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+            let implicit_cwd = explicit_cwd.is_none();
+            let run = |cwd: Option<&str>| {
+                agent.exec_with(
+                    &program,
+                    &argv,
+                    shell,
+                    cwd,
+                    &[],
+                    std::time::Duration::from_secs(timeout),
+                )
+            };
+            let r = match run(cwd.as_deref()) {
+                // The current host folder is not mounted in macOS right now: like WSL with an
+                // unreachable folder, fall back to the home directory.
+                Err(e) if implicit_cwd && cwd.is_some() && e.to_string().contains("cwd") => run(None)?,
+                other => other?,
+            };
+            use std::io::Write as _;
+            std::io::stdout().write_all(r.stdout.as_bytes())?;
+            std::io::stderr().write_all(r.stderr.as_bytes())?;
+            if r.timed_out {
+                eprintln!("wsm: command timed out after {timeout}s");
+            }
+            if r.exit_code != 0 {
+                std::process::exit(r.exit_code);
+            }
             Ok(())
+        }
+        Commands::List {
+            verbose,
+            running,
+            quiet,
+            online,
+            all: _,
+        } => wsl::cmd_list(verbose, running, quiet, online).await,
+        Commands::Shutdown => wsl::cmd_shutdown().await,
+        Commands::Export { name, file } => wsl::cmd_export(&name, &file).await,
+        Commands::Import {
+            name,
+            install_dir,
+            file,
+            in_place,
+        } => wsl::cmd_import(&name, &install_dir, &file, in_place).await,
+        Commands::Unregister { name, yes } => wsl::cmd_unregister(&name, yes).await,
+        Commands::SetDefault { name } => wsl::cmd_set_default(&name),
+        Commands::Agent { action } => match action {
+            AgentCommands::Install => parity::cmd_agent_install(&config),
+            AgentCommands::Status => {
+                let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+                let v = agent.version()?;
+                println!("orchard-agent at {}: {}", config.daemon.guest_agent_addr, v);
+                match agent.activity() {
+                    Ok(a) => println!(
+                        "activity: {} app windows, {} shells, {} commands, {} WebDriver sessions",
+                        a.app_windows, a.shell_sessions, a.running_execs, a.webdriver_sessions
+                    ),
+                    Err(e) => println!("activity: unavailable ({e})"),
+                }
+                Ok(())
+            }
+            AgentCommands::Bootstrap => parity::cmd_agent_bootstrap(&config),
+        },
+        Commands::Update => {
+            if !ensure_guest_ready(&config).await {
+                anyhow::bail!("macOS is not ready. Check `wsm status` and sign in with `wsm login`.");
+            }
+            parity::cmd_agent_install(&config)
         }
         Commands::Path { input, to_host } => {
             let caps = detect_host_capabilities();
@@ -823,26 +1180,28 @@ async fn main() -> Result<()> {
             webdriver,
             win_frame,
         } => {
-            if webdriver {
-                let wd_resp = send_or_autostart(
-                    &config,
-                    &DaemonRequest::ExecCommand {
-                        command: "safaridriver".into(),
-                        args: vec!["--port".into(), "4444".into()],
-                    },
-                )
-                .await?;
-                println!("Safari WebDriver ready at http://127.0.0.1:4444");
-                print_response(wd_resp);
-            }
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-            if ensure_guest_ready(&config).await {
+            let ready = ensure_guest_display_ready(&config).await;
+            if webdriver {
+                if !ready {
+                    anyhow::bail!("macOS is not ready, so safaridriver cannot start. Check `wsm status`.");
+                }
+                let wd = webdriver::SafariWebDriverClient::new(config.daemon.webdriver_url());
+                wd.ensure_guest_safaridriver(&agent).await?;
+                if !wd.status_ready().await {
+                    anyhow::bail!(
+                        "safaridriver did not become ready. In macOS enable Safari > Settings > Developer > Allow remote automation."
+                    );
+                }
+                println!("Safari WebDriver ready at {}", config.daemon.webdriver_url());
+            }
+            if ready {
                 if let Some(port) = extract_localhost_port(&url) {
                     let _ = agent.forward_localhost_port(port);
                 }
                 println!("Opening Safari ({url}) in Seamless App-Only Mode...");
                 viewer::run_seamless_app_viewer(
-                    "127.0.0.1:5900",
+                    &config.daemon.vnc_addr,
                     &config.daemon.guest_agent_addr,
                     "Safari",
                     Some(&url),
@@ -862,7 +1221,14 @@ async fn main() -> Result<()> {
             print_response(resp);
             Ok(())
         }
-        Commands::Mcp { webdriver_url } => mcp::run_mcp_server(config, webdriver_url).await,
+        Commands::Mcp {
+            webdriver_url,
+            output_dir,
+        } => {
+            let output_dir = output_dir.unwrap_or_else(mcp::default_mcp_output_dir);
+            let webdriver_url = webdriver_url.unwrap_or_else(|| config.daemon.webdriver_url());
+            mcp::run_mcp_server(config, webdriver_url, output_dir).await
+        }
         Commands::BenchApps { dir, frames } => cmd_bench_apps(config, &dir, frames).await,
     }
 }
@@ -884,6 +1250,10 @@ fn cmd_doctor(config: &WsmConfig) -> Result<()> {
         "  Hypervisor:         {:?} [{}]",
         caps.hypervisor,
         if caps.hypervisor_available { "READY" } else { "NOT AVAILABLE" }
+    );
+    println!(
+        "  Apple SMC key:      {}",
+        wsm_core::smc_key::smc_key_status()
     );
     println!(
         "  Vulkan Loader:      {} [{}] (API: {})",
@@ -918,7 +1288,7 @@ fn cmd_doctor(config: &WsmConfig) -> Result<()> {
 
 async fn cmd_install_os(
     config: WsmConfig,
-    cfg_path: &PathBuf,
+    cfg_path: &Path,
     macos_release: &str,
     disk_gb: u32,
     headless: bool,
@@ -937,11 +1307,25 @@ async fn cmd_install_os(
     // 1. Download Apple BaseSystem.dmg if not already present
     let dmg_path = recovery_dir.join("BaseSystem.dmg");
     let raw_img = recovery_dir.join("BaseSystem.img");
+    if dmg_path.is_file() {
+        let dir = recovery_dir.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            wsm_integration::apple_recovery::verify_cached_recovery(&dir)
+        })
+        .await??;
+        if !verified {
+            println!("[1/4] Cached BaseSystem.dmg failed Apple chunklist verification; downloading a fresh copy.");
+            let _ = std::fs::remove_file(&dmg_path);
+            let _ = std::fs::remove_file(&raw_img);
+        }
+    }
     if !dmg_path.is_file() {
+        // A new image invalidates any raw image converted from an older download.
+        let _ = std::fs::remove_file(&raw_img);
         println!("[1/4] Fetching official {} recovery from Apple...", release.display_name());
         let manifest = resolve_apple_recovery_image(release).await?;
         let mut last_pct = 0u64;
-        let _ = download_recovery_assets(&manifest, &recovery_dir, |done, total| {
+        download_recovery_assets(&manifest, &recovery_dir, |done, total| {
             if let Some(t) = total {
                 let pct = (done * 100) / t.max(1);
                 if pct >= last_pct + 10 {
@@ -952,7 +1336,7 @@ async fn cmd_install_os(
         })
         .await?;
     } else {
-        println!("[1/4] Apple BaseSystem.dmg already cached.");
+        println!("[1/4] Apple BaseSystem.dmg already cached (verified against Apple's signed chunklist).");
     }
 
     // 2. Convert BaseSystem.dmg -> bootable raw HFS+ BaseSystem.img
@@ -1001,8 +1385,8 @@ async fn cmd_install_os(
     let resp = send_or_autostart(&config, &DaemonRequest::StartVm { gui: !headless }).await?;
     print_response(resp);
     if !headless {
-        println!("Opening native macOS display (use Disk Utility to erase the {} GiB QEMU HARDDISK as APFS, then Install macOS).", disk_gb);
-        viewer::run_native_vnc_viewer("127.0.0.1:5900", "Orchard - macOS Setup", false)?;
+        println!("Opening native macOS display (use Disk Utility to erase the {disk_gb} GiB QEMU HARDDISK as APFS, then Install macOS).");
+        viewer::run_native_vnc_viewer(&config.daemon.vnc_addr, "Orchard - macOS Setup", false)?;
     } else {
         println!("Running headless in background. Use `wsm status` or `wsm view` anytime.");
     }
@@ -1012,7 +1396,7 @@ async fn cmd_install_os(
 #[allow(clippy::too_many_arguments)]
 async fn cmd_setup(
     mut config: WsmConfig,
-    cfg_path: &PathBuf,
+    cfg_path: &Path,
     macos_release: &str,
     download: bool,
     check_only: bool,
@@ -1024,6 +1408,11 @@ async fn cmd_setup(
 ) -> Result<()> {
     let release = MacOsRelease::parse(macos_release)?;
     let (board_id, _) = release.recovery_identifiers();
+    if let Err(e) = wsm_core::smc_key::load_apple_smc_key() {
+        // Setup can continue (download, disk), but the first boot needs the key.
+        println!("Note: {e}
+");
+    }
     let caps = detect_host_capabilities();
     let runtime_dir = wsm_core::default_data_dir().join("runtime");
     let recovery_dir = runtime_dir.join("recovery");
@@ -1103,7 +1492,7 @@ async fn cmd_setup(
     Ok(())
 }
 
-fn cmd_init(config: &WsmConfig, cfg_path: &PathBuf, write_opencore: bool) -> Result<()> {
+fn cmd_init(config: &WsmConfig, cfg_path: &Path, write_opencore: bool) -> Result<()> {
     config.save(cfg_path)?;
     println!("Saved WSM-RS config to {}", cfg_path.display());
 
@@ -1257,7 +1646,7 @@ async fn cmd_bench_apps(config: WsmConfig, dir: &std::path::Path, frames: u32) -
         inspected.push((p.clone(), info));
     }
     let inspect_ms = t_inspect.elapsed().as_secs_f64() * 1000.0;
-    println!("  Total package inspection time: {:.2} ms\n", inspect_ms);
+    println!("  Total package inspection time: {inspect_ms:.2} ms\n");
 
     // 2. Boot local subsystem (daemon + guest agent + vGPU + seamless compositor)
     let daemon = WsmDaemon::new(config.clone(), true, true);
@@ -1341,8 +1730,8 @@ async fn cmd_bench_apps(config: WsmConfig, dir: &std::path::Path, frames: u32) -
 
     println!("=== Subsystem Benchmark Summary ===");
     println!("  Apps Installed & Launched: {} (Safari + {} real macOS packages)", launched_targets.len(), inspected.len());
-    println!("  Install Dispatch Time:     {:.2} ms", install_ms);
-    println!("  Multi-App Launch Time:     {:.2} ms", launch_ms);
+    println!("  Install Dispatch Time:     {install_ms:.2} ms");
+    println!("  Multi-App Launch Time:     {launch_ms:.2} ms");
     println!("  Active Seamless Windows:   {}", daemon.compositor.window_count());
     let vgpu = daemon.vgpu.stats();
     println!(
@@ -1380,6 +1769,21 @@ fn print_response(resp: DaemonResponse) {
 }
 
 fn create_windows_app_shortcut(app: &str, include_desktop: bool, agent_addr: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wsm"));
+        let agent = agent_client::AgentClient::new(agent_addr);
+        for path in wsm_integration::linux_launchers::create_linux_app_shortcut(
+            app,
+            include_desktop,
+            &agent,
+            &exe,
+        )? {
+            println!("Created launcher: {}", path.display());
+        }
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wsm.exe"));
     let exe_str = exe.display().to_string();
     let safe_name: String = app
@@ -1440,20 +1844,23 @@ fn create_windows_app_shortcut(app: &str, include_desktop: bool, agent_addr: &st
                  $s.Save()",
                 lnk.display().to_string().replace('\'', "''"),
                 exe_str.replace('\'', "''"),
-                app.replace('"', ""),
+                // Inside a single-quoted PowerShell string: drop double quotes (they delimit the
+                // argument) and double any single quotes.
+                app.replace('"', "").replace('\'', "''"),
                 icon_line,
                 app.replace('\'', "''"),
             );
             let status = std::process::Command::new("powershell")
                 .args(["-NoProfile", "-Command", &ps])
                 .status()?;
-            if status.success() {
-                println!(
-                    "Created Windows shortcut: {}{}",
-                    lnk.display(),
-                    if has_ico { " (with native macOS app icon)" } else { "" }
-                );
+            if !status.success() {
+                anyhow::bail!("PowerShell could not create the shortcut {}", lnk.display());
             }
+            println!(
+                "Created Windows shortcut: {}{}",
+                lnk.display(),
+                if has_ico { " (with native macOS app icon)" } else { "" }
+            );
         }
         Ok(())
     }
@@ -1461,12 +1868,12 @@ fn create_windows_app_shortcut(app: &str, include_desktop: bool, agent_addr: &st
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (exe_str, label, include_desktop, has_ico, ico_path);
-        println!("Use `wsm apps --sync-shortcuts` on Linux to generate XDG .desktop launchers.");
+        println!("Shortcuts are only supported on Windows and Linux hosts.");
         Ok(())
     }
 }
 
-fn cmd_devices(mut config: WsmConfig, cfg_path: &PathBuf, action: DeviceCommands) -> Result<()> {
+fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceCommands) -> Result<()> {
     match action {
         DeviceCommands::List => {
             println!("=== Orchard (wsm-rs) Host Device Passthrough ===");
@@ -1747,7 +2154,7 @@ fn cmd_login(
         std::thread::sleep(Duration::from_millis(500));
         if agent.ping() {
             println!();
-            let _ = agent.setup_host_integration();
+            let _ = agent.setup_host_integration(config.daemon.bridge_webdav_port);
             println!(
                 "Signed in to macOS! orchard-agent is online ({:.1}s).",
                 start.elapsed().as_secs_f64()
@@ -1896,5 +2303,27 @@ mod tests {
         assert_eq!(char_to_qmp_keys('@'), Some((true, "2")));
         assert_eq!(char_to_qmp_keys(' '), Some((false, "spc")));
         assert_eq!(char_to_qmp_keys('_'), Some((true, "minus")));
+    }
+}
+
+/// `1h 02m`, `17m 37s`, `42s`.
+fn human_duration(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+#[cfg(test)]
+mod human_duration_tests {
+    #[test]
+    fn formats_like_a_person_would() {
+        assert_eq!(super::human_duration(42), "42s");
+        assert_eq!(super::human_duration(17 * 60 + 37), "17m 37s");
+        assert_eq!(super::human_duration(3600 + 2 * 60 + 5), "1h 02m");
     }
 }

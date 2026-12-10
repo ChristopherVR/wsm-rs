@@ -235,17 +235,17 @@ fn find_qemu_binary() -> Option<PathBuf> {
     }
 
     // 2. Bundled portable layout next to wsm executable (`<exe_dir>/runtime/qemu/`)
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let bundled_candidates = [
-                exe_dir.join("runtime").join("qemu").join(exe_name),
-                exe_dir.join("qemu").join(exe_name),
-                exe_dir.join(exe_name),
-            ];
-            for candidate in bundled_candidates {
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        let bundled_candidates = [
+            exe_dir.join("runtime").join("qemu").join(exe_name),
+            exe_dir.join("qemu").join(exe_name),
+            exe_dir.join(exe_name),
+        ];
+        for candidate in bundled_candidates {
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }

@@ -3,6 +3,9 @@ name = "wsm-gpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "Multi-threaded Metal-to-Vulkan vGPU command engine, MSL-to-SPIR-V translator, and parallel tile compositor"
 
 [dependencies]
