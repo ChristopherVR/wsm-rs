@@ -277,6 +277,45 @@ impl DaemonConfig {
     }
 }
 
+/// OVMF firmware installed by the Linux distribution, as (code, variable-store template).
+/// Debian/Ubuntu `ovmf`, Fedora `edk2-ovmf` and Arch `edk2-ovmf` paths, newest layouts first.
+/// Code and variable store must come from the same pair (4 MB and 2 MB layouts differ).
+pub fn system_ovmf() -> Option<(PathBuf, PathBuf)> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    const PAIRS: &[(&str, &str)] = &[
+        ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+        ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
+        ("/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"),
+        ("/usr/share/edk2/x64/OVMF_CODE.4m.fd", "/usr/share/edk2/x64/OVMF_VARS.4m.fd"),
+        ("/usr/share/edk2-ovmf/x64/OVMF_CODE.fd", "/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"),
+    ];
+    PAIRS
+        .iter()
+        .map(|(c, v)| (PathBuf::from(c), PathBuf::from(v)))
+        .find(|(c, v)| c.is_file() && v.is_file())
+}
+
+/// Make sure the VM's writable UEFI variable store exists. When `ovmf_code` is the
+/// distribution's firmware (Linux), the store is a private copy of the matching template,
+/// since the system file is read-only.
+pub fn ensure_ovmf_vars(vm: &VmConfig) -> std::io::Result<()> {
+    if vm.ovmf_vars.is_file() {
+        return Ok(());
+    }
+    let Some((code, template)) = system_ovmf() else {
+        return Ok(());
+    };
+    if code != vm.ovmf_code {
+        return Ok(());
+    }
+    if let Some(dir) = vm.ovmf_vars.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::copy(template, &vm.ovmf_vars).map(|_| ())
+}
+
 impl Default for WsmConfig {
     fn default() -> Self {
         let base_dir = default_data_dir();
@@ -354,7 +393,15 @@ impl Default for WsmConfig {
                 disk_image: base_dir.join("images").join("macos.qcow2"),
                 install_media: None,
                 opencore_image: reims_oc.unwrap_or_else(|| fw_dir.join("OpenCore.qcow2")),
-                ovmf_code: reims_ovmf_code.unwrap_or_else(|| fw_dir.join("OVMF_CODE.fd")),
+                ovmf_code: reims_ovmf_code.unwrap_or_else(|| {
+                    let bundled = fw_dir.join("OVMF_CODE.fd");
+                    if bundled.is_file() {
+                        return bundled;
+                    }
+                    // Linux: the distribution's OVMF package (its variable store is copied into
+                    // `ovmf_vars` on first start by `ensure_ovmf_vars`).
+                    system_ovmf().map(|(code, _)| code).unwrap_or(bundled)
+                }),
                 ovmf_vars: reims_ovmf_vars.unwrap_or_else(|| fw_dir.join("OVMF_VARS.fd")),
                 qemu_binary: reims_qemu,
                 reims_rom,

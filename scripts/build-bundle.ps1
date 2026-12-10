@@ -1,8 +1,7 @@
-# Build an all-in-one Windows bundle for Orchard (wsm-rs) containing:
-#   - wsm.exe (unified CLI + host daemon + Win32/DWM compositor + Apple Recovery downloader)
-#   - runtime/qemu/ (qemu-system-x86_64.exe, qemu-img.exe, required DLLs, share/ BIOS/EFI data)
-#   - runtime/firmware/ (OVMF_CODE.fd, OVMF_VARS.fd)
-# Output: dist\orchard-wsm-windows-x86_64-full.zip and dist\wsm-windows-x86_64.exe
+# Build the Windows release archives for Orchard (wsm-rs):
+#   dist\orchard-windows-x64.zip          -> orchard-windows-x64\ with wsm.exe, wsmd.exe,
+#                                            runtime\qemu (QEMU + DLLs), runtime\firmware (OVMF)
+#   dist\orchard-windows-x64-no-qemu.zip  -> orchard-windows-x64-no-qemu\ with wsm.exe, wsmd.exe
 
 param(
     [string]$QemuDir = "",
@@ -18,21 +17,19 @@ if (-not $SkipBuild) {
 }
 
 $distRoot = Join-Path $PSScriptRoot "..\dist"
-$bundleDir = Join-Path $distRoot "orchard-wsm-windows-x86_64-full"
+$bundleDir = Join-Path $distRoot "orchard-windows-x64"
+$liteDir = Join-Path $distRoot "orchard-windows-x64-no-qemu"
 $qemuOut = Join-Path $bundleDir "runtime\qemu"
 $fwOut = Join-Path $bundleDir "runtime\firmware"
 
-if (Test-Path $bundleDir) { Remove-Item -Recurse -Force $bundleDir }
-New-Item -ItemType Directory -Force -Path $qemuOut, $fwOut | Out-Null
+foreach ($d in $bundleDir, $liteDir) { if (Test-Path $d) { Remove-Item -Recurse -Force $d } }
+New-Item -ItemType Directory -Force -Path $qemuOut, $fwOut, $liteDir | Out-Null
 
-# Stage unified CLI and daemon binaries
-Copy-Item "target\release\wsm.exe" (Join-Path $bundleDir "wsm.exe")
-Copy-Item "target\release\wsm.exe" (Join-Path $distRoot "wsm-windows-x86_64.exe")
-if (Test-Path "target\release\wsmd.exe") {
-    Copy-Item "target\release\wsmd.exe" (Join-Path $bundleDir "wsmd.exe")
-    Copy-Item "target\release\wsmd.exe" (Join-Path $distRoot "wsmd-windows-x86_64.exe")
+# wsm, wsmd and the project's own docs and licenses go into both archives.
+foreach ($d in $bundleDir, $liteDir) {
+    Copy-Item "target\release\wsm.exe", "target\release\wsmd.exe" $d
+    Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md" $d
 }
-Copy-Item "README.md" (Join-Path $bundleDir "README.md")
 
 # Locate QEMU installation directory
 if (-not $QemuDir) {
@@ -82,7 +79,6 @@ if ($edkVars) {
 # and record the exact version so users can obtain the matching source).
 $licOut = Join-Path $bundleDir "runtime\licenses"
 New-Item -ItemType Directory -Force -Path $licOut | Out-Null
-Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md" $bundleDir
 $qemuLicenses = Get-ChildItem -Path $QemuDir -File | Where-Object { $_.Name -match '^(COPYING|LICENSE)' }
 if (-not $qemuLicenses) { throw "QEMU license files (COPYING) not found in $QemuDir; refusing to redistribute QEMU without them." }
 $qemuLicenses | ForEach-Object { Copy-Item $_.FullName (Join-Path $licOut ("QEMU-" + $_.Name)) }
@@ -97,10 +93,12 @@ if ($qemuVersion -notmatch '^(\d+\.\d+\.\d+)') { throw "cannot determine the bun
 "QEMU emulator version $($Matches[1])" | Set-Content (Join-Path $licOut "QEMU-VERSION.txt")
 Write-Host "    QEMU version $($Matches[1])"
 
-Write-Host "[4/4] Creating single archive dist\orchard-wsm-windows-x86_64-full.zip..."
-$zipPath = Join-Path $distRoot "orchard-wsm-windows-x86_64-full.zip"
-if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-Compress-Archive -Path "$bundleDir\*" -DestinationPath $zipPath -Force
-
-$zipSizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
-Write-Host "Done! Created $zipPath ($zipSizeMb MB)"
+Write-Host "[4/4] Creating dist\orchard-windows-x64.zip and dist\orchard-windows-x64-no-qemu.zip..."
+foreach ($d in $bundleDir, $liteDir) {
+    $zipPath = "$d.zip"
+    if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+    # The archive holds the folder itself, so it unpacks into one tidy directory.
+    Compress-Archive -Path $d -DestinationPath $zipPath -Force
+    $zipSizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+    Write-Host "Created $zipPath ($zipSizeMb MB)"
+}

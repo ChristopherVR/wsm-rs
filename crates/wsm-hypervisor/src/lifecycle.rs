@@ -216,6 +216,12 @@ impl VmLifecycleManager {
             guard.last_exit = Some(e.to_string());
             bail!("{e}");
         }
+        if let Err(e) = wsm_core::config::ensure_ovmf_vars(&self.config.vm) {
+            let mut guard = self.inner.write();
+            guard.state = VmState::Stopped;
+            guard.last_exit = Some(format!("cannot create the UEFI variable store: {e}"));
+            bail!("cannot create the UEFI variable store {}: {e}", self.config.vm.ovmf_vars.display());
+        }
         let spec = build_macos_qemu_command_with_display(
             &self.config,
             self.caps.os,
