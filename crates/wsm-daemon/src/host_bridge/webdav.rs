@@ -12,12 +12,12 @@ use hyper::header::{
 };
 use hyper::{Request, Response, StatusCode};
 use tokio::io::AsyncSeekExt;
-use wsm_integration::path_bridge::BridgeRoot;
+use wsm_integration::path_bridge::{BridgeRoot, host_path_within};
 
 use super::litter::{self, LitterEntry};
 use super::{
     Body, BridgeState, decode_segments, empty, encode_segment, file_body, full, io_status,
-    read_body_limited, status, valid_segment, write_body_to_file,
+    read_body_capped, read_body_limited, status, valid_segment, write_body_to_file,
 };
 
 const SMALL_BODY_MAX: usize = 64 * 1024;
@@ -198,8 +198,94 @@ async fn confine(root: &BridgeRoot, path: &Path, last: Last) -> Result<(), Statu
     }
 }
 
+/// `p` with symlinks, junctions and `..` resolved as far as it exists; a missing tail is
+/// appended as-is (it is made of validated plain names). With [`Last::Entry`] the last
+/// component itself is not followed. Blocking.
+fn canonical_location(p: &Path, last: Last) -> PathBuf {
+    if last == Last::Entry
+        && let (Some(parent), Some(name)) = (p.parent(), p.file_name())
+    {
+        return canonical_location(parent, Last::Follow).join(name);
+    }
+    let mut tail = Vec::new();
+    let mut cur = p;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            return tail.iter().rev().fold(c, |acc, n| acc.join(n));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// How a write affects the tree below its target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Creates or rewrites only the target itself (PUT, MKCOL, LOCK).
+    Entry,
+    /// Removes or renames the whole tree below the target (DELETE, MOVE, overwritten destination).
+    Tree,
+}
+
+/// Error if writing `path` would modify a read-only root's host folder, whichever root the
+/// request came through. Drive roots (`C`, `root`) overlap the shares, so a share's
+/// `read_only` flag alone protects only its alias. With [`Reach::Tree`] a target that contains
+/// a read-only folder is refused too (deleting or moving `C:\Users` must not take a read-only
+/// `C:\Users\me\code` with it). Blocking.
+fn writable_blocking(
+    read_only: &[PathBuf],
+    path: &Path,
+    last: Last,
+    reach: Reach,
+) -> Result<(), StatusCode> {
+    let target = canonical_location(path, last);
+    let ci = cfg!(windows);
+    for ro in read_only {
+        let ro = canonical_location(ro, Last::Follow);
+        if host_path_within(&target, &ro, ci)
+            || (reach == Reach::Tree && host_path_within(&ro, &target, ci))
+        {
+            tracing::debug!(
+                "host bridge refused write to {} (read-only {})",
+                path.display(),
+                ro.display()
+            );
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(())
+}
+
+/// Async wrapper of [`writable_blocking`] against the current read-only roots.
+async fn writable(
+    state: &BridgeState,
+    path: &Path,
+    last: Last,
+    reach: Reach,
+) -> Result<(), StatusCode> {
+    let read_only: Vec<PathBuf> = state
+        .roots
+        .snapshot()
+        .iter()
+        .filter(|r| r.read_only)
+        .map(|r| r.host_path.clone())
+        .collect();
+    if read_only.is_empty() {
+        return Ok(());
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || writable_blocking(&read_only, &path, last, reach))
+        .await
+        .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
 fn href(state: &BridgeState, segs: &[String], dir: bool) -> String {
-    let mut h = format!("/{}/Host/", state.token);
+    let mut h = format!("/{}/Host/", state.webdav_secret);
     for (i, s) in segs.iter().enumerate() {
         if i > 0 {
             h.push('/');
@@ -701,19 +787,20 @@ async fn get(
 
 async fn put(state: &BridgeState, req: Request<Incoming>, segs: Vec<String>) -> Response<Body> {
     if litter::is_litter_path(&segs) {
-        let data = match read_body_limited(req.into_body(), litter::MAX_ENTRY_BYTES).await {
+        // Never truncate: a short AppleDouble file would corrupt the file's metadata in macOS.
+        let data = match read_body_capped(req.into_body(), litter::MAX_ENTRY_BYTES).await {
             Ok(d) => d,
             Err(code) => return status(code),
         };
         let name = segs.last().cloned().unwrap_or_default();
-        let existed = state
+        return match state
             .litter
-            .put(litter::key(&segs), name, LitterEntry::File(data));
-        return status(if existed {
-            StatusCode::NO_CONTENT
-        } else {
-            StatusCode::CREATED
-        });
+            .put(litter::key(&segs), name, LitterEntry::File(data))
+        {
+            Ok(true) => status(StatusCode::NO_CONTENT),
+            Ok(false) => status(StatusCode::CREATED),
+            Err(litter::StoreFull) => status(StatusCode::INSUFFICIENT_STORAGE),
+        };
     }
     let target = match resolve(state, &segs) {
         Some(t) => t,
@@ -732,6 +819,9 @@ async fn put(state: &BridgeState, req: Request<Incoming>, segs: Vec<String>) -> 
         return status(StatusCode::CONFLICT);
     }
     if let Err(code) = confine(&root, &path, Last::Follow).await {
+        return status(code);
+    }
+    if let Err(code) = writable(state, &path, Last::Follow, Reach::Entry).await {
         return status(code);
     }
     let existed = match tokio::fs::metadata(&path).await {
@@ -765,12 +855,11 @@ async fn mkcol(state: &BridgeState, req: Request<Incoming>, segs: Vec<String>) -
     }
     if litter::is_litter_path(&segs) {
         let name = segs.last().cloned().unwrap_or_default();
-        let existed = state.litter.put(litter::key(&segs), name, LitterEntry::Dir);
-        return status(if existed {
-            StatusCode::METHOD_NOT_ALLOWED
-        } else {
-            StatusCode::CREATED
-        });
+        return match state.litter.put(litter::key(&segs), name, LitterEntry::Dir) {
+            Ok(true) => status(StatusCode::METHOD_NOT_ALLOWED),
+            Ok(false) => status(StatusCode::CREATED),
+            Err(litter::StoreFull) => status(StatusCode::INSUFFICIENT_STORAGE),
+        };
     }
     let target = match resolve(state, &segs) {
         Some(t) => t,
@@ -791,6 +880,9 @@ async fn mkcol(state: &BridgeState, req: Request<Incoming>, segs: Vec<String>) -
         } else {
             code
         });
+    }
+    if let Err(code) = writable(state, &path, Last::Follow, Reach::Entry).await {
+        return status(code);
     }
     match tokio::fs::create_dir(&path).await {
         Ok(()) => status(StatusCode::CREATED),
@@ -815,6 +907,9 @@ async fn delete(state: &BridgeState, segs: Vec<String>) -> Response<Body> {
         return status(StatusCode::FORBIDDEN);
     };
     if let Err(code) = confine(&root, &path, Last::Entry).await {
+        return status(code);
+    }
+    if let Err(code) = writable(state, &path, Last::Entry, Reach::Tree).await {
         return status(code);
     }
     match tokio::task::spawn_blocking(move || remove_path(&path)).await {
@@ -899,7 +994,7 @@ fn destination(state: &BridgeState, headers: &HeaderMap) -> Result<Vec<String>, 
         .and_then(|v| v.to_str().ok())
         .ok_or(StatusCode::BAD_REQUEST)?;
     let uri: hyper::Uri = raw.trim().parse().map_err(|_| StatusCode::BAD_REQUEST)?;
-    let rest = super::strip_token(uri.path(), &state.token).ok_or(StatusCode::FORBIDDEN)?;
+    let rest = super::strip_token(uri.path(), &state.webdav_secret).ok_or(StatusCode::FORBIDDEN)?;
     let after = if rest == "Host" {
         ""
     } else {
@@ -980,6 +1075,9 @@ async fn move_or_copy(
         if let Err(code) = confine(&root, &path, Last::Follow).await {
             return status(code);
         }
+        if let Err(code) = writable(state, &path, Last::Follow, Reach::Entry).await {
+            return status(code);
+        }
         let existed = tokio::fs::symlink_metadata(&path).await.is_ok();
         if existed && !overwrite {
             return status(StatusCode::PRECONDITION_FAILED);
@@ -1035,6 +1133,12 @@ async fn move_or_copy(
         } else {
             code
         });
+    }
+    if is_move && let Err(code) = writable(state, &src_path, Last::Entry, Reach::Tree).await {
+        return status(code);
+    }
+    if let Err(code) = writable(state, &dst_path, Last::Entry, Reach::Tree).await {
+        return status(code);
     }
     let src_host_root = src_root.host_path.clone();
 
@@ -1121,6 +1225,12 @@ async fn lock(state: &BridgeState, req: Request<Incoming>, segs: Vec<String>) ->
             None => return status(StatusCode::NOT_FOUND),
             Some(t @ Target::Fs { .. }) if t.read_only() && !t.is_protected() => {
                 return status(StatusCode::FORBIDDEN);
+            }
+            // Same answer for a read-only folder reached through another root (a drive).
+            Some(Target::Fs { rel, path, .. }) if !rel.is_empty() => {
+                if let Err(code) = writable(state, &path, Last::Entry, Reach::Entry).await {
+                    return status(code);
+                }
             }
             Some(_) => {}
         }

@@ -208,8 +208,14 @@ impl VmLifecycleManager {
             return Ok(());
         }
 
-        // macOS will not boot without the user's Apple SMC key; say so instead of hanging.
-        wsm_core::smc_key::load_apple_smc_key().map_err(|e| anyhow::anyhow!("{e}"))?;
+        // macOS will not boot without the user's Apple SMC key; say so instead of hanging,
+        // and leave the VM Stopped (not stuck in Starting).
+        if let Err(e) = wsm_core::smc_key::load_apple_smc_key() {
+            let mut guard = self.inner.write();
+            guard.state = VmState::Stopped;
+            guard.last_exit = Some(e.to_string());
+            bail!("{e}");
+        }
         let spec = build_macos_qemu_command_with_display(
             &self.config,
             self.caps.os,

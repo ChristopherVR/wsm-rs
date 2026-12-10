@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -830,7 +831,7 @@ func handleExportDragFiles(force: Bool = false) -> [String] {
             }
         }
         guard let encoded = pctEncodeComponent(uploadName) else { continue }
-        let (rc, out) = runProc("/usr/bin/curl", ["-sf", "-X", "PUT", "--data-binary", "@\(uploadPath)", "\(bridgeBaseURL(port: bridgeDropsPort()))/from-macos/\(encoded)"], timeout: 120)
+        let (rc, out) = runCurl(["-sf", "-X", "PUT", "--data-binary", "@\(uploadPath)"], url: "\(bridgeBaseURL(port: bridgeDropsPort()))/from-macos/\(encoded)", timeout: 120)
         if let tz = tempZip {
             try? fm.removeItem(atPath: tz)
         }
@@ -900,7 +901,7 @@ func handleDropFiles(app: String?, names: [String]) -> [String] {
         if safe.isEmpty || safe == "." || safe == ".." || safe == "/" { continue }
         guard let encoded = pctEncodeComponent(safe) else { continue }
         let dst = dropDir.appendingPathComponent(safe)
-        let (rc, _) = runProc("/usr/bin/curl", ["-sf", "\(bridgeBaseURL(port: bridgeDropsPort()))/to-macos/\(encoded)", "-o", dst.path], timeout: 120)
+        let (rc, _) = runCurl(["-sf", "-o", dst.path], url: "\(bridgeBaseURL(port: bridgeDropsPort()))/to-macos/\(encoded)", timeout: 120)
         if rc == 0 {
             saved.append(dst.path)
             if let appName = app, !appName.isEmpty {
@@ -953,7 +954,7 @@ func handleClipboardExport() -> [String] {
         if lastExportedSet.contains(key) { continue }
         let safe = fileUrl.lastPathComponent
         guard let encoded = pctEncodeComponent(safe) else { continue }
-        let (rc, out) = runProc("/usr/bin/curl", ["-sf", "-X", "PUT", "--data-binary", "@\(fileUrl.path)", "\(bridgeBaseURL(port: bridgeDropsPort()))/from-macos/\(encoded)"], timeout: 120)
+        let (rc, out) = runCurl(["-sf", "-X", "PUT", "--data-binary", "@\(fileUrl.path)"], url: "\(bridgeBaseURL(port: bridgeDropsPort()))/from-macos/\(encoded)", timeout: 120)
         let wp = out.trimmingCharacters(in: .whitespacesAndNewlines)
         if rc == 0 && !wp.isEmpty {
             lastExportedSet.insert(key)
@@ -1133,8 +1134,8 @@ func listForwardedPorts() -> [Int] {
 }
 
 func fetchHostListeningPorts() -> [UInt16]? {
-    let (rc, body) = runProc(
-        "/usr/bin/curl", ["-sf", "-m", "3", "\(bridgeBaseURL(port: bridgeDropsPort()))/host-ports"],
+    let (rc, body) = runCurl(
+        ["-sf", "-m", "3"], url: "\(bridgeBaseURL(port: bridgeDropsPort()))/host-ports",
         timeout: 5)
     guard rc == 0,
           let bdata = body.data(using: .utf8),
@@ -1268,6 +1269,34 @@ func bridgeDropsPort() -> Int {
         return p
     }
     return 47905
+}
+
+/// Run /usr/bin/curl with `url` read from a private (0600) config file instead of argv:
+/// bridge URLs carry the host token, and `ps` shows every process's arguments to all users.
+func runCurl(_ args: [String], url: String, timeout: TimeInterval) -> (Int32, String) {
+    let cfg = (NSTemporaryDirectory() as NSString).appendingPathComponent("orchard-curl-\(UUID().uuidString).cfg")
+    let quoted = url.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    guard FileManager.default.createFile(
+        atPath: cfg, contents: Data("url = \"\(quoted)\"\n".utf8),
+        attributes: [.posixPermissions: 0o600]
+    ) else {
+        return (-1, "could not write a curl config file")
+    }
+    defer { try? FileManager.default.removeItem(atPath: cfg) }
+    return runProc("/usr/bin/curl", args + ["-K", cfg], timeout: timeout)
+}
+
+/// The WebDAV share's path secret: sha256("orchard-webdav:" + token) in lowercase hex.
+/// Mount sources are visible to every macOS user, so the share never carries the bridge
+/// token itself (the token also authorizes host interop). wsmd derives the same value.
+func webdavSecret(_ token: String) -> String {
+    SHA256.hash(data: Data("orchard-webdav:\(token)".utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
+func webdavBaseURL() -> String {
+    let port = bridgeDropsPort() + 1
+    guard let t = currentAgentToken() else { return "http://10.0.2.2:\(port)" }
+    return "http://10.0.2.2:\(port)/\(webdavSecret(t))"
 }
 
 func bridgeBaseURL(port: Int) -> String {
@@ -1719,7 +1748,7 @@ let setupHostLock = NSLock()
 func handleSetupHost(_ json: [String: Any]) throws -> [String: Any] {
     setupHostLock.lock()
     defer { setupHostLock.unlock() }
-    let urlStr = try optString(json, "bridge_url") ?? "\(bridgeBaseURL(port: bridgeDropsPort() + 1))/Host"
+    let urlStr = try optString(json, "bridge_url") ?? "\(webdavBaseURL())/Host"
     guard let url = URL(string: urlStr),
           let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
           url.host != nil

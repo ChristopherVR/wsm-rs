@@ -840,7 +840,7 @@ cleanup() { for m in $mounts; do hdiutil detach "$m" -force -quiet 2>/dev/null; 
 trap cleanup EXIT
 
 src="$work/${ORCHARD_PKG_NAME:t}"
-curl -fLsS "$ORCHARD_PKG_URL" -o "$src" || { echo "ERROR: failed to download $ORCHARD_PKG_NAME from the host bridge (is wsmd running?)" >&2; exit 1; }
+printf 'url = "%s"\n' "$ORCHARD_PKG_URL" | curl -fLsS -K - -o "$src" || { echo "ERROR: failed to download $ORCHARD_PKG_NAME from the host bridge (is wsmd running?)" >&2; exit 1; }
 
 typeset -a installed
 
@@ -1068,6 +1068,9 @@ fn request_guest_permissions(config: &WsmConfig, agent: &AgentClient) {
             println!("Permissions granted. You can close the macOS desktop window.");
             return;
         }
+        // A denied (not pending) folder or a briefly unreachable agent answers at once:
+        // do not spin.
+        std::thread::sleep(Duration::from_secs(2));
     }
     println!(
         "Some folders are still blocked. Run `wsm view` and click Allow, or allow orchard-agent in \

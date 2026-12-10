@@ -118,6 +118,17 @@ pub struct AgentClient {
     token: Option<String>,
 }
 
+/// Path secret of the host bridge's WebDAV share, derived from the bridge token.
+///
+/// macOS shows every mount's source URL to all local users, so the share must not carry the
+/// bridge token itself (which also authorizes running host programs through interop). The
+/// share uses this one-way derivation instead; orchard-agent computes the same value.
+pub fn webdav_secret(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("orchard-webdav:{token}").as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 impl AgentClient {
     /// Client for the agent at `addr`, authenticating with the local agent token if one exists.
     pub fn new(addr: impl Into<String>) -> Self {
@@ -415,8 +426,9 @@ impl AgentClient {
     pub fn setup_host_integration(&self, webdav_port: u16) -> Result<Value> {
         let mut payload = json!({ "cmd": "setup_host" });
         if let Some(token) = &self.token {
+            let secret = webdav_secret(token);
             payload["bridge_url"] =
-                Value::String(format!("http://10.0.2.2:{webdav_port}/{token}/Host"));
+                Value::String(format!("http://10.0.2.2:{webdav_port}/{secret}/Host"));
         }
         self.request_with_timeout(payload, Duration::from_secs(60))
     }
@@ -679,6 +691,19 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod webdav_secret_tests {
+    #[test]
+    fn matches_the_documented_derivation() {
+        // sha256("orchard-webdav:abc"); orchard-agent derives the same value in Swift.
+        assert_eq!(
+            super::webdav_secret("abc"),
+            "831f90e9e994c8c3dbd99b61418e6996266e4fd95856640abaf23bd7ec1e2609"
+        );
+        assert_ne!(super::webdav_secret("abc"), super::webdav_secret("abd"));
+    }
 }
 
 #[cfg(test)]

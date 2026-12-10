@@ -12,8 +12,11 @@
 //!   that resolve outside it are neither served, listed, copied from, nor written through.
 //!
 //! Both bind loopback by default; QEMU user networking reaches them from the guest as `10.0.2.2`.
-//! Every request must carry the shared token as its first path segment, and the `Host` header must
-//! name a loopback / QEMU gateway address (blocks DNS rebinding from host web pages).
+//! Every request must carry a secret as its first path segment, and the `Host` header must name a
+//! loopback / QEMU gateway address (blocks DNS rebinding from host web pages). The drops server
+//! (which also runs host programs through interop) takes only the raw bridge token; the WebDAV
+//! server takes only [`webdav_secret`] of it, because the WebDAV URL is the macOS mount source
+//! and `mount` shows it to every local macOS user.
 //!
 //! The WebDAV subset is implemented directly on hyper 1.x (already in the dependency tree through
 //! reqwest) rather than with a generic WebDAV crate: the bridge needs per-request policy that cuts
@@ -49,8 +52,10 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use wsm_core::{HostOs, SharedFolderConfig};
+use wsm_core::{DaemonConfig, HostOs, SharedFolderConfig};
 use wsm_integration::path_bridge::{BridgeRoot, bridge_roots};
+
+pub use wsm_integration::agent::webdav_secret;
 
 /// Default drops (drag and drop staging + host port discovery) port.
 pub const DEFAULT_DROPS_PORT: u16 = 47905;
@@ -100,6 +105,9 @@ pub struct HostBridgeConfig {
     pub drops_dir: PathBuf,
     /// Allow macOS to run host programs through `POST /<token>/interop/exec` (WSL interop).
     pub interop: bool,
+    /// Extra host ports never reported by `/host-ports` (on top of every Orchard instance's
+    /// port block, see `ports::is_orchard_port`). Use [`HostBridgeConfig::exclude_daemon_ports`].
+    pub excluded_ports: Vec<u16>,
 }
 
 impl HostBridgeConfig {
@@ -114,7 +122,20 @@ impl HostBridgeConfig {
             roots_provider: None,
             drops_dir,
             interop: false,
+            excluded_ports: Vec::new(),
         }
+    }
+
+    /// Never report the running daemon's own ports (control, guest agent, QMP, VNC, WebDriver,
+    /// bridge) to macOS, even when they were moved outside the default instance blocks.
+    pub fn exclude_daemon_ports(&mut self, d: &DaemonConfig) {
+        self.excluded_ports.extend(
+            [&d.control_addr, &d.guest_agent_addr, &d.qmp_addr, &d.vnc_addr]
+                .into_iter()
+                .filter_map(|a| ports::addr_port(a)),
+        );
+        self.excluded_ports
+            .extend([d.webdriver_port, d.bridge_drops_port, d.bridge_webdav_port]);
     }
 
     /// Defaults for this machine: roots from [`bridge_roots`] for the running host OS plus
@@ -210,9 +231,13 @@ pub async fn start_host_bridge(cfg: HostBridgeConfig) -> Result<HostBridgeHandle
     let webdav_addr = webdav_listener.local_addr()?;
 
     let mut excluded = ports::INTERNAL_EXCLUDED_PORTS.to_vec();
+    excluded.extend(cfg.excluded_ports);
     excluded.extend([drops_addr.port(), webdav_addr.port()]);
+    excluded.sort_unstable();
+    excluded.dedup();
 
     let state = Arc::new(BridgeState {
+        webdav_secret: webdav_secret(&cfg.token),
         token: cfg.token,
         roots: RootSet::new(cfg.roots, cfg.roots_provider),
         drops_dir: cfg.drops_dir,
@@ -226,7 +251,21 @@ pub async fn start_host_bridge(cfg: HostBridgeConfig) -> Result<HostBridgeHandle
     let host_changes = state.changes.subscribe();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let pruner = {
+        let state = state.clone();
+        let mut shutdown = shutdown_rx.clone();
+        async move {
+            let mut tick = tokio::time::interval(changes::PRUNE_INTERVAL);
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tick.tick() => state.changes.prune(),
+                }
+            }
+        }
+    };
     let tasks = vec![
+        tokio::spawn(pruner),
         tokio::spawn(accept_loop(
             drops_listener,
             state.clone(),
@@ -314,7 +353,10 @@ impl RootSet {
 }
 
 pub(crate) struct BridgeState {
+    /// Raw bridge token: the drops server's path secret.
     token: String,
+    /// [`webdav_secret`] of `token`: the WebDAV server's path secret.
+    webdav_secret: String,
     roots: RootSet,
     drops_dir: PathBuf,
     interop: bool,
@@ -366,7 +408,11 @@ async fn dispatch(state: &BridgeState, service: Service, req: Request<Incoming>)
     if !host_allowed(&req) {
         return status(StatusCode::FORBIDDEN);
     }
-    let Some(rest) = strip_token(req.uri().path(), &state.token).map(str::to_owned) else {
+    let secret = match service {
+        Service::Drops => &state.token,
+        Service::WebDav => &state.webdav_secret,
+    };
+    let Some(rest) = strip_token(req.uri().path(), secret).map(str::to_owned) else {
         return status(StatusCode::NOT_FOUND);
     };
     match service {
@@ -438,7 +484,34 @@ fn io_status(e: &std::io::Error) -> StatusCode {
     }
 }
 
-/// Read and discard the rest of a request body, keeping at most `max` bytes.
+/// Read a whole request body that must fit in `max` bytes. A larger body is drained (so the
+/// client reliably sees the answer on a healthy connection) and refused with 413; nothing of it
+/// is returned.
+async fn read_body_capped(body: Incoming, max: usize) -> std::result::Result<Bytes, StatusCode> {
+    let mut body = body;
+    let mut kept = Vec::new();
+    let mut too_large = false;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let Ok(data) = frame.into_data()
+            && !too_large
+        {
+            if data.len() > max - kept.len() {
+                too_large = true;
+                kept = Vec::new();
+            } else {
+                kept.extend_from_slice(&data);
+            }
+        }
+    }
+    if too_large {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(Bytes::from(kept))
+}
+
+/// Read and discard the rest of a request body, keeping at most `max` bytes (for bodies the
+/// handler ignores or only inspects, never for data that is stored).
 async fn read_body_limited(body: Incoming, max: usize) -> std::result::Result<Bytes, StatusCode> {
     let mut body = body;
     let mut kept = Vec::new();
