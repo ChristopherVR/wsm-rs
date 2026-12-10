@@ -131,6 +131,13 @@ enum Win32Cmd {
 }
 
 #[cfg(target_os = "windows")]
+impl Default for Win32DwmCompositor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl Win32DwmCompositor {
     pub fn new() -> Self {
         let (tx, rx) = crossbeam_channel::unbounded::<Win32Cmd>();

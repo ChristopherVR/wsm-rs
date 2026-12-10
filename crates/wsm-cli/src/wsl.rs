@@ -232,18 +232,37 @@ fn isolate_instance_firmware(cfg: &mut WsmConfig, dir: &Path) -> Result<bool> {
             continue;
         };
         let private = dir.join(file_name);
-        if !private.is_file() {
-            if !path.is_file() {
-                continue; // not installed yet; copied once it exists
-            }
-            std::fs::create_dir_all(dir)?;
-            // Copy under a temporary name so a failed copy never leaves a truncated image
-            // that a later call would mistake for a finished one.
-            let partial = dir.join(format!("{}.partial", file_name.to_string_lossy()));
-            std::fs::copy(&*path, &partial).with_context(|| {
+        // The config points outside the instance: either the import ran before the firmware
+        // existed, or the user chose a new file (`wsm -d <i> setup --opencore ...`). Either
+        // way the configured file is the one to use, so (re)copy it over any older private copy.
+        if !path.is_file() {
+            continue; // not installed yet; copied once it exists
+        }
+        std::fs::create_dir_all(dir)?;
+        // Copy under a temporary name unique to this process, then rename into place: a
+        // failed copy never leaves a truncated image, and two `wsm` processes doing this at
+        // once never write the same temporary file.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let partial = dir.join(format!(
+            "{}.{}-{nanos}.partial",
+            file_name.to_string_lossy(),
+            std::process::id()
+        ));
+        if let Err(e) = std::fs::copy(&*path, &partial) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e).with_context(|| {
                 format!("failed to copy {} to {}", path.display(), partial.display())
-            })?;
-            std::fs::rename(&partial, &private)?;
+            });
+        }
+        if let Err(e) = std::fs::rename(&partial, &private) {
+            let _ = std::fs::remove_file(&partial);
+            // Typically the instance is running and holds its current copy open.
+            return Err(e).with_context(|| {
+                format!("could not replace {} (is this instance running?)", private.display())
+            });
         }
         *path = private;
         changed = true;
@@ -701,6 +720,38 @@ mod tests {
         assert_eq!(std::fs::read(shared.join("OVMF_VARS.fd")).unwrap(), b"vars");
         // Idempotent.
         assert!(!isolate_instance_firmware(&mut cfg, &inst).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_newly_configured_firmware_file_replaces_the_private_copy() {
+        let root = scratch_dir("refresh");
+        let shared = root.join("firmware");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("OVMF_VARS.fd"), b"vars").unwrap();
+        std::fs::write(shared.join("OpenCore.qcow2"), b"old").unwrap();
+        let mut cfg = WsmConfig::default();
+        cfg.vm.ovmf_vars = shared.join("OVMF_VARS.fd");
+        cfg.vm.opencore_image = shared.join("OpenCore.qcow2");
+        let inst = root.join("instances").join("dev");
+        assert!(isolate_instance_firmware(&mut cfg, &inst).unwrap());
+
+        // `wsm -d dev setup --opencore <new file>` points the config at a new image.
+        let downloads = root.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("OpenCore.qcow2"), b"new").unwrap();
+        cfg.vm.opencore_image = downloads.join("OpenCore.qcow2");
+        assert!(isolate_instance_firmware(&mut cfg, &inst).unwrap());
+        assert_eq!(cfg.vm.opencore_image, inst.join("OpenCore.qcow2"));
+        assert_eq!(std::fs::read(&cfg.vm.opencore_image).unwrap(), b"new");
+        // The instance's own NVRAM copy is untouched.
+        assert_eq!(cfg.vm.ovmf_vars, inst.join("OVMF_VARS.fd"));
+        let leftovers = std::fs::read_dir(&inst)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
+            .count();
+        assert_eq!(leftovers, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

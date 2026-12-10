@@ -251,21 +251,7 @@ pub async fn start_host_bridge(cfg: HostBridgeConfig) -> Result<HostBridgeHandle
     let host_changes = state.changes.subscribe();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let pruner = {
-        let state = state.clone();
-        let mut shutdown = shutdown_rx.clone();
-        async move {
-            let mut tick = tokio::time::interval(changes::PRUNE_INTERVAL);
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    _ = tick.tick() => state.changes.prune(),
-                }
-            }
-        }
-    };
     let tasks = vec![
-        tokio::spawn(pruner),
         tokio::spawn(accept_loop(
             drops_listener,
             state.clone(),
