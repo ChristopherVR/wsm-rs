@@ -31,7 +31,10 @@ jobs:
 
       - name: Install QEMU x86_64 for bundling
         shell: pwsh
-        run: choco install qemu --no-progress -y
+        # Pinned to a build of an official QEMU release (2026.8.11 = QEMU 11.1.0): the newest
+        # Chocolatey packages are development snapshots whose exact source is not published,
+        # and every release must ship the corresponding QEMU source (GPL-2.0).
+        run: choco install qemu --version 2026.8.11 --no-progress -y
 
       - name: Build all-in-one Windows release bundle
         shell: pwsh
@@ -49,8 +52,10 @@ jobs:
         shell: pwsh
         run: |
           $line = Get-Content dist/orchard-wsm-windows-x86_64-full/runtime/licenses/QEMU-VERSION.txt -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($line -notmatch 'version (\d+\.\d+\.\d+)') { throw "cannot parse QEMU version from: $line" }
-          Invoke-WebRequest "https://download.qemu.org/qemu-$($Matches[1]).tar.xz" -OutFile dist/qemu-source-windows.tar.xz
+          if ($line -notmatch 'version (\d+)\.(\d+)\.(\d+)') { throw "cannot parse QEMU version from: $line" }
+          $ver = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+          if ([int]$Matches[3] -ge 90) { throw "bundled QEMU $ver is a development snapshot with no published source; pin a release build" }
+          Invoke-WebRequest "https://download.qemu.org/qemu-$ver.tar.xz" -OutFile dist/qemu-source-windows.tar.xz
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4

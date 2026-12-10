@@ -10,8 +10,8 @@ The components below are not part of Orchard's source code. They keep their own 
 | QEMU (`qemu-system-x86_64`, `qemu-img`, and on Windows its runtime DLLs) | GPL-2.0 (some parts LGPL-2.1 and others) | `runtime/licenses/QEMU-*` in each bundle, with the exact version in `runtime/licenses/QEMU-VERSION.txt` | <https://www.qemu.org/download/> (source tarballs for every release) |
 | OVMF / EDK2 UEFI firmware | BSD-2-Clause-Patent | `runtime/licenses/OVMF-copyright` (Linux bundle); QEMU's `share/` data (Windows bundle) | <https://github.com/tianocore/edk2> |
 
-The Windows bundle takes QEMU from the Windows QEMU builds (<https://qemu.weilnetz.de/>), whose
-installer also carries the matching source. The Linux bundle takes QEMU and OVMF from Ubuntu
+The Windows bundle takes QEMU from the Windows QEMU builds (<https://qemu.weilnetz.de/>) of an
+official QEMU release (never a development snapshot), so the upstream release tarball is its source. The Linux bundle takes QEMU and OVMF from Ubuntu
 packages; their exact versions are recorded in `runtime/licenses/PACKAGE-VERSIONS.txt`, and the
 corresponding source is available with `apt-get source qemu edk2`.
 
