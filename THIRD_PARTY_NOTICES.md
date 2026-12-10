@@ -3,27 +3,30 @@
 Orchard (`wsm-rs`) source code is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
 The components below are not part of Orchard's source code. They keep their own licenses.
 
-## Redistributed in the all-in-one release bundles
+## Redistributed in the Windows release (`orchard-windows-x64.zip`)
 
 | Component | License | Where its license ships | Source |
 |---|---|---|---|
-| QEMU (`qemu-system-x86_64`, `qemu-img`, and on Windows its runtime DLLs) | GPL-2.0 (some parts LGPL-2.1 and others) | `runtime/licenses/QEMU-*` in each bundle, with the exact version in `runtime/licenses/QEMU-VERSION.txt` | <https://www.qemu.org/download/> (source tarballs for every release) |
-| OVMF / EDK2 UEFI firmware | BSD-2-Clause-Patent | `runtime/licenses/OVMF-copyright` (Linux bundle); QEMU's `share/` data (Windows bundle) | <https://github.com/tianocore/edk2> |
+| QEMU (`qemu-system-x86_64`, `qemu-img` and their runtime DLLs) | GPL-2.0 (some parts LGPL-2.1 and others) | `runtime/licenses/QEMU-*`, with the exact version in `runtime/licenses/QEMU-VERSION.txt` | <https://www.qemu.org/download/> (source tarballs for every release) |
+| OVMF / EDK2 UEFI firmware | BSD-2-Clause-Patent | QEMU's `share/` data (`edk2-licenses.txt`) | <https://github.com/tianocore/edk2> |
 
 The Windows bundle takes QEMU from the Windows QEMU builds (<https://qemu.weilnetz.de/>) of an
-official QEMU release (never a development snapshot), so the upstream release tarball is its source. The Linux bundle takes QEMU and OVMF from Ubuntu
-packages; their exact versions are recorded in `runtime/licenses/PACKAGE-VERSIONS.txt`, and the
-corresponding source is available with `apt-get source qemu edk2`.
+official QEMU release (never a development snapshot), so the upstream release tarball is its
+source. `orchard-windows-x64-no-qemu.zip` contains no third-party binaries.
+
+The Linux release (`orchard-linux-x64.tar.gz`) contains only Orchard's own `wsm` and `wsmd`:
+QEMU and OVMF come from the user's distribution packages. (Releases v0.1.0 and v0.1.1 bundled
+Ubuntu's QEMU and OVMF in their Linux archive and published those Ubuntu source packages as
+`qemu-ovmf-source-linux.tar`.)
 
 ### Corresponding source (GPL-2.0)
 
 Every GitHub release publishes the corresponding source of the GPL software it bundles as
 release assets next to the binaries (GPL-2.0 section 3(a)):
 
-- `qemu-ovmf-source-linux.tar` - the exact Ubuntu source packages (`apt-get source qemu edk2`)
-  of the QEMU and OVMF binaries in the Linux bundle.
-- `qemu-source-windows.tar.xz` - the upstream QEMU release tarball matching the version in the
-  Windows bundle's `runtime/licenses/QEMU-VERSION.txt`.
+- `source-qemu-for-windows.tar.xz`: the upstream QEMU release tarball matching the version in
+  `runtime/licenses/QEMU-VERSION.txt` of `orchard-windows-x64.zip` (named
+  `qemu-source-windows.tar.xz` in v0.1.0 and v0.1.1).
 
 ### Written offer
 

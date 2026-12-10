@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   build-windows-bundle:
-    name: Build Windows Release (wsm + wsmd + QEMU + OVMF)
+    name: Build Windows release
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -41,8 +41,8 @@ jobs:
         timeout-minutes: 40
         run: .\scripts\build-bundle.ps1
 
-      # Keep every uploaded file directly under dist/ so the release assets stay flat
-      # (installers download them by bare name and verify them against SHA256SUMS.txt).
+      # Every uploaded file sits directly under dist/: installers download release assets by
+      # bare name and verify them against SHA256SUMS.txt.
       - name: Stage installer next to binaries
         shell: pwsh
         run: Copy-Item scripts/install.ps1 dist/install.ps1
@@ -51,11 +51,11 @@ jobs:
       - name: Fetch corresponding QEMU source
         shell: pwsh
         run: |
-          $line = Get-Content dist/orchard-wsm-windows-x86_64-full/runtime/licenses/QEMU-VERSION.txt -ErrorAction SilentlyContinue | Select-Object -First 1
+          $line = Get-Content dist/orchard-windows-x64/runtime/licenses/QEMU-VERSION.txt -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($line -notmatch 'version (\d+)\.(\d+)\.(\d+)') { throw "cannot parse QEMU version from: $line" }
           $ver = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
           if ([int]$Matches[3] -ge 90) { throw "bundled QEMU $ver is a development snapshot with no published source; pin a release build" }
-          Invoke-WebRequest "https://download.qemu.org/qemu-$ver.tar.xz" -OutFile dist/qemu-source-windows.tar.xz
+          Invoke-WebRequest "https://download.qemu.org/qemu-$ver.tar.xz" -OutFile dist/source-qemu-for-windows.tar.xz
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
@@ -63,31 +63,17 @@ jobs:
           name: windows-release
           if-no-files-found: error
           path: |
-            dist/orchard-wsm-windows-x86_64-full.zip
-            dist/wsm-windows-x86_64.exe
-            dist/wsmd-windows-x86_64.exe
+            dist/orchard-windows-x64.zip
+            dist/orchard-windows-x64-no-qemu.zip
             dist/install.ps1
-            dist/qemu-source-windows.tar.xz
+            dist/source-qemu-for-windows.tar.xz
 
   build-linux-bundle:
-    name: Build Linux Release (wsm + wsmd + QEMU + OVMF)
+    name: Build Linux release
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install QEMU x86_64 & OVMF for bundling
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf \
-            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev \
-            libxi-dev libx11-xcb-dev libxcb1-dev
 
       # Build on Ubuntu 22.04 (glibc 2.35) rather than the runner's newer Ubuntu, so the
       # binaries also run on Ubuntu 22.04+, Debian 12+, Fedora 36+ and similar.
@@ -109,20 +95,13 @@ jobs:
             [ "$(printf '%s\nGLIBC_2.35\n' "$need" | sort -V | tail -1)" = "GLIBC_2.35" ] || { echo "$b needs a newer glibc than 2.35"; exit 1; }
           done
 
-      - name: Build all-in-one Linux release bundle
+      # QEMU and OVMF are not bundled on Linux (they come from the user's distribution), so
+      # this release ships no GPL binaries for Linux and needs no source archive for it.
+      - name: Build Linux release archive
         run: SKIP_BUILD=1 bash ./scripts/build-bundle.sh
 
       - name: Stage installer next to binaries
         run: cp scripts/install.sh dist/install.sh
-
-      # GPL-2.0 3(a): ship the exact source packages of the bundled QEMU and OVMF.
-      - name: Fetch corresponding QEMU and OVMF source
-        run: |
-          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
-          sudo apt-get update
-          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
-          apt-get source --download-only qemu edk2
-          tar -cf "$GITHUB_WORKSPACE/dist/qemu-ovmf-source-linux.tar" .
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
@@ -130,11 +109,8 @@ jobs:
           name: linux-release
           if-no-files-found: error
           path: |
-            dist/orchard-wsm-linux-x86_64-full.tar.gz
-            dist/wsm-linux-x86_64
-            dist/wsmd-linux-x86_64
+            dist/orchard-linux-x64.tar.gz
             dist/install.sh
-            dist/qemu-ovmf-source-linux.tar
 
   publish-release:
     name: Publish GitHub Release
@@ -143,6 +119,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -155,11 +133,31 @@ jobs:
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      # Release notes: this version's CHANGELOG.md section, then the install guide from
+      # .github/release-notes.md with the version filled in.
+      - name: Write release notes
+        env:
+          TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+        run: |
+          ver="${TAG#v}"
+          awk -v v="$ver" '
+            $0 ~ "^## \\[?" v "\\]?( |$)" { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > changes.md
+          if ! grep -q '[^[:space:]]' changes.md; then
+            echo "CHANGELOG.md has no section for $ver" >&2
+            exit 1
+          fi
+          { echo "## What's new in $TAG"; cat changes.md; echo; sed "s/{{TAG}}/$TAG/g" .github/release-notes.md; } > release-notes.md
+          cat release-notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          name: Orchard ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          body_path: release-notes.md
           files: artifacts/*
 
   docker-image:

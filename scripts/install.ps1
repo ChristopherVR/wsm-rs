@@ -1,12 +1,16 @@
 # Orchard (wsm-rs) Windows Installer
 # Usage:
 #   irm https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.ps1 | iex
-#   .\install.ps1 -Version v0.1.0 -Full
+#   .\install.ps1 -Version v0.1.2         # a specific release
+#   .\install.ps1 -NoQemu                 # only wsm.exe and wsmd.exe; bring your own QEMU
 
 param(
     [string]$Repo = "ChristopherVR/wsm-rs",
     [string]$Version = "latest",
     [string]$InstallDir = "$env:LOCALAPPDATA\wsm-rs\bin",
+    # Install only wsm.exe and wsmd.exe, without the bundled QEMU and UEFI firmware.
+    [switch]$NoQemu,
+    # Kept for older instructions: the full bundle is now the default.
     [switch]$Full,
     # Override the download location (mirrors, testing). Defaults to the GitHub release.
     [string]$BaseUrl = ""
@@ -55,17 +59,34 @@ function Get-VerifiedAsset([string]$Name, [string]$Destination) {
 Write-Host "Installing Orchard (wsm-rs) to $InstallDir..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-if ($Full) {
+$asset = if ($NoQemu) { "orchard-windows-x64-no-qemu.zip" } else { "orchard-windows-x64.zip" }
+if ($sums.ContainsKey($asset)) {
+    $tmpZip = Join-Path $env:TEMP ("wsm-" + [Guid]::NewGuid().ToString("N") + ".zip")
+    $tmpDir = Join-Path $env:TEMP ("wsm-" + [Guid]::NewGuid().ToString("N"))
+    try {
+        Get-VerifiedAsset $asset $tmpZip
+        Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+        # The archive holds one folder named after it; install that folder's contents.
+        $src = Join-Path $tmpDir ([IO.Path]::GetFileNameWithoutExtension($asset))
+        if (-not (Test-Path $src)) { $src = $tmpDir }
+        Copy-Item -Path (Join-Path $src "*") -Destination $InstallDir -Recurse -Force
+    } finally {
+        Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    }
+} elseif (-not $NoQemu -and $sums.ContainsKey("orchard-wsm-windows-x86_64-full.zip")) {
+    # Releases up to v0.1.1 used other file names.
     $tmpZip = Join-Path $env:TEMP "orchard-wsm-windows-x86_64-full.zip"
     Get-VerifiedAsset "orchard-wsm-windows-x86_64-full.zip" $tmpZip
     Expand-Archive -Path $tmpZip -DestinationPath $InstallDir -Force
     Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
-} else {
+} elseif ($sums.ContainsKey("wsm-windows-x86_64.exe")) {
     Get-VerifiedAsset "wsm-windows-x86_64.exe" (Join-Path $InstallDir "wsm.exe")
-    # wsmd.exe is optional: `wsm` also auto-starts the built-in daemon (`wsm daemon`).
     if ($sums.ContainsKey("wsmd-windows-x86_64.exe")) {
         Get-VerifiedAsset "wsmd-windows-x86_64.exe" (Join-Path $InstallDir "wsmd.exe")
     }
+} else {
+    throw "Release '$Version' has no Windows download ($asset)."
 }
 
 # Add InstallDir to the User PATH permanently if not already present

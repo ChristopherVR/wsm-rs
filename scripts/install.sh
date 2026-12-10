@@ -2,18 +2,19 @@
 # Orchard (wsm-rs) Linux Installer
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.sh | bash -s -- --full
+#   curl -fsSL https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.sh | bash -s -- --version=v0.1.2
+#
+# Installs wsm and wsmd. QEMU and the OVMF UEFI firmware come from your distribution's packages.
 
 set -euo pipefail
 
 REPO="${WSM_REPO:-ChristopherVR/wsm-rs}"
 VERSION="${WSM_VERSION:-latest}"
 INSTALL_DIR="${WSM_INSTALL_DIR:-$HOME/.local/bin}"
-FULL=0
 
 for arg in "$@"; do
   case "$arg" in
-    --full) FULL=1 ;;
+    --full) ;; # kept for older instructions; QEMU now comes from the distribution
     --version=*) VERSION="${arg#*=}" ;;
     --dir=*) INSTALL_DIR="${arg#*=}" ;;
   esac
@@ -70,12 +71,13 @@ has_asset() {
 mkdir -p "$INSTALL_DIR"
 echo "Installing Orchard (wsm-rs) to $INSTALL_DIR..."
 
-if [ "$FULL" -eq 1 ]; then
-  fetch_verified "orchard-wsm-linux-x86_64-full.tar.gz"
-  tar -xzf "$TMP_DIR/orchard-wsm-linux-x86_64-full.tar.gz" -C "$INSTALL_DIR"
-  chmod +x "$INSTALL_DIR/wsm"
-  [ -f "$INSTALL_DIR/wsmd" ] && chmod +x "$INSTALL_DIR/wsmd"
+if has_asset "orchard-linux-x64.tar.gz"; then
+  fetch_verified "orchard-linux-x64.tar.gz"
+  tar -xzf "$TMP_DIR/orchard-linux-x64.tar.gz" -C "$TMP_DIR"
+  install -m 0755 "$TMP_DIR/orchard-linux-x64/wsm" "$INSTALL_DIR/wsm"
+  install -m 0755 "$TMP_DIR/orchard-linux-x64/wsmd" "$INSTALL_DIR/wsmd"
 else
+  # Releases up to v0.1.1 published the binaries on their own.
   fetch_verified "wsm-linux-x86_64"
   install -m 0755 "$TMP_DIR/wsm-linux-x86_64" "$INSTALL_DIR/wsm"
   if has_asset "wsmd-linux-x86_64"; then
@@ -110,6 +112,29 @@ esac
 echo ""
 echo "Orchard (wsm-rs) installed successfully!"
 "$INSTALL_DIR/wsm" --version
+
+# QEMU and OVMF come from the distribution: say exactly what to install if they are missing.
+have_ovmf=0
+for f in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd \
+         /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/edk2-ovmf/x64/OVMF_CODE.fd; do
+  [ -f "$f" ] && have_ovmf=1
+done
+if ! command -v qemu-system-x86_64 >/dev/null 2>&1 || [ "$have_ovmf" -eq 0 ]; then
+  echo ""
+  echo "Orchard needs QEMU and the OVMF UEFI firmware from your distribution. Install them with:"
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "  sudo apt install qemu-system-x86 qemu-utils ovmf"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "  sudo dnf install qemu-system-x86 qemu-img edk2-ovmf"
+  elif command -v pacman >/dev/null 2>&1; then
+    echo "  sudo pacman -S qemu-desktop edk2-ovmf"
+  elif command -v zypper >/dev/null 2>&1; then
+    echo "  sudo zypper install qemu-x86 qemu-tools qemu-ovmf-x86_64"
+  else
+    echo "  your distribution's QEMU (qemu-system-x86_64, qemu-img) and OVMF packages"
+  fi
+fi
+
 echo ""
 echo "Next steps:"
 echo "  1. Open a new shell (or run: export PATH=\"$INSTALL_DIR:\$PATH\")"
