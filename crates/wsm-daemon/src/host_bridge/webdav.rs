@@ -121,14 +121,9 @@ fn resolve<'a>(state: &BridgeState, segs: &'a [String]) -> Option<Target<'a>> {
     for s in rel {
         path.push(s);
     }
-    // Watch the folder macOS is looking at, so host edits there can invalidate its caches.
-    if path.is_dir() {
-        state.changes.watch_dir(&path);
-    } else if let Some(parent) = path.parent()
-        && parent.starts_with(&root.host_path)
-    {
-        state.changes.watch_dir(parent);
-    }
+    // Note the folder macOS is looking at, so host edits there can invalidate its caches
+    // (non-blocking: the change thread stats, canonicalizes and watches it).
+    state.changes.note_access(&path, &root.host_path);
     Some(Target::Fs { root, rel, path })
 }
 
@@ -233,53 +228,71 @@ enum Reach {
 }
 
 /// Error if writing `path` would modify a read-only root's host folder, whichever root the
-/// request came through. Drive roots (`C`, `root`) overlap the shares, so a share's
-/// `read_only` flag alone protects only its alias. With [`Reach::Tree`] a target that contains
-/// a read-only folder is refused too (deleting or moving `C:\Users` must not take a read-only
-/// `C:\Users\me\code` with it). Blocking.
+/// request came through: drive roots (`C`, `root`) overlap the shares, so a share's
+/// `read_only` flag alone would protect only its alias.
+///
+/// `roots` are every bridge root's `(host_path, read_only)`. The closest root folder strictly
+/// enclosing the target decides (a writable share nested in a read-only one stays writable,
+/// a read-only share nested in a writable one or in a drive stays read-only; a root folder
+/// itself is an entry of its parent, so creating, deleting or renaming it is decided by the
+/// root above it). With [`Reach::Tree`] a target that contains a read-only root is refused too
+/// (deleting or moving `C:\Users` must not take a read-only `C:\Users\me\code` with it).
+/// Blocking.
 fn writable_blocking(
-    read_only: &[PathBuf],
+    roots: &[(PathBuf, bool)],
     path: &Path,
     last: Last,
     reach: Reach,
 ) -> Result<(), StatusCode> {
     let target = canonical_location(path, last);
     let ci = cfg!(windows);
-    for ro in read_only {
-        let ro = canonical_location(ro, Last::Follow);
-        if host_path_within(&target, &ro, ci)
-            || (reach == Reach::Tree && host_path_within(&ro, &target, ci))
-        {
+    let depth = |p: &Path| p.components().count();
+    let mut closest: Option<(usize, bool, PathBuf)> = None;
+    for (host_path, read_only) in roots {
+        let root = canonical_location(host_path, Last::Follow);
+        if reach == Reach::Tree && *read_only && host_path_within(&root, &target, ci) {
             tracing::debug!(
-                "host bridge refused write to {} (read-only {})",
+                "host bridge refused {} (contains read-only {})",
                 path.display(),
-                ro.display()
+                root.display()
             );
             return Err(StatusCode::FORBIDDEN);
         }
+        let encloses = host_path_within(&target, &root, ci) && depth(&target) > depth(&root);
+        if encloses && closest.as_ref().is_none_or(|(d, _, _)| depth(&root) > *d) {
+            closest = Some((depth(&root), *read_only, root));
+        }
     }
-    Ok(())
+    match closest {
+        Some((_, true, root)) => {
+            tracing::debug!(
+                "host bridge refused write to {} (read-only {})",
+                path.display(),
+                root.display()
+            );
+            Err(StatusCode::FORBIDDEN)
+        }
+        _ => Ok(()),
+    }
 }
 
-/// Async wrapper of [`writable_blocking`] against the current read-only roots.
+/// Async wrapper of [`writable_blocking`] against the current roots.
 async fn writable(
     state: &BridgeState,
     path: &Path,
     last: Last,
     reach: Reach,
 ) -> Result<(), StatusCode> {
-    let read_only: Vec<PathBuf> = state
-        .roots
-        .snapshot()
-        .iter()
-        .filter(|r| r.read_only)
-        .map(|r| r.host_path.clone())
-        .collect();
-    if read_only.is_empty() {
+    let snapshot = state.roots.snapshot();
+    if !snapshot.iter().any(|r| r.read_only) {
         return Ok(());
     }
+    let roots: Vec<(PathBuf, bool)> = snapshot
+        .iter()
+        .map(|r| (r.host_path.clone(), r.read_only))
+        .collect();
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || writable_blocking(&read_only, &path, last, reach))
+    tokio::task::spawn_blocking(move || writable_blocking(&roots, &path, last, reach))
         .await
         .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
 }
@@ -793,14 +806,14 @@ async fn put(state: &BridgeState, req: Request<Incoming>, segs: Vec<String>) -> 
             Err(code) => return status(code),
         };
         let name = segs.last().cloned().unwrap_or_default();
-        return match state
+        let existed = state
             .litter
-            .put(litter::key(&segs), name, LitterEntry::File(data))
-        {
-            Ok(true) => status(StatusCode::NO_CONTENT),
-            Ok(false) => status(StatusCode::CREATED),
-            Err(litter::StoreFull) => status(StatusCode::INSUFFICIENT_STORAGE),
-        };
+            .put(litter::key(&segs), name, LitterEntry::File(data));
+        return status(if existed {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::CREATED
+        });
     }
     let target = match resolve(state, &segs) {
         Some(t) => t,
@@ -855,11 +868,12 @@ async fn mkcol(state: &BridgeState, req: Request<Incoming>, segs: Vec<String>) -
     }
     if litter::is_litter_path(&segs) {
         let name = segs.last().cloned().unwrap_or_default();
-        return match state.litter.put(litter::key(&segs), name, LitterEntry::Dir) {
-            Ok(true) => status(StatusCode::METHOD_NOT_ALLOWED),
-            Ok(false) => status(StatusCode::CREATED),
-            Err(litter::StoreFull) => status(StatusCode::INSUFFICIENT_STORAGE),
-        };
+        let existed = state.litter.put(litter::key(&segs), name, LitterEntry::Dir);
+        return status(if existed {
+            StatusCode::METHOD_NOT_ALLOWED
+        } else {
+            StatusCode::CREATED
+        });
     }
     let target = match resolve(state, &segs) {
         Some(t) => t,

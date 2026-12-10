@@ -1186,7 +1186,8 @@ async fn oversized_finder_metadata_is_refused_not_truncated() {
 }
 
 /// `[[shared_folders]] read_only = true` must hold for the folder itself, not just its alias:
-/// the drive root (`C`, `root`) exposes the same files read-write.
+/// the drive root (`C`, `root`) exposes the same files read-write. The closest enclosing root
+/// decides, so a writable share nested inside the read-only one stays writable.
 #[tokio::test]
 async fn read_only_share_cannot_be_written_through_another_root() {
     let dir = std::env::temp_dir().join(format!(
@@ -1194,7 +1195,9 @@ async fn read_only_share_cannot_be_written_through_another_root() {
         wsm_integration::random_token_hex(8).unwrap()
     ));
     let ro = dir.join("parent").join("ro");
+    let inner = ro.join("inner");
     std::fs::create_dir_all(ro.join("sub")).unwrap();
+    std::fs::create_dir_all(&inner).unwrap();
     std::fs::write(ro.join("readme.txt"), b"read me").unwrap();
     std::fs::write(dir.join("w.txt"), b"w").unwrap();
     let roots = vec![
@@ -1207,6 +1210,11 @@ async fn read_only_share_cannot_be_written_through_another_root() {
             name: "ro".into(),
             host_path: ro.clone(),
             read_only: true,
+        },
+        BridgeRoot {
+            name: "rwin".into(),
+            host_path: inner.clone(),
+            read_only: false,
         },
     ];
     let mut cfg = HostBridgeConfig::new(TOKEN, roots, dir.join("drops"));
@@ -1266,6 +1274,27 @@ async fn read_only_share_cannot_be_written_through_another_root() {
         send("DELETE", "/all/parent/ok.txt", None, "").await,
         StatusCode::NO_CONTENT
     );
+
+    // The writable share nested inside the read-only one, through either root.
+    for (method, p, dest, want) in [
+        ("PUT", "/all/parent/ro/inner/a.txt", None, StatusCode::CREATED),
+        ("PUT", "/rwin/b.txt", None, StatusCode::CREATED),
+        ("MKCOL", "/all/parent/ro/inner/d", None, StatusCode::CREATED),
+        ("MOVE", "/all/parent/ro/inner/a.txt", Some("/all/parent/ro/inner/a2.txt"), StatusCode::CREATED),
+        ("DELETE", "/rwin/b.txt", None, StatusCode::NO_CONTENT),
+        ("DELETE", "/all/parent/ro/inner/d", None, StatusCode::NO_CONTENT),
+        // The nested share's folder itself is an entry of the read-only folder.
+        ("DELETE", "/all/parent/ro/inner", None, StatusCode::FORBIDDEN),
+        ("MOVE", "/all/parent/ro/inner", Some("/all/elsewhere"), StatusCode::FORBIDDEN),
+        // Out of the writable share into the read-only folder around it.
+        ("MOVE", "/rwin/a2.txt", Some("/all/parent/ro/a3.txt"), StatusCode::FORBIDDEN),
+        ("COPY", "/rwin/a2.txt", Some("/all/parent/ro/a3.txt"), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(send(method, p, dest, "x").await, want, "{method} {p} -> {dest:?}");
+    }
+    assert_eq!(std::fs::read(inner.join("a2.txt")).unwrap(), b"x");
+    assert_absent(&ro.join("a3.txt"));
+    assert_absent(&dir.join("elsewhere"));
 
     assert_eq!(std::fs::read(ro.join("readme.txt")).unwrap(), b"read me");
     assert!(ro.join("sub").is_dir());
