@@ -86,7 +86,16 @@ Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md" $bundleDir
 $qemuLicenses = Get-ChildItem -Path $QemuDir -File | Where-Object { $_.Name -match '^(COPYING|LICENSE)' }
 if (-not $qemuLicenses) { throw "QEMU license files (COPYING) not found in $QemuDir; refusing to redistribute QEMU without them." }
 $qemuLicenses | ForEach-Object { Copy-Item $_.FullName (Join-Path $licOut ("QEMU-" + $_.Name)) }
-(& (Join-Path $QemuDir "qemu-system-x86_64.exe") --version | Select-Object -First 1) | Set-Content (Join-Path $licOut "QEMU-VERSION.txt")
+# Read the version without running QEMU: on a headless build machine a QEMU error dialog
+# (for example a missing DLL) would wait forever for a click.
+$qemuExe = Join-Path $QemuDir "qemu-system-x86_64.exe"
+$qemuVersion = ""
+$versionFile = Join-Path $QemuDir "VERSION"
+if (Test-Path $versionFile) { $qemuVersion = (Get-Content $versionFile -TotalCount 1).Trim() }
+if ($qemuVersion -notmatch '^\d+\.\d+\.\d+') { $qemuVersion = (Get-Item $qemuExe).VersionInfo.ProductVersion }
+if ($qemuVersion -notmatch '^(\d+\.\d+\.\d+)') { throw "cannot determine the bundled QEMU version from $QemuDir" }
+"QEMU emulator version $($Matches[1])" | Set-Content (Join-Path $licOut "QEMU-VERSION.txt")
+Write-Host "    QEMU version $($Matches[1])"
 
 Write-Host "[4/4] Creating single archive dist\orchard-wsm-windows-x86_64-full.zip..."
 $zipPath = Join-Path $distRoot "orchard-wsm-windows-x86_64-full.zip"
