@@ -254,11 +254,11 @@ Each imported instance gets its own disk, `wsm.toml`, and block of loopback port
 
 ### Linux Requirements
 - **OS**: 64-bit Linux kernel with **KVM** (`/dev/kvm`) and optional `vhost-vsock` (`/dev/vhost-vsock`)
+- **Distribution**: glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+ and similar)
 - **Display & Audio**: Wayland (`xdg-shell`) or X11, plus PipeWire or PulseAudio
 - **Memory**: 8 GB RAM minimum (16 GB+ recommended)
 - **Graphics**: Vulkan-capable GPU (`libvulkan.so.1` / Mesa or vendor ICD)
 - **Runtime**: QEMU x86_64 (`qemu-system-x86_64`) + OVMF firmware
-- **Note**: seamless per-app windows are not implemented on Linux yet; the VM, shell, Safari WebDriver, and MCP server work.
 
 ---
 
