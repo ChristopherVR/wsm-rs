@@ -46,7 +46,10 @@ wsm apps --sync-shortcuts    # create a Start Menu shortcut for each of them
 
 - is named `<App> (macOS)`, so it never collides with a Windows app of the same name (Calculator, Maps, Notes);
 - carries the app's real icon, converted from macOS into a Windows `.ico`;
-- runs `wsm run "<App>"`, so the app opens as its own window with no console window left behind.
+- runs `wsm run "<App>"`, so the app opens as its own window with no console window left behind;
+- carries the app's taskbar identity (AppUserModelID `Orchard.macOS.App.<Name>`), the same one the app's running windows use.
+
+That shared identity makes the shortcut and the app's windows one taskbar button. Pinning a running macOS window (right-click its taskbar button, **Pin to taskbar**) pins that app, with its own name and icon, and the pinned button runs `wsm run "<App>"`. Without it, Windows would pin `wsm.exe`. The window sets this itself, so pinning works for apps without a Start Menu shortcut too; the icon comes from the `.ico` Orchard caches in `<data>\icons` the first time the app opens.
 
 Running the sync again removes shortcuts for apps you have since uninstalled from macOS. Versions before 0.1.3 wrote icon-less `.cmd` files into a folder called "WSM macOS Apps"; the sync deletes that folder.
 
@@ -56,7 +59,7 @@ To make a shortcut for a single app:
 wsm shortcut Safari
 ```
 
-`wsm shortcut <app>` writes `<App> (macOS).lnk` to the same Start Menu folder and to your Windows Desktop. The help text lists `--desktop` as an option, but it is on by default and the current version has no way to turn it off, so a Desktop copy is always made.
+`wsm shortcut <app>` writes `<App> (macOS).lnk` to the same Start Menu folder, and with `--desktop` also to your Windows Desktop. Shortcuts are written directly through the Windows shell (`IShellLinkW`), without PowerShell.
 
 Both commands wake a paused VM first, because the icons come from macOS.
 
@@ -105,6 +108,14 @@ wsm start --gui   # start the VM (if needed) and open the desktop window
 ```
 
 Both accept `--win-frame` for a standard Windows 11 title bar. `wsm view --addr <host:port>` connects to a different VNC address than the one in `wsm.toml`.
+
+Seamless mode keeps the Dock hidden and the desktop icons off (`wsm trim` sets this up), so `wsm view` shows the wallpaper and the menu bar only. To see the complete macOS desktop, Dock and desktop icons included:
+
+```bash
+wsm view --desktop
+```
+
+`--desktop` saves the current Dock and desktop-icon settings in macOS (`~/Library/Application Support/Orchard/desktop-mode.saved`), shows both, and puts the saved settings back when you close the window. If the window does not close normally (for example the VM stops), the next `wsm view` restores them.
 
 ## Install apps
 

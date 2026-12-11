@@ -24,7 +24,9 @@ Checks the host without touching the VM. It reports:
 | Hypervisor | `READY`. `NOT AVAILABLE` means neither WHPX nor KVM in WSL 2 (Windows), or KVM (Linux), is available; see [macOS does not start](#macos-does-not-start) |
 | Apple SMC key | Whether the key is present and valid. macOS does not boot without it; see [The Apple SMC key](apple-smc-key.md) |
 | Vulkan Loader | `READY`, or `MISSING` if no Vulkan loader is installed |
-| reims-vgpu Metal3 | `READY` or `FALLBACK (vmware-svga)`. Fallback is normal unless you installed `reims-vgpu`; see [GPU acceleration](gpu.md) |
+| GPU, GPU check | The GPU `reims-vgpu` would use, and `PASS` when a GPU has Vulkan 1.3 and `shaderInt64`, or `FAIL: <reason>` |
+| reims-vgpu | `installed (<ROM path>)` or `not installed` |
+| Graphics | What macOS starts with: `reims-vgpu (GPU acceleration)` or `basic (vmware-svga)`, and why; see [GPU acceleration](gpu.md#which-graphics-macos-gets) |
 | QEMU Binary | A path. `Not found in PATH` means QEMU is missing |
 | Display Server, Audio Backend | What the windows and sound will use |
 | Logical CPUs, System Memory | With the recommended VM vCPUs and RAM |
@@ -78,6 +80,28 @@ $env:RUST_LOG = "info"; wsm daemon   # Windows PowerShell
 - **`reims-vgpu`:** turn on the **Windows Hypervisor Platform** feature, restart, and install `reims-vgpu`.
 
 Orchard uses `reims-vgpu` on WHPX when it is installed, otherwise QEMU in WSL 2. Set `WSM_HYPERVISOR=whpx` or `WSM_HYPERVISOR=wsl` to override.
+
+### `wsm install-os` stops at the preflight
+
+Before it downloads anything, `wsm install-os` checks the host and prints one line per check:
+
+```text
+Preflight:
+  [OK  ] Disk space  C:\: 312.4 GiB free, macOS needs 84.0 GiB
+  [OK  ] Memory      macOS gets 8192 MiB; host has 32768 MiB, 21000 MiB free, 40000 MiB committable
+  [FAIL] Hypervisor  neither Windows Hypervisor Platform nor WSL2 KVM is available
+                     Turn on Intel VT-x or AMD-V (SVM) in the BIOS/UEFI; ...
+  [OK  ] qemu-img    C:\Program Files\qemu\qemu-img.exe
+```
+
+| Check | Fails when | Fix |
+|---|---|---|
+| Disk space | The drive holding `[vm] disk_image` has less free space than the disk size (`--disk-gb`, 80 GiB by default, minus what an existing disk image already holds) plus about 4 GiB for the recovery image. A warning means less than 10 GiB would be left. | Free space, use a smaller `--disk-gb` (64 minimum), or put the disk elsewhere with `wsm setup --disk-image <path>`. |
+| Memory | The host cannot give macOS `[vm] memory_mb` plus 512 MiB for QEMU and keep 2 GiB, or that much memory cannot be committed right now (free RAM plus free page file or swap). A warning means less RAM is free than macOS will use. | Close programs, enlarge the page file or swap, or lower the memory with `wsm resources --memory <MiB>`. |
+| Hypervisor | No WHPX or WSL 2 KVM (Windows), or no usable `/dev/kvm` (Linux). A warning on Windows means WHPX is on but `reims-vgpu` is not installed: stock QEMU does not boot macOS on WHPX. | See [No hardware virtualization](#no-hardware-virtualization). On Linux, add yourself to the `kvm` group if `/dev/kvm` exists but cannot be opened. |
+| qemu-img | QEMU's `qemu-img` is missing. | Install QEMU (`winget install SoftwareFreedomConservancy.QEMU` or your distribution's `qemu-utils`). |
+
+`wsm install-os --force` continues after a failed check.
 
 ### macOS hangs right after the boot loader (Windows)
 
@@ -184,6 +208,14 @@ When anything seems stuck, `wsm view` shows the whole macOS desktop, including a
 4. **Was the app built for Apple silicon only?** Orchard's macOS is an Intel Mac, and `wsm install` reports arm64-only apps with `... is Apple Silicon only ... and cannot run on x86_64 macOS`.
 5. **Linux: menus are cut off at the window edge.** Your compositor lacks the protocol needed for menus as separate surfaces; see [Linux differences](gui-apps.md#linux-differences).
 
+## macOS windows stay black or the display freezes (reims-vgpu)
+
+With `reims-vgpu`, a GPU driver that resets its Vulkan device ("device lost") leaves every macOS window black until QEMU restarts. This happens mostly on AMD (and some Intel) integrated graphics with little memory of their own. `wsmd` watches the QEMU log: after the first loss it restarts macOS on the GPU, and after a second loss within a day it switches to basic graphics (VMware SVGA) and records that in `gpu-fallback.json` in the data folder. A GPU below `reims-vgpu`'s floor (QEMU refuses to start) switches at once.
+
+- `wsm gpu info` shows the switch and its reason.
+- To get GPU acceleration back, raise the integrated GPU's memory in the BIOS/UEFI ("UMA Frame Buffer Size" 2 GB or 4 GB on AMD, "DVMT Pre-Allocated" or "iGPU Memory" on Intel), then run `wsm gpu reset` and restart macOS (`wsm stop`, then any command).
+- `[gpu] backend = "reims"` keeps the GPU regardless; `[gpu] backend = "basic"` never uses it. See [GPU acceleration](gpu.md#automatic-fallback-to-basic-graphics).
+
 ## Installing a package fails
 
 - **`ERROR: package installer failed`** for a `.pkg`: package installs use `sudo -n`, which fails if your macOS account needs a password for `sudo`. Install it from the macOS desktop (`wsm view`) instead.
@@ -203,7 +235,11 @@ Orchard uses these loopback ports on the host for the default instance:
 | 5900 | QEMU VNC display (read by Orchard's windows) |
 | 4444 | Safari WebDriver |
 
-Each additional instance gets its own block (47910-47916 for the second, and so on; VNC 5901, WebDriver 44441). If another program already uses one of these ports, change it in the `[daemon]` section of that instance's `wsm.toml` (`control_addr`, `guest_agent_addr`, `qmp_addr`, `vnc_addr`, `webdriver_port`, `bridge_drops_port`, `bridge_webdav_port`) and run `wsm --shutdown` so the next command starts with the new ports. Port 4444 often clashes with a local Selenium Grid.
+Each additional instance gets its own block (47910-47916 for the second, and so on; VNC 5901, WebDriver 44441).
+
+You usually do not need to do anything: before `wsmd` or the VM starts, `wsm` checks these ports, including the ranges Windows reserves for Hyper-V, WSL 2 and WinNAT, and moves a taken one to a free port 100 (or a multiple of 100) higher. It prints each move (`wsm: WebDriver (safaridriver) port 4444 is in use by another program; using 4544 (daemon.webdriver_port)`) and saves it in that instance's `wsm.toml`. See [Port preflight](networking.md#port-preflight). Port 4444 often clashes with a local Selenium Grid; after a move, WebDriver clients must use the new port (`wsm safari --webdriver` prints the URL).
+
+To choose ports yourself, change them in the `[daemon]` section of that instance's `wsm.toml` (`control_addr`, `guest_agent_addr`, `qmp_addr`, `vnc_addr`, `webdriver_port`, `bridge_drops_port`, `bridge_webdav_port`) and run `wsm --shutdown` so the next command starts with the new ports. If `wsm` reports that no free port was found, this is the way out. To see the reserved ranges on Windows, run `netsh int ipv4 show excludedportrange protocol=tcp`.
 
 Localhost forwarding of macOS servers to the host skips ports that are already in use on the host, so a server on such a port is not reachable from the host until you free the port.
 

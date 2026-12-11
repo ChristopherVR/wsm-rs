@@ -134,7 +134,7 @@ All keys required.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `backend` | string | `"auto"` | `auto`, `vulkan` or `software`. Not used. |
+| `backend` | string | `"auto"` | Guest graphics. `auto`: `reims-vgpu` when it is installed, a host GPU passes the Vulkan check (Vulkan 1.3 and `shaderInt64`), and no automatic fallback is recorded; basic graphics otherwise. `reims`: always `reims-vgpu` when installed, even if the check fails. `basic`: VMware SVGA without the host GPU. The older values `vulkan` and `software` mean `reims` and `basic`. See [GPU acceleration](gpu.md#which-graphics-macos-gets). |
 | `shader_worker_threads` | integer | Half the logical CPUs, between 2 and 8 | Threads for Metal-to-SPIR-V shader translation (`wsm-shader-*`). |
 | `tile_worker_threads` | integer | Logical CPUs, between 2 and 16 | Threads for dirty-tile diffing (`wsm-tile-*`). |
 | `shader_cache_dir` | path | `<data>/cache/shaders` | On-disk shader cache. |

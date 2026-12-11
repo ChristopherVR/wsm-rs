@@ -27,10 +27,17 @@ pub struct ViewerOptions {
     pub window_id: Option<u32>,
 }
 
-pub fn run_native_vnc_viewer(addr: &str, title: &str, windows_frame: bool) -> anyhow::Result<()> {
+pub fn run_native_vnc_viewer(
+    addr: &str,
+    agent_addr: &str,
+    title: &str,
+    windows_frame: bool,
+) -> anyhow::Result<()> {
     run_viewer_with_options(ViewerOptions {
         vnc_addr: addr.to_string(),
-        agent_addr: Some("127.0.0.1:47901".to_string()),
+        // The instance's own agent port (it may have moved off 47901, or belong to a second
+        // instance).
+        agent_addr: Some(agent_addr.to_string()),
         title: title.to_string(),
         windows_frame,
         seamless_app: None,
@@ -2640,6 +2647,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             WM_DESTROY => {
                 CLOSED_FLAG.store(true, Ordering::SeqCst);
                 let _ = unsafe { KillTimer(Some(hwnd), 1) };
+                wsm_integration::win_shell::clear_window_app_identity(hwnd);
                 if let Some(s) = &shared_opt {
                     s.flush_held_inputs();
                 }
@@ -2649,13 +2657,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         }
     }
 
-    // Distinct Windows 11 AppUserModelID per macOS app
+    // Distinct Windows 11 AppUserModelID per macOS app (the same one its Start Menu shortcut
+    // carries, so both share a taskbar button).
     let app_model_id = if let Some(app_name) = &opts.seamless_app {
-        let clean: String = app_name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .collect();
-        format!("Orchard.macOS.App.{clean}")
+        wsm_integration::shortcuts::app_user_model_id(app_name)
     } else {
         "Orchard.macOS.Desktop".to_string()
     };
@@ -2671,6 +2676,15 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             .or_else(|| ag.get_app_icon_bgra("/System/Library/CoreServices/Finder.app", 64)),
         _ => None,
     };
+
+    // Cache the app's icon as .ico: a pinned taskbar button (RelaunchIconResource) and the Start
+    // Menu shortcut show it.
+    if let (Some(app_name), Some((sz, pixels))) = (&opts.seamless_app, &fetched_icon) {
+        let ico = wsm_integration::shortcuts::app_icon_ico_path(app_name);
+        if !ico.is_file() {
+            let _ = crate::agent_client::write_bgra_as_ico(*sz, pixels, &ico);
+        }
+    }
 
     let app_icon = unsafe {
         let (size, bgra) = if let Some((sz, pixels)) = fetched_icon {
@@ -2797,6 +2811,22 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             None,
         )
     }?;
+    // Taskbar identity: pinning this window pins `wsm run <App>` with the app's name and icon,
+    // and the window groups with the app's Start Menu shortcut.
+    if let Some(app_name) = &opts.seamless_app {
+        use wsm_integration::shortcuts::{app_icon_ico_path, app_relaunch_command, app_shortcut_label};
+        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("wsm.exe"));
+        let ico = app_icon_ico_path(app_name);
+        let icon_resource = format!("{},0", if ico.is_file() { ico.display() } else { exe.display() });
+        // Best effort: without it the window still works, it just pins as wsm.exe.
+        let _ = wsm_integration::win_shell::set_window_app_identity(
+            hwnd,
+            &app_model_id,
+            &app_relaunch_command(&exe, app_name),
+            &format!("{} (macOS)", app_shortcut_label(app_name)),
+            &icon_resource,
+        );
+    }
     unsafe {
         DragAcceptFiles(hwnd, true);
         if let Some(ic) = app_icon {

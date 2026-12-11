@@ -5,12 +5,24 @@ into its GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+- Windows taskbar identity for macOS app windows: each window carries its app's AppUserModelID plus relaunch properties (`wsm run "<App>"`, the app's name, and its cached `.ico`), so pinning a running Mac window pins that app instead of `wsm.exe`. Start Menu shortcuts carry the same AppUserModelID, so an app's shortcut and its windows share one taskbar button.
+- Real GPU check: the Vulkan probe creates an instance and lists every physical GPU with its name, vendor, type, Vulkan version, driver version and `shaderInt64`. `reims-vgpu` needs Vulkan 1.3 and `shaderInt64` on a real GPU; `wsm gpu info` and `wsm doctor` show the devices, the result with its reason, and the graphics macOS will start with.
+- `[gpu] backend` now works: `auto` (default), `reims` or `basic`. The older values `vulkan` and `software` still parse.
+- Automatic fallback to basic graphics (VMware SVGA): with `backend = "auto"`, macOS starts without `reims-vgpu` when no GPU passes the check. `wsmd` watches the QEMU log for `reims-vgpu` GPU faults, restarts macOS once after a device loss, and switches to basic graphics after a second loss within a day or when the GPU is below the floor. The switch is kept in `gpu-fallback.json`; `wsm gpu reset` clears it.
+- Port preflight: before `wsmd` or the VM starts, `wsm` checks every port the instance uses (control, agent, QMP, VNC, WebDriver, host bridge), including the ranges Windows reserves for Hyper-V, WSL 2 and WinNAT. A taken port moves to a free one 100 (or a multiple) higher; `wsm` prints the move and saves it in the instance's `wsm.toml`.
+- `wsm install-os` preflight before anything is downloaded: free space on the disk image's drive (disk size plus the recovery image), memory (RAM and committable memory), hypervisor (WHPX, WSL 2 KVM, or `/dev/kvm` with permission), and `qemu-img`, each with a fix. `--force` continues anyway.
+- `wsm view --desktop` shows the whole macOS desktop, Dock and desktop icons included, and hides them again when the window closes.
+
 ### Changed
 - `wsmd` applies these macOS settings once per macOS session, and `wsm agent install` and `wsm trim` apply them right away.
 - `orchard-agent` 2.1.0 (still protocol 2): `ping` and `version` report when the agent started, and its long-running loops release memory on every pass.
 - `wsm install-os`, `wsm setup` and `wsm upgrade-macos` still refuse macOS 27 and later, but now say that it cannot be installed directly and point to `wsm macos27`.
 - The xHCI controller has 8 USB 2 and 8 USB 3 ports (was 4 and 4 without `reims-vgpu`, 7 and 7 with it), so a phone fits next to keyboard, tablet, Bluetooth and webcam.
 - USB devices on the QEMU command line get a stable id (`usb-05ac-12a8`) so they can be detached while macOS runs; duplicate and invalid IDs in `wsm.toml` are left out instead of stopping QEMU.
+- Start Menu and Desktop shortcuts are written through the Windows shell (`IShellLinkW`) instead of a PowerShell script.
+- `wsm.toml` is written atomically (temporary file, then rename), so a crash or a full disk never leaves a truncated config.
+- With `reims-vgpu`, the VNC display follows `[daemon] vnc_addr` instead of always using port 5900.
 
 ### Fixed
 - Host drives (WebDAV): MOVE and COPY with `Overwrite: T` no longer delete the existing destination first. It is renamed aside, the new item is moved or copied into place, and only then is the old one deleted; if the rename fails (a file open in another Windows program, access denied) or a copy fails part way (disk full), the old item is put back.
@@ -19,6 +31,7 @@ into its GitHub release notes.
 - Host drives: a MOVE between drives no longer deletes source members it could not copy (links that point outside the shared folder). They stay at the source and the reply is 207 Multi-Status listing them. Real files with Finder metadata names (for example `.hidden` or `Backups.backupdb`) are now moved too, as a move on the same drive does.
 - Host drives: the bridge's temporary files are never listed in Finder.
 - Host drives: a `Range` header with several ranges, or with a `+` sign, is ignored and the whole file is sent.
+- `wsm view` and `wsm start --gui` talked to the default instance's agent port (47901) even for another instance.
 
 ### Security
 - QEMU's QMP monitor no longer listens on TCP `127.0.0.1:47902`. QMP has no authentication and can run host commands, and a web page could reach a loopback TCP port. It is now an AF_UNIX socket in a folder only your account can open (`run/qmp-<port>.sock` in the data folder). With the WSL 2 KVM backend the socket is in your WSL home and `wsmd` reaches it through `wsl.exe` with `socat` or `python3`. On Windows this needs Windows 10 1803 or later and QEMU 7.2 or later. `qmp_addr = "tcp:..."` restores the old behavior.

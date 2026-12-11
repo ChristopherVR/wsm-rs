@@ -13,6 +13,7 @@ pub mod usb;
 pub use lifecycle::{VmBackendKind, VmLifecycleManager, VmState, VmStatusReport};
 pub use qemu::{
     QemuCommandSpec, build_macos_qemu_command, build_macos_qemu_command_with_display,
+    build_macos_qemu_command_with_graphics, configured_graphics, reims_runtime_installed,
     windows_path_to_wsl,
 };
 pub use qmp::{BlockingQmp, QmpClient, QmpError};

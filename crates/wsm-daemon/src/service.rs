@@ -99,6 +99,19 @@ fn is_reserved_host_port(port: u16) -> bool {
     matches!(port, 4444 | 5900..=5999 | 44441..=44539 | 47900..=48899)
 }
 
+/// The last `max` bytes of a log file (lossy UTF-8; empty if unreadable).
+fn read_log_tail(path: &std::path::Path, max: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(max)));
+    let mut buf = Vec::new();
+    let _ = f.take(max).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -106,37 +119,9 @@ fn epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Whether nothing on the host listens on `port` on loopback or any wildcard address, so a
-/// forward can take it. Binding only `127.0.0.1` is not enough: on Windows that succeeds even
-/// while a host server listens on `0.0.0.0:port` (without `SO_EXCLUSIVEADDRUSE`), and QEMU's
-/// more specific loopback forward would then steal the server's local traffic.
-fn host_port_free(port: u16) -> bool {
-    use std::io::ErrorKind;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
-    // Each probe is its own call so its listener is closed before the next bind.
-    fn probe(addr: SocketAddr) -> std::io::Result<()> {
-        TcpListener::bind(addr).map(drop)
-    }
-    if probe((Ipv4Addr::LOCALHOST, port).into()).is_err() {
-        return false;
-    }
-    for addr in [
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
-        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
-    ] {
-        match probe(addr) {
-            Ok(()) => {}
-            // Taken, or reserved/excluded by the OS (Windows reports WSAEACCES for those).
-            Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
-                return false;
-            }
-            // No IPv6 on this host (or similar): nothing can be listening there.
-            Err(_) => {}
-        }
-    }
-    true
-}
+// Whether nothing on the host listens on `port`, so a forward can take it (shared with the
+// port preflight in `wsm`).
+use wsm_core::ports::host_port_free;
 
 /// Localhost forwards installed in one QEMU process. Forwards live inside QEMU's user-mode
 /// network stack, so a new QEMU (restart, crash) starts with none, whatever this set says.
@@ -171,6 +156,11 @@ impl WsmDaemon {
             simulator_mode,
         ));
         let vgpu = Arc::new(VgpuEngine::new(&config.gpu));
+        // `[gpu] backend = "auto"` starts on basic graphics when no GPU meets reims-vgpu's floor.
+        vm.set_gpu_floor(vgpu.vulkan().floor());
+        if let Some(problem) = &vgpu.vulkan().problem {
+            info!(%problem, "host GPU check");
+        }
         let backend = create_platform_compositor(headless_compositor);
         let compositor = Arc::new(CompositorManager::new(
             backend,
@@ -810,9 +800,14 @@ impl WsmDaemon {
             Ok(p) => p,
             Err(_) => return,
         };
+        // This instance's own ports may have been moved off the defaults by the port preflight.
+        let own: Vec<u16> = wsm_core::ports::instance_ports(&self.config.daemon)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
         let wanted: std::collections::BTreeSet<u16> = ports
             .into_iter()
-            .filter(|p| *p >= 1024 && !is_reserved_host_port(*p))
+            .filter(|p| *p >= 1024 && !is_reserved_host_port(*p) && !own.contains(p))
             .collect();
         let current = self.forwarded_ports.lock().ports.clone();
         let Ok(mut qmp) = wsm_hypervisor::QmpClient::connect(&self.vm.qmp_endpoint()).await
@@ -840,6 +835,66 @@ impl WsmDaemon {
                 }
                 Err(e) => debug!(port, error = %e, "hostfwd_add failed"),
             }
+        }
+    }
+
+    /// Look at the QEMU log of the current reims-vgpu launch for a GPU fault and act on it once
+    /// per launch: restart on the GPU after a first device loss, switch to basic graphics after
+    /// a second loss within a day or when the GPU is below reims-vgpu's floor.
+    async fn check_gpu_fault(&self, handled_launch: &mut u64) {
+        use wsm_core::gpu_fallback::{
+            GpuAction, GpuFallbackState, GpuFault, GraphicsChoice, gpu_action, gpu_fault_in_log,
+        };
+        let (graphics, launch) = self.vm.launched_graphics();
+        if graphics != Some(GraphicsChoice::Reims) || launch == *handled_launch {
+            return;
+        }
+        let state = self.vm.status().state;
+        if !matches!(state, VmState::Running | VmState::Error) {
+            return;
+        }
+        let log_path = wsm_core::default_data_dir().join("logs").join("qemu.log");
+        let log = tokio::task::spawn_blocking(move || read_log_tail(&log_path, 256 * 1024))
+            .await
+            .unwrap_or_default();
+        let fault = gpu_fault_in_log(&log);
+        if fault == GpuFault::None {
+            return;
+        }
+        *handled_launch = launch;
+        let path = GpuFallbackState::default_path();
+        let mut st = GpuFallbackState::load(&path);
+        let now = epoch_secs();
+        let losses = if fault == GpuFault::DeviceLost { st.record_loss(now) } else { 0 };
+        let action = gpu_action(fault, losses);
+        warn!(?fault, losses, ?action, "reims-vgpu reported a GPU fault");
+        match action {
+            GpuAction::Nothing => return,
+            GpuAction::TellUser => {
+                let _ = st.save(&path);
+                return;
+            }
+            GpuAction::RestartOnGpu => {}
+            GpuAction::UseBasic => {
+                let reason = if fault == GpuFault::DeviceLost { "device-lost" } else { "below-floor" };
+                st.record_fallback(reason, now);
+                warn!(reason, "switching macOS to basic graphics (vmware-svga); `wsm gpu reset` goes back");
+            }
+        }
+        if let Err(e) = st.save(&path) {
+            warn!(error = %e, "could not save gpu-fallback.json");
+        }
+        // An explicit `[gpu] backend = "reims"` keeps the GPU: restarting would only lose the
+        // device again, so leave the VM to the user after the first restart.
+        if action == GpuAction::UseBasic && self.config.gpu.backend == wsm_core::GpuBackendKind::Reims {
+            warn!("[gpu] backend = \"reims\" keeps the GPU; not restarting macOS again");
+            return;
+        }
+        if state == VmState::Running {
+            let _ = self.vm.stop(false).await;
+        }
+        if let Err(e) = self.vm.start().await {
+            warn!(error = %e, "restart after GPU fault failed");
         }
     }
 
@@ -895,6 +950,19 @@ impl WsmDaemon {
                     } else {
                         paused_at = None;
                     }
+                }
+            });
+        }
+
+        // reims-vgpu GPU faults: restart once after a device loss, switch to basic graphics after
+        // a second loss within a day or a refusal at start (see wsm_core::gpu_fallback).
+        if !self.simulator_mode {
+            let gpu = Arc::clone(&self);
+            tokio::spawn(async move {
+                let mut handled_launch = 0u64;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    gpu.check_gpu_fault(&mut handled_launch).await;
                 }
             });
         }

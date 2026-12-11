@@ -4007,6 +4007,7 @@ dependencies = [
  "memmap2",
  "parking_lot",
  "serde",
+ "serde_json",
  "sha2",
  "sysinfo",
  "thiserror 2.0.21",

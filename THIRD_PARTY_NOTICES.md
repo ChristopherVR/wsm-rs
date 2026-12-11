@@ -81,6 +81,34 @@ Rust rewrite with other changes) and says so. WSM's NOTICE: "WSM - Windows Subsy
 Copyright 2026 mxhm11cr and WSM contributors. https://github.com/mxhm11cr/WSM. Original WSM code
 and documentation are licensed under Apache-2.0, unless a file states otherwise."
 
+Parts adapted from WSM, Copyright 2026 mxhm11cr and WSM contributors, licensed under the
+Apache License 2.0 and modified for Orchard (each file carries a header saying so):
+
+- `crates/wsm-gpu/src/vulkan_probe.rs`: the device-level Vulkan floor check (Vulkan 1.3,
+  `VK_INCOMPLETE` handling), from `src/wsm-core/src/host_probe.cpp`.
+- `crates/wsm-core/src/gpu_fallback.rs`: the QEMU log markers for GPU faults and the
+  "restart once, then switch to VMware SVGA" rule, from
+  `src/wsm-runtime/include/wsm/graphics_fallback.hpp`.
+- `crates/wsm-integration/src/win_shell.rs`: the order of the taskbar relaunch properties,
+  from `src/wsm-compositor/src/compositor.cpp`.
+
+Reimplemented from WSM's documented behavior without copying code: the port move in steps
+of 100 (`crates/wsm-core/src/ports.rs`, after WSM PR #118) and the setup preflight checks
+(`crates/wsm-core/src/preflight.rs`).
+
+WSM's NOTICE file reads (its title dash replaced by a colon):
+
+```text
+WSM: Windows Subsystem for macOS
+Copyright 2026 mxhm11cr and WSM contributors
+https://github.com/mxhm11cr/WSM
+
+Original WSM code and documentation are licensed under Apache-2.0, unless a
+file states otherwise. Preserve applicable copyright, license and attribution
+notices when redistributing it, and identify modified files as required by
+that license. This notice does not replace the license terms.
+```
+
 ## Rust dependencies
 
 Rust crate dependencies and their licenses are listed in `Cargo.lock` and can be audited with

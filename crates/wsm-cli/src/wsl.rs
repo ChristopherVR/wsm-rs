@@ -295,6 +295,25 @@ pub fn list_instances() -> Vec<String> {
     names
 }
 
+/// Host ports every other instance is configured with (so a moved port never takes one).
+pub fn other_instance_ports(current_cfg: &Path) -> std::collections::BTreeSet<u16> {
+    let mut out = std::collections::BTreeSet::new();
+    for name in list_instances() {
+        let path = instance_config_path(&name);
+        if path == current_cfg || !path.is_file() {
+            continue;
+        }
+        if let Ok(cfg) = WsmConfig::load_or_default(&path) {
+            out.extend(
+                wsm_core::ports::instance_ports(&cfg.daemon)
+                    .into_iter()
+                    .map(|(_, p)| p),
+            );
+        }
+    }
+    out
+}
+
 async fn instance_state(config: &WsmConfig) -> VmState {
     match tokio::time::timeout(
         std::time::Duration::from_secs(2),

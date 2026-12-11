@@ -83,7 +83,23 @@ Orchard uses a fixed block of loopback ports for each instance. The default inst
 
 Each imported instance gets its own block: index `N` (1 to 99) uses `47900 + 10 x N` and up for the control, agent, QMP, drops and WebDAV ports, VNC `5900 + N`, and WebDriver `44440 + N`. See [Manage instances](instances.md).
 
-These ranges are excluded from localhost forwarding in both directions, for every possible instance, not only the running one: `4444`, `5900` to `5999`, `44441` to `44539` and `47900` to `48899`. Ports a running daemon was configured with outside those ranges are excluded too. If one of these ports is already taken on your host, change it in that instance's `wsm.toml`.
+These ranges are excluded from localhost forwarding in both directions, for every possible instance, not only the running one: `4444`, `5900` to `5999`, `44441` to `44539` and `47900` to `48899`. Ports a running daemon was configured with outside those ranges are excluded too.
+
+### Port preflight
+
+Before a command starts `wsmd` or the VM (`wsm start`, `wsm run`, `wsm view`, `wsm shell`, `wsm install-os` and the other commands that need macOS), `wsm` checks every port in the table above for that instance:
+
+- it must be free on `127.0.0.1`, `0.0.0.0`, `::` and `::1`;
+- on Windows it must not be inside a range Windows reserved for Hyper-V, WSL 2 or WinNAT (`netsh int ipv4 show excludedportrange protocol=tcp`). Those ports cannot be opened even though nothing listens on them.
+
+A port that fails moves to the first free port 100 higher (then 200, 300, ...), staying below `49152`, and never onto a port another instance is configured with. Steps of 100 also step out of the reserved blocks, which Windows hands out in blocks of 100. `wsm` prints each move and saves the new ports in the instance's `wsm.toml`, for example:
+
+```text
+wsm: WebDriver (safaridriver) port 4444 is in use by another program; using 4544 (daemon.webdriver_port)
+wsm: saved the new ports in C:\Users\you\AppData\Roaming\wsm-rs\wsm\config\wsm.toml
+```
+
+The check is skipped while the instance's VM is running (its own processes hold the ports). If `wsmd` is idle with a port that has to move, `wsm` stops that `wsmd`, and the next command starts it with the new ports. When no free port is found, the command stops and names the ports; set others in `[daemon]` by hand. Moved ports only affect the host side: macOS still sees the agent on `47901` and `safaridriver` on `4444`.
 
 ## Security of the host-side ports
 
