@@ -5,6 +5,18 @@ into its GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+- Mouse wheel and touchpad scroll like on Windows and Linux: Orchard turns off macOS natural scrolling once. New `[input] natural_scrolling` setting (default `false`).
+- macOS follows the host's time zone (Windows zones are mapped to IANA names), when macOS starts and whenever the host's zone changes. New `[guest] sync_time_zone` setting (default `true`). Needs passwordless `sudo` in macOS, or `wsm trim --password` once.
+- Seamless windows no longer go black or locked after a while: the macOS screensaver is off and asks for no password, and `orchard-agent` keeps the display awake with a power assertion (plus `pmset displaysleep 0` and no screen lock with administrator rights).
+- Setup Assistant's screens (the `DidSee*` keys for macOS 14 to 26) are marked as seen once per macOS build, so the screens it shows after a macOS update do not cover your apps.
+- iOS Simulator devices booted from Xcode, the Simulator menu or `simctl` are tuned automatically, not only those started with `wsm ios boot`.
+- `wsm run Xcode` runs Xcode's first-launch setup again when it is needed (for example after Xcode updates) and warns when macOS has less than 8192 MiB of memory.
+
+### Changed
+- `wsmd` applies these macOS settings once per macOS session, and `wsm agent install` and `wsm trim` apply them right away.
+- `orchard-agent` 2.1.0 (still protocol 2): `ping` and `version` report when the agent started, and its long-running loops release memory on every pass.
+
 ### Fixed
 - Host drives (WebDAV): MOVE and COPY with `Overwrite: T` no longer delete the existing destination first. It is renamed aside, the new item is moved or copied into place, and only then is the old one deleted; if the rename fails (a file open in another Windows program, access denied) or a copy fails part way (disk full), the old item is put back.
 - Host drives: COPY and moves between drives copy into a temporary name first, so a failed copy never leaves a partial file or folder under the destination name.

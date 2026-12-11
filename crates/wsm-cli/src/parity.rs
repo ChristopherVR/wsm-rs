@@ -175,8 +175,132 @@ pub fn cmd_trim(config: &WsmConfig, sudo_password: Option<String>, force: bool) 
     if code != 0 {
         bail!("guest trim script exited with code {code}");
     }
+    apply_guest_settings(config, &agent, sudo_password.as_deref(), force);
     Ok(())
 }
+
+/// Apply the guest profile (scroll direction, no screensaver or display sleep, Setup Assistant
+/// keys) and, with `[guest] sync_time_zone`, the host's time zone. wsmd does the same on its
+/// own once per macOS session; this runs it now, optionally with the sudo password for the
+/// steps that need administrator rights. Problems are reported, never fatal.
+fn apply_guest_settings(
+    config: &WsmConfig,
+    agent: &AgentClient,
+    sudo_password: Option<&str>,
+    force_zone: bool,
+) {
+    use wsm_integration::guest_settings::{
+        TimeZoneOutcome, apply_guest_profile, apply_time_zone, host_time_zone,
+    };
+    match apply_guest_profile(agent, config.input.natural_scrolling, sudo_password) {
+        Ok(summary) if summary.contains("admin=0") => println!(
+            "macOS settings applied (scroll direction, no screensaver, Setup Assistant keys). \
+             Display sleep and the screen lock need administrator rights: run `wsm trim --password`."
+        ),
+        Ok(_) => println!(
+            "macOS settings applied (scroll direction, no screensaver or display sleep, Setup Assistant keys)."
+        ),
+        Err(e) => eprintln!("warning: could not apply macOS settings: {e:#}"),
+    }
+    if !config.guest.sync_time_zone {
+        return;
+    }
+    let Some(zone) = host_time_zone() else {
+        eprintln!("warning: could not read this computer's time zone; macOS keeps its own.");
+        return;
+    };
+    match apply_time_zone(agent, &zone, sudo_password, force_zone) {
+        Ok(TimeZoneOutcome::Set) => println!("macOS time zone set to {zone}."),
+        Ok(TimeZoneOutcome::Unchanged) => println!("macOS time zone: {zone}."),
+        Ok(TimeZoneOutcome::KeptUserChoice) => println!(
+            "macOS time zone left as chosen in macOS (host: {zone}; `wsm trim --force` applies it)."
+        ),
+        Ok(TimeZoneOutcome::NeedsAdmin) => println!(
+            "macOS needs an administrator password to set its time zone to {zone}: run `wsm trim --password`."
+        ),
+        Ok(TimeZoneOutcome::UnknownZone) => {
+            eprintln!("warning: macOS does not know the time zone {zone}.")
+        }
+        Err(e) => eprintln!("warning: {e:#}"),
+    }
+}
+
+/// Whether a `wsm run` target names Xcode (`Xcode`, `Xcode.app`, `Xcode-16.4.0`, the bundle id,
+/// or a path to an Xcode bundle).
+pub fn is_xcode_target(target: &str) -> bool {
+    let t = target.trim().trim_end_matches(['/', '\\']).to_ascii_lowercase();
+    let name = t.rsplit(['/', '\\']).next().unwrap_or(&t);
+    let name = name.strip_suffix(".app").unwrap_or(name);
+    name == "xcode"
+        || name == "com.apple.dt.xcode"
+        || name == "xcode-beta"
+        || name
+            .strip_prefix("xcode-")
+            .and_then(|v| v.chars().next())
+            .is_some_and(|c| c.is_ascii_digit())
+}
+
+/// Memory below which Xcode runs out of room while indexing or building (WSM uses the same
+/// 8 GB guidance).
+pub const XCODE_MIN_MEMORY_MB: u64 = 8192;
+
+/// Before opening Xcode: warn when macOS has less memory than Xcode needs, and finish Xcode's
+/// first-launch setup (also needed after every Xcode update) so Xcode does not stop at the
+/// "Install additional components" password dialog. Never fatal.
+pub fn prepare_xcode_launch(config: &WsmConfig, agent: &AgentClient, target: &str) {
+    if config.vm.memory_mb < XCODE_MIN_MEMORY_MB {
+        eprintln!(
+            "warning: macOS has {} MB of memory; Xcode works best with at least {XCODE_MIN_MEMORY_MB} MB. \
+             Change it with `wsm resources --memory {XCODE_MIN_MEMORY_MB}` and restart macOS (`wsm --shutdown`).",
+            config.vm.memory_mb
+        );
+    }
+    let check = [("ORCHARD_XCODE", target), ("ORCHARD_CHECK_ONLY", "1")];
+    match agent.exec_shell_env(XCODE_FIRST_LAUNCH_SCRIPT, &check, Duration::from_secs(30)) {
+        Ok(r) if r.stdout.trim() == "NEEDED" => {}
+        _ => return,
+    }
+    println!(
+        "Xcode needs its first-launch components (first start or after an update); installing them..."
+    );
+    let env = [("ORCHARD_XCODE", target)];
+    match agent.exec_shell_env(XCODE_FIRST_LAUNCH_SCRIPT, &env, Duration::from_secs(900)) {
+        Ok(r) if r.timed_out => eprintln!("warning: Xcode's first-launch setup did not finish in 15 minutes."),
+        Ok(r) => match r.stdout.trim() {
+            "INSTALLED" | "READY" => println!("Xcode's components are installed."),
+            "NEEDS_ADMIN" => println!(
+                "Xcode will ask for your macOS password to install its components \
+                 (passwordless sudo is not set up)."
+            ),
+            other => eprintln!(
+                "warning: Xcode's first-launch setup failed ({other}): {}",
+                r.stderr.trim()
+            ),
+        },
+        Err(e) => eprintln!("warning: could not run Xcode's first-launch setup: {e:#}"),
+    }
+}
+
+/// Finds the Xcode bundle (`$ORCHARD_XCODE` if it is a path, else the default and versioned
+/// bundles in /Applications), checks `xcodebuild -checkFirstLaunchStatus`, and runs the
+/// first-launch setup with `sudo -n` when needed. With `$ORCHARD_CHECK_ONLY=1` it only prints
+/// `NEEDED` or `READY`. Prints `NOXCODE` when no Xcode is installed.
+const XCODE_FIRST_LAUNCH_SCRIPT: &str = r#"setopt NULL_GLOB
+a=""
+case "$ORCHARD_XCODE" in
+  /*.app|/*.app/) a="${ORCHARD_XCODE%/}" ;;
+  *) for c in "/Applications/${ORCHARD_XCODE%.app}.app" /Applications/Xcode.app /Applications/Xcode-*.app(On) /Applications/Xcode*.app; do
+       [[ -x "$c/Contents/Developer/usr/bin/xcodebuild" ]] && { a="$c"; break; }
+     done ;;
+esac
+x="$a/Contents/Developer/usr/bin/xcodebuild"
+[[ -n "$a" && -x "$x" ]] || { echo NOXCODE; exit 0; }
+if "$x" -checkFirstLaunchStatus >/dev/null 2>&1; then echo READY; exit 0; fi
+[[ "${ORCHARD_CHECK_ONLY:-0}" == 1 ]] && { echo NEEDED; exit 0; }
+sudo -n true >/dev/null 2>&1 || { echo NEEDS_ADMIN; exit 0; }
+sudo -n "$x" -license accept >/dev/null 2>&1
+if sudo -n "$x" -runFirstLaunch >/dev/null 2>&1; then echo INSTALLED; else echo FAILED; exit 1; fi
+"#;
 
 /// Tune booted iOS Simulator devices for lighter CPU usage (WSM `wsm-sim-tune.sh` parity).
 pub fn cmd_sim_tune(config: &WsmConfig) -> Result<()> {
@@ -200,6 +324,8 @@ xcrun simctl list devices booted 2>/dev/null | sed -nE 's/.*\(([0-9A-F-]{36})\) 
         run launchctl disable "system/com.apple.$s"
         run launchctl bootout "system/com.apple.$s"
     done
+    # Same marker orchard-agent uses, so it does not tune this device again.
+    touch "$devices/$udid/data/Library/Preferences/.orchard-tuned" 2>/dev/null
     echo "TUNED $udid"
     count=$((count + 1))
 done
@@ -1020,6 +1146,7 @@ pub fn cmd_agent_install(config: &WsmConfig) -> Result<()> {
                     .unwrap_or("1.x")
             );
             request_guest_permissions(config, &fresh);
+            apply_guest_settings(config, &fresh, None, false);
             return Ok(());
         }
         if std::time::Instant::now() > deadline {
@@ -1122,7 +1249,28 @@ fn daemon_vm_state(control_addr: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_kcpassword, redact_diagnostic_text, validate_resource_limits};
+    use super::{
+        encode_kcpassword, is_xcode_target, redact_diagnostic_text, validate_resource_limits,
+    };
+
+    #[test]
+    fn recognizes_xcode_targets() {
+        for t in [
+            "Xcode",
+            "xcode.app",
+            "Xcode-16.4.0",
+            "Xcode-16.4.0.app",
+            "Xcode-beta",
+            "com.apple.dt.Xcode",
+            "/Applications/Xcode.app",
+            "/Applications/Xcode-26.0.app/",
+        ] {
+            assert!(is_xcode_target(t), "{t}");
+        }
+        for t in ["Safari", "XcodeHelper", "Xcodes", "xcode-select", "Instruments", ""] {
+            assert!(!is_xcode_target(t), "{t}");
+        }
+    }
 
     #[test]
     fn encodes_apple_kcpassword_with_12_byte_padding_and_xor_table() {

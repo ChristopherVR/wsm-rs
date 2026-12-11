@@ -52,6 +52,37 @@ pub struct WsmDaemon {
     host_mounted: std::sync::atomic::AtomicBool,
     /// Consecutive automount checks the agent did not answer.
     automount_misses: AtomicU64,
+    /// What the guest-settings task last applied in macOS.
+    guest_settings: parking_lot::Mutex<GuestSettingsState>,
+}
+
+/// Guest profile and time zone already applied, per agent session.
+#[derive(Debug, Default)]
+struct GuestSettingsState {
+    /// Agent session the profile was applied in: the agent's start time, or 0 for agents
+    /// that do not report one (then once per VM run).
+    session: Option<u64>,
+    /// Host time zone last handed to macOS (applied or not), so it is retried only when
+    /// the host zone or the agent session changes.
+    zone: Option<String>,
+}
+
+impl GuestSettingsState {
+    /// Note the agent session seen now; a new session (macOS or the agent restarted) means
+    /// everything is applied again. Returns whether the profile should be applied.
+    fn observe_session(&mut self, session: u64) -> bool {
+        if self.session != Some(session) {
+            self.session = None;
+            self.zone = None;
+            return true;
+        }
+        false
+    }
+
+    /// Whether the host zone `zone` still has to be handed to macOS.
+    fn zone_pending(&self, zone: &str) -> bool {
+        self.zone.as_deref() != Some(zone)
+    }
 }
 
 /// Ports the subsystem itself uses on host loopback; never forward guest listeners onto them.
@@ -190,6 +221,7 @@ impl WsmDaemon {
             forwarded_ports: parking_lot::Mutex::new(LocalhostForwards::default()),
             host_mounted: std::sync::atomic::AtomicBool::new(false),
             automount_misses: AtomicU64::new(0),
+            guest_settings: parking_lot::Mutex::new(GuestSettingsState::default()),
         })
     }
 
@@ -692,6 +724,70 @@ impl WsmDaemon {
         }
     }
 
+    /// Keep macOS settings in step with the host: the guest profile (scroll direction, no
+    /// screensaver or display sleep, Setup Assistant keys) once per agent session, and the
+    /// host's time zone whenever it or the session changes (`[guest] sync_time_zone`).
+    async fn sync_guest_settings(&self) {
+        let session = match self.agent_call(|a| a.version()).await {
+            Ok(v) if v.get("protocol").and_then(serde_json::Value::as_u64).unwrap_or(0) >= 2 => {
+                v.get("started").and_then(serde_json::Value::as_u64).unwrap_or(0)
+            }
+            _ => return, // macOS booting, signed out, or an agent too old for the token
+        };
+        let apply_profile = self.guest_settings.lock().observe_session(session);
+        if apply_profile {
+            let natural = self.config.input.natural_scrolling;
+            match self
+                .agent_call(move |a| {
+                    wsm_integration::guest_settings::apply_guest_profile(a, natural, None)
+                })
+                .await
+            {
+                Ok(summary) => {
+                    info!(%summary, "applied macOS guest settings");
+                    self.guest_settings.lock().session = Some(session);
+                }
+                Err(e) => {
+                    debug!(error = %e, "could not apply macOS guest settings yet");
+                    return;
+                }
+            }
+        }
+        if !self.config.guest.sync_time_zone {
+            return;
+        }
+        let Some(zone) = wsm_integration::guest_settings::host_time_zone() else {
+            return;
+        };
+        if !self.guest_settings.lock().zone_pending(&zone) {
+            return;
+        }
+        let z = zone.clone();
+        match self
+            .agent_call(move |a| wsm_integration::guest_settings::apply_time_zone(a, &z, None, false))
+            .await
+        {
+            Ok(outcome) => {
+                use wsm_integration::guest_settings::TimeZoneOutcome;
+                match outcome {
+                    TimeZoneOutcome::Set => info!(%zone, "set the macOS time zone"),
+                    TimeZoneOutcome::NeedsAdmin => warn!(
+                        %zone,
+                        "macOS needs an administrator password to change its time zone; run `wsm trim --password` once"
+                    ),
+                    TimeZoneOutcome::UnknownZone => {
+                        warn!(%zone, "macOS does not know the host's time zone")
+                    }
+                    TimeZoneOutcome::Unchanged | TimeZoneOutcome::KeptUserChoice => {
+                        debug!(%zone, ?outcome, "macOS time zone left as is")
+                    }
+                }
+                self.guest_settings.lock().zone = Some(zone);
+            }
+            Err(e) => debug!(error = %e, "could not set the macOS time zone"),
+        }
+    }
+
     /// Mirror guest TCP listeners onto host localhost (WSL-style `localhostForwarding`).
     /// `qemu_pid` is the QEMU process the tracked forwards belong to (see
     /// [`LocalhostForwards::observe`]).
@@ -853,6 +949,20 @@ impl WsmDaemon {
             });
         }
 
+        if !self.simulator_mode {
+            let gs = Arc::clone(&self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    if gs.vm.status().state == VmState::Running {
+                        gs.sync_guest_settings().await;
+                    } else {
+                        *gs.guest_settings.lock() = GuestSettingsState::default();
+                    }
+                }
+            });
+        }
+
         if self.config.vm.localhost_forwarding && !self.simulator_mode {
             let fwd = Arc::clone(&self);
             tokio::spawn(async move {
@@ -898,6 +1008,22 @@ impl WsmDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_settings_follow_agent_sessions_and_host_zone() {
+        let mut st = GuestSettingsState::default();
+        assert!(st.observe_session(100));
+        st.session = Some(100);
+        assert!(st.zone_pending("Europe/Berlin"));
+        st.zone = Some("Europe/Berlin".into());
+        // Same session: nothing to do until the host zone changes.
+        assert!(!st.observe_session(100));
+        assert!(!st.zone_pending("Europe/Berlin"));
+        assert!(st.zone_pending("Africa/Johannesburg"));
+        // The agent restarted: profile and zone are applied again.
+        assert!(st.observe_session(200));
+        assert!(st.zone_pending("Europe/Berlin"));
+    }
 
     #[test]
     fn port_held_on_a_wildcard_address_is_busy() {
