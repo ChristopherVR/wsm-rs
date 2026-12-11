@@ -160,23 +160,29 @@ pub fn lit_fraction(frame: &Frame) -> f64 {
 }
 
 /// Recovery's Terminal window: its background over more than 5 % of the screen. That is a
-/// dark slate (about 38,44,56) in some Recoveries, and the flat dark grey 30,30,30 of the
-/// dark appearance in macOS 15.4's Recovery, whose desktop is a darker gradient (15 to 26)
-/// and whose language list uses the same grey over less than 3 %. Recovery's own windows are
-/// lighter (50,50,50 and up), so nothing is ever typed into them (where Return would start an
-/// action).
+/// dark slate (about 38,44,56), as in macOS 26 Tahoe's Recovery, or the flat dark grey 30,30,30
+/// of macOS 15.4's Recovery. Tahoe's own Recovery windows (language list, Time Machine) use
+/// that grey too, over 20 % of the screen, so it only counts in the top-left area where
+/// Terminal's first window opens (x under 28 %, y under 50 %): those windows are centered and
+/// start right of it. Nothing is ever typed into Recovery's own windows, where Return would
+/// start an action (measured live on both Recoveries).
 pub fn terminal_visible(frame: &Frame) -> bool {
     if !frame.valid() {
         return false;
     }
+    let near = |v: u8, t: i32, d: i32| (v as i32 - t).abs() <= d;
+    let (w, h) = (frame.width, frame.height);
     let (mut n, mut hit) = (0usize, 0usize);
-    for [r, g, b] in frame.samples(6) {
-        n += 1;
-        let near = |v: u8, t: i32, d: i32| (v as i32 - t).abs() <= d;
-        let slate = near(r, 38, 12) && near(g, 44, 12) && near(b, 56, 12) && b as i32 >= r as i32 + 8;
-        let tahoe_dark = near(r, 30, 1) && near(g, 30, 1) && near(b, 30, 1);
-        if slate || tahoe_dark {
-            hit += 1;
+    for y in (0..h).step_by(6) {
+        for x in (0..w).step_by(6) {
+            let [r, g, b] = frame.px(x, y);
+            n += 1;
+            let slate =
+                near(r, 38, 12) && near(g, 44, 12) && near(b, 56, 12) && b as i32 >= r as i32 + 8;
+            let grey = near(r, 30, 1) && near(g, 30, 1) && near(b, 30, 1);
+            if slate || (grey && x * 100 < w * 28 && y * 2 < h) {
+                hit += 1;
+            }
         }
     }
     n > 0 && hit * 20 > n
@@ -451,6 +457,14 @@ mod tests {
         picker.fill(558, 240, 800, 600, [50, 50, 50]);
         picker.fill(830, 470, 250, 270, [30, 30, 30]);
         assert!(!terminal_visible(&picker));
+        // macOS 26's Recovery: its centered Time Machine window is 30,30,30 over 22 %, and its
+        // Terminal is slate in the top-left.
+        let mut time_machine = desktop();
+        time_machine.fill(562, 137, 796, 626, [30, 30, 30]);
+        assert!(!terminal_visible(&time_machine));
+        let mut tahoe = desktop();
+        tahoe.fill(40, 82, 872, 466, [38, 44, 56]);
+        assert!(terminal_visible(&tahoe));
     }
 
     #[test]
