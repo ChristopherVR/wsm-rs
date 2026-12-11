@@ -41,6 +41,7 @@ into its GitHub release notes.
 - When the unattended install falls back to Apple's installer window, the `wsm view` it opens shows the instance being installed, not the default one.
 - `wsm install-os --macos tahoe` (the default) downloaded macOS 15.4.1 Sequoia's Recovery: Apple answers Tahoe's board ID with Sequoia unless the request asks for the latest release. It now asks for it and gets macOS 26.6.2 (25G83).
 - `wsm install-os`: it now recognises Recovery's Terminal in its dark appearance (flat 30,30,30 grey, macOS 15.4 Recovery), so it no longer gives up with "could not open Terminal in macOS Recovery" after the Terminal opened.
+- `wsm install-os`: the end of the install is now recognised on macOS 15.4, whose Setup Assistant card is light grey (236,236,236) rather than white; before, the install stage waited at Setup Assistant until its 4 hour limit.
 - `wsm install-os`: macOS 15.4's Recovery lists the setup stick but does not mount it (`diskutil mount` fails for FAT there), so the account and orchard-agent setup could never run. The stick check now mounts it read-only with the kernel's msdos file system when it is missing.
 
 ### Security

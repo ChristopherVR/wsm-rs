@@ -217,8 +217,11 @@ pub struct Card {
     pub height: u32,
 }
 
+/// The card's light grey: near white, or the 236,236,236 that macOS 15.4's Setup Assistant
+/// shows over its blurred wallpaper (seen in a live install).
 fn is_card_white([r, g, b]: [u8; 3]) -> bool {
-    r >= 244 && g >= 244 && b >= 244
+    let (lo, hi) = (r.min(g).min(b), r.max(g).max(b));
+    lo >= 228 && hi - lo <= 8
 }
 
 /// Locate the centered light card, if one is on screen.
@@ -495,6 +498,21 @@ mod tests {
             assert!(!card_means_finished(Some(c), w, h, 59, 300));
             assert!(!card_means_finished(Some(c), w, h, 60, 299));
         }
+    }
+
+    /// macOS 15.4's Setup Assistant: a 236,236,236 card over a blurred green wallpaper.
+    #[test]
+    fn detects_the_light_grey_card_of_macos_15() {
+        let mut f = Frame::solid(1920, 1080, [40, 70, 30]);
+        f.fill(0, 0, 400, 1080, [120, 60, 20]);
+        f.fill(558, 240, 800, 600, [236, 236, 236]);
+        let c = detect_card(&f).expect("card");
+        assert!(c.width.abs_diff(800) <= 4 && c.height.abs_diff(600) <= 6, "{c:?}");
+        assert!(card_means_finished(Some(c), 1920, 1080, 60, 300));
+        // A pale coloured panel is not the card.
+        let mut tinted = Frame::solid(1920, 1080, [40, 70, 30]);
+        tinted.fill(558, 240, 800, 600, [236, 236, 200]);
+        assert_eq!(detect_card(&tinted), None);
     }
 
     #[test]
