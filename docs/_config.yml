@@ -43,3 +43,6 @@ callouts:
   tip:
     title: Tip
     color: green
+
+# Folder-style URLs (/install/install/), as linked from wsm and the installer.
+permalink: pretty
