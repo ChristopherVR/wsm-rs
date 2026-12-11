@@ -56,7 +56,7 @@ wsm safari http://localhost:3000 --webdriver
 Safari WebDriver ready at http://127.0.0.1:4444
 ```
 
-How it is wired: `safaridriver` listens on port 4445 on the macOS loopback interface, a small relay in macOS exposes it on port 4444, and QEMU forwards host `127.0.0.1:4444` to it. The endpoint is bound to host loopback only. Additional macOS instances use a different host port (`44440 + n`); the port for any instance is `[daemon] webdriver_port` in its `wsm.toml`, and `wsm status` prints the WebDriver URL.
+How it is wired: `safaridriver` listens on port 4445 on the macOS loopback interface, a small relay in macOS exposes it on port 4444, and QEMU forwards host `127.0.0.1:4444` to it. The endpoint is bound to host loopback only. The relay refuses requests that carry an `Origin` header or a non-loopback `Host`, so web pages open on the host cannot drive Safari; WebDriver client libraries send neither and are not affected. Additional macOS instances use a different host port (`44440 + n`); the port for any instance is `[daemon] webdriver_port` in its `wsm.toml`, and `wsm status` prints the WebDriver URL.
 
 Things to know:
 

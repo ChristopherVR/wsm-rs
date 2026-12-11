@@ -354,6 +354,172 @@ pub fn key_to_webdriver_code(key: &str) -> String {
     }
 }
 
+/// File name of the guest relay script (versioned so an updated relay replaces a running one).
+const WD_RELAY_NAME: &str = "orchard-wd-relay-2.py";
+
+/// Relay from the guest's port 4444 to `safaridriver` on macOS loopback port 4445.
+///
+/// WebDriver is plain HTTP, so without checks any web page open on the host could drive
+/// Safari through `http://127.0.0.1:4444` (`fetch` sends simple cross-origin POSTs without a
+/// preflight), and DNS rebinding could make it look same-origin. The relay therefore inspects
+/// every request on a connection and refuses:
+///
+/// - requests with an `Origin` header (browsers send one on every cross-origin and every POST
+///   request; Selenium, WebdriverIO and other WebDriver clients send none),
+/// - requests whose `Sec-Fetch-Site` says a page started them cross-site,
+/// - requests whose `Host` is not a loopback name (DNS rebinding),
+/// - connections from anything but QEMU's user-mode gateway `10.0.2.2` (the host, through the
+///   `127.0.0.1` port forward) or macOS loopback. It cannot bind loopback only: forwarded
+///   connections arrive on the guest address `10.0.2.15`. In bridged networking this keeps
+///   other machines on the LAN out.
+///
+/// A request body with `Transfer-Encoding: chunked` is relayed as is and ends inspection for
+/// that connection; browsers cannot send chunked HTTP/1.1 bodies, so only non-browser clients
+/// (which can reach `safaridriver` anyway) take that path.
+pub const WD_RELAY_PY: &str = r#"import socket, threading
+
+UPSTREAM = ('127.0.0.1', 4445)
+ALLOWED_PEERS = {'10.0.2.2', '127.0.0.1', '::1', '::ffff:10.0.2.2', '::ffff:127.0.0.1'}
+LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+MAX_HEAD = 65536
+
+
+def check_head(head):
+    """Return (error, content_length, chunked) for a request head (bytes, no final CRLFCRLF)."""
+    lines = head.split(b'\r\n')
+    parts = lines[0].split(b' ')
+    if len(parts) != 3 or not parts[2].startswith(b'HTTP/1.'):
+        return ('malformed request line', 0, False)
+    length = 0
+    chunked = False
+    seen_length = False
+    for raw in lines[1:]:
+        name, sep, value = raw.partition(b':')
+        if not sep:
+            return ('malformed header', 0, False)
+        name = name.strip().lower()
+        value = value.strip()
+        if name == b'origin':
+            return ('requests from web pages are not allowed (Origin header present)', 0, False)
+        if name == b'sec-fetch-site' and value.lower() in (b'cross-site', b'same-site'):
+            return ('requests from web pages are not allowed (Sec-Fetch-Site)', 0, False)
+        if name == b'host':
+            host = value.decode('latin-1').lower()
+            if host.startswith('['):
+                host = host[1:].split(']', 1)[0]
+            elif host.count(':') == 1:
+                host = host.split(':', 1)[0]
+            if host not in LOOPBACK_HOSTS:
+                return ('Host must be a loopback address', 0, False)
+        if name == b'content-length':
+            if seen_length or not value.isdigit():
+                return ('bad Content-Length', 0, False)
+            seen_length = True
+            length = int(value)
+        if name == b'transfer-encoding':
+            if value.lower() != b'chunked':
+                return ('unsupported Transfer-Encoding', 0, False)
+            chunked = True
+    if chunked and seen_length:
+        return ('both Content-Length and Transfer-Encoding', 0, False)
+    return (None, length, chunked)
+
+
+def refuse(c, msg):
+    body = ('{"value":{"error":"unknown error","message":"orchard: %s","stacktrace":""}}' % msg).encode()
+    try:
+        c.sendall(b'HTTP/1.1 403 Forbidden\r\nContent-Type: application/json; charset=utf-8\r\n'
+                  b'Connection: close\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
+    except Exception:
+        pass
+
+
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d:
+                break
+            b.sendall(d)
+    except Exception:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def requests(c, u):
+    buf = b''
+    while True:
+        while b'\r\n\r\n' not in buf:
+            if len(buf) > MAX_HEAD:
+                refuse(c, 'request head too large')
+                return
+            d = c.recv(65536)
+            if not d:
+                return
+            buf += d
+        head, _, buf = buf.partition(b'\r\n\r\n')
+        err, length, chunked = check_head(head)
+        if err:
+            refuse(c, err)
+            return
+        u.sendall(head + b'\r\n\r\n')
+        if chunked:
+            if buf:
+                u.sendall(buf)
+            pipe(c, u)
+            return
+        while length > 0:
+            if not buf:
+                buf = c.recv(min(65536, length))
+                if not buf:
+                    return
+            n = min(len(buf), length)
+            u.sendall(buf[:n])
+            buf = buf[n:]
+            length -= n
+
+
+def handle(c, peer):
+    try:
+        if peer not in ALLOWED_PEERS:
+            return
+        u = socket.create_connection(UPSTREAM, timeout=10)
+        u.settimeout(None)
+        threading.Thread(target=pipe, args=(u, c), daemon=True).start()
+        try:
+            requests(c, u)
+        finally:
+            try:
+                u.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+def main():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(('0.0.0.0', 4444))
+    s.listen(64)
+    while True:
+        c, addr = s.accept()
+        threading.Thread(target=handle, args=(c, addr[0]), daemon=True).start()
+
+
+if __name__ == '__main__':
+    main()"#;
+
 pub struct SafariWebDriverClient {
     http: Client,
     base_url: String,
@@ -387,53 +553,52 @@ impl SafariWebDriverClient {
         v.pointer("/value/ready").and_then(Value::as_bool).unwrap_or(false)
     }
 
-    /// Ensure `safaridriver` (port 4445) + a `0.0.0.0:4444 -> 127.0.0.1:4445` TCP relay are running
-    /// inside the macOS guest so QEMU `hostfwd=tcp:127.0.0.1:4444-:4444` reaches `safaridriver`.
+    /// Whether the guest relay in front of `safaridriver` is the guarded one: it refuses a
+    /// request carrying a web page's `Origin`, where the old plain TCP relay let it through.
+    async fn relay_is_guarded(&self) -> bool {
+        let url = format!("{}/status", self.base_url);
+        matches!(
+            self.http
+                .get(&url)
+                .header("Origin", "http://orchard-origin-probe.invalid")
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await,
+            Ok(r) if r.status() == reqwest::StatusCode::FORBIDDEN
+        )
+    }
+
+    /// Ensure `safaridriver` (port 4445) and the guarded relay on port 4444 (see
+    /// [`WD_RELAY_PY`]) run inside the macOS guest so QEMU `hostfwd=tcp:127.0.0.1:4444-:4444`
+    /// reaches `safaridriver`.
     pub async fn ensure_guest_safaridriver(&self, agent: &AgentClient) -> Result<()> {
-        if self.status_ready().await {
+        if self.status_ready().await && self.relay_is_guarded().await {
             return Ok(());
         }
 
-        // Launch safaridriver on 127.0.0.1:4445 and a zero-dependency Python TCP relay on 0.0.0.0:4444
-        // inside macOS (safaridriver binds loopback-only, while QEMU user-mode hostfwd connects via 10.0.2.15).
-        let bootstrap_script = r#"
+        // safaridriver binds macOS loopback only, while QEMU user-mode hostfwd connects to
+        // 10.0.2.15, so a relay listens on port 4444. The relay replaces the unguarded
+        // `/tmp/orchard_wd_relay.py` of older versions, and lives in a folder only this macOS
+        // user can write (a file in /tmp could be planted by another account).
+        let bootstrap_script = format!(
+            r#"
 if ! pgrep -f 'safaridriver -p 4445' >/dev/null 2>&1; then
   nohup /System/Cryptexes/App/usr/bin/safaridriver -p 4445 >/tmp/safaridriver.log 2>&1 </dev/null &
 fi
-if ! pgrep -f 'orchard_wd_relay.py' >/dev/null 2>&1; then
-  cat <<'PYEOF' > /tmp/orchard_wd_relay.py
-import socket, threading
-def pipe(a, b):
-    try:
-        while True:
-            d = a.recv(65536)
-            if not d: break
-            b.sendall(d)
-    except Exception: pass
-    finally:
-        try: a.close()
-        except Exception: pass
-        try: b.close()
-        except Exception: pass
-def handle(c):
-    try:
-        u = socket.create_connection(('127.0.0.1', 4445), timeout=10)
-        threading.Thread(target=pipe, args=(c, u), daemon=True).start()
-        threading.Thread(target=pipe, args=(u, c), daemon=True).start()
-    except Exception:
-        c.close()
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(('0.0.0.0', 4444))
-s.listen(64)
-while True:
-    c, _ = s.accept()
-    threading.Thread(target=handle, args=(c,), daemon=True).start()
+pkill -f 'orchard_wd_relay.py' >/dev/null 2>&1
+d="$HOME/Library/Application Support/Orchard"
+mkdir -p "$d" && chmod 700 "$d"
+if ! pgrep -f '{WD_RELAY_NAME}' >/dev/null 2>&1; then
+  umask 077
+  cat <<'PYEOF' > "$d/{WD_RELAY_NAME}"
+{WD_RELAY_PY}
 PYEOF
-  nohup /usr/bin/python3 /tmp/orchard_wd_relay.py >/tmp/orchard_wd_relay.log 2>&1 </dev/null &
+  sleep 0.3
+  nohup /usr/bin/python3 "$d/{WD_RELAY_NAME}" >"$d/wd-relay.log" 2>&1 </dev/null &
 fi
-"#;
-        let _ = agent.exec_command("sh", &["-c".into(), bootstrap_script.into()]);
+"#
+        );
+        let _ = agent.exec_command("sh", &["-c".into(), bootstrap_script]);
 
         for _ in 0..25 {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -798,5 +963,78 @@ fi
             self.wd_post("/alert/dismiss", json!({})).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::WD_RELAY_PY;
+
+    /// A Python 3 interpreter, if this machine has one (the relay runs on macOS's).
+    fn python() -> Option<&'static str> {
+        ["python3", "python"].into_iter().find(|c| {
+            std::process::Command::new(c)
+                .args(["-c", "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+    }
+
+    #[test]
+    fn relay_refuses_requests_from_web_pages() {
+        let Some(py) = python() else {
+            eprintln!("skipped: no Python 3 to run the WebDriver relay checks");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("wsm-wd-relay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("orchard_relay.py"), WD_RELAY_PY).unwrap();
+        let harness = r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+from orchard_relay import check_head
+base = b'POST /session HTTP/1.1\r\nContent-Type: application/json\r\n'
+cases = [
+    (base + b'Host: 127.0.0.1:4444\r\nContent-Length: 10', (None, 10, False)),
+    (base + b'Host: localhost:44441\r\nContent-Length: 0', (None, 0, False)),
+    (base + b'Host: [::1]:4444', (None, 0, False)),
+    (b'GET /status HTTP/1.1\r\nHost: 127.0.0.1', (None, 0, False)),
+    (b'GET /status HTTP/1.0', (None, 0, False)),
+    (base + b'Host: 127.0.0.1:4444\r\nTransfer-Encoding: chunked', (None, 0, True)),
+    (base + b'Host: 127.0.0.1:4444\r\nSec-Fetch-Site: none', (None, 0, False)),
+]
+bad = [
+    base + b'Host: 127.0.0.1:4444\r\nOrigin: https://evil.example\r\nContent-Length: 2',
+    base + b'Host: 127.0.0.1:4444\r\norigin: null',
+    base + b'Host: evil.example:4444',
+    base + b'Host: 127.0.0.1.evil.example',
+    base + b'Host: 127.0.0.1:4444\r\nSec-Fetch-Site: cross-site',
+    base + b'Host: 127.0.0.1:4444\r\nContent-Length: 1, 2',
+    base + b'Host: 127.0.0.1:4444\r\nContent-Length: 1\r\nContent-Length: 1',
+    base + b'Host: 127.0.0.1:4444\r\nContent-Length: 1\r\nTransfer-Encoding: chunked',
+    b'garbage',
+]
+for head, want in cases:
+    got = check_head(head)
+    assert got == want, (head, got)
+for head in bad:
+    assert check_head(head)[0] is not None, head
+print('ok')
+"#;
+        std::fs::write(dir.join("harness.py"), harness).unwrap();
+        let out = std::process::Command::new(py)
+            .arg("-I")
+            .arg(dir.join("harness.py"))
+            .arg(&dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok",
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

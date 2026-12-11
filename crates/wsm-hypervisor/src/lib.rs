@@ -14,4 +14,4 @@ pub use qemu::{
     QemuCommandSpec, build_macos_qemu_command, build_macos_qemu_command_with_display,
     windows_path_to_wsl,
 };
-pub use qmp::{QmpClient, QmpError};
+pub use qmp::{BlockingQmp, QmpClient, QmpError};

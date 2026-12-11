@@ -36,7 +36,7 @@ The `Dockerfile` in the repository root is a two-stage build:
 1. **Builder** (`rust:1.88-bookworm`): installs the X11, Wayland and xkbcommon development headers and runs `cargo build --locked --bin wsm --bin wsmd --release`. The `scripts/` folder is copied in because `wsm` embeds the in-guest agent sources.
 2. **Runtime** (`debian:bookworm-slim`): installs `qemu-system-x86`, `qemu-utils`, `ovmf`, `libvulkan1`, `mesa-vulkan-drivers`, the Wayland/X11/xkbcommon client libraries and `pipewire`, and copies `wsm` and `wsmd` to `/usr/local/bin`.
 
-The entry point is `wsm daemon` with `--headless` as the default argument. The image declares ports 47900 (control plane), 47901 (guest agent), 47902 (QMP) and 4444 (Safari WebDriver), and volumes `/var/lib/wsm` and `/host-share`.
+The entry point is `wsm daemon` with `--headless` as the default argument. The image declares ports 47900 (control plane), 47901 (guest agent) and 4444 (Safari WebDriver); QMP is a socket inside the container, and volumes `/var/lib/wsm` and `/host-share`.
 
 Each tagged release also builds this image and pushes it to the GitHub Container Registry as `ghcr.io/christophervr/orchard-wsm:<tag>` and `:latest`.
 

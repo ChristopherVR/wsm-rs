@@ -232,7 +232,8 @@ enum Commands {
         /// Read password from stdin (one line, for scripts/pipelines).
         #[arg(long, default_value_t = false)]
         password_stdin: bool,
-        /// QEMU QMP address for sending login keystrokes (default: `daemon.qmp_addr` from config).
+        /// QEMU QMP endpoint for sending login keystrokes (default: `daemon.qmp_addr` from config;
+        /// `unix:<path>` for a socket path).
         #[arg(long)]
         qmp_addr: Option<String>,
         /// Maximum seconds to wait for macOS desktop unlock (orchard-agent online).
@@ -541,12 +542,14 @@ impl HeartbeatGuard {
                 if ticks >= 15 {
                     ticks = 0;
                     if let Ok(sock) = addr.parse()
+                        && let Ok(line) =
+                            wsm_daemon::request_line(&wsm_daemon::DaemonRequest::Heartbeat)
                         && let Ok(mut s) = std::net::TcpStream::connect_timeout(
                             &sock,
                             std::time::Duration::from_millis(400),
                         )
                     {
-                        let _ = s.write_all(b"\"Heartbeat\"\n");
+                        let _ = s.write_all(line.as_bytes());
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_secs(1));
@@ -2285,9 +2288,7 @@ fn cmd_login(
     qmp_addr: &str,
     wait_secs: u64,
 ) -> Result<()> {
-    use anyhow::Context;
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpStream;
+    use std::io::Write;
     use std::time::{Duration, Instant};
 
     let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
@@ -2310,49 +2311,38 @@ fn cmd_login(
         anyhow::bail!("empty password provided; aborting login");
     }
 
-    let stream = TcpStream::connect_timeout(
-        &qmp_addr
-            .parse()
-            .with_context(|| format!("invalid QMP address '{qmp_addr}'"))?,
-        Duration::from_secs(5),
-    )
-    .with_context(|| {
-        format!(
-            "cannot connect to QEMU QMP at {qmp_addr} (is the macOS VM running? Try `wsm start`)"
-        )
-    })?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
-
-    let mut qmp_line = String::new();
-    reader.read_line(&mut qmp_line)?; // greeting
-
-    let mut qmp_cmd = |payload: &serde_json::Value| -> Result<()> {
-        let s = serde_json::to_string(payload)?;
-        writer.write_all(s.as_bytes())?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        let mut resp = String::new();
-        loop {
-            resp.clear();
-            let n = reader.read_line(&mut resp)?;
-            if n == 0 {
-                anyhow::bail!("QMP connection closed unexpectedly");
+    // QMP is a private AF_UNIX socket. On Windows QEMU runs either natively (socket in the
+    // local app data folder) or inside WSL 2 (socket in the WSL home, reached through a relay):
+    // try both, the native one first. Neither is reachable by other users.
+    let mut daemon_cfg = config.daemon.clone();
+    daemon_cfg.qmp_addr = qmp_addr.to_string();
+    let mut endpoints = vec![daemon_cfg.qmp_endpoint(false)];
+    if cfg!(windows) && !matches!(endpoints[0], wsm_core::QmpEndpoint::Tcp(_)) {
+        endpoints.push(daemon_cfg.qmp_endpoint(true));
+    }
+    let mut qmp = None;
+    let mut last_err = None;
+    for ep in &endpoints {
+        match wsm_hypervisor::BlockingQmp::connect(ep) {
+            Ok(c) => {
+                qmp = Some(c);
+                break;
             }
-            // Skip asynchronous QMP event notices and wait for command return/error
-            if resp.contains("\"return\"") {
-                return Ok(());
-            }
-            if resp.contains("\"error\"") {
-                anyhow::bail!("QMP error: {}", resp.trim());
-            }
+            Err(e) => last_err = Some(format!("{ep:?}: {e}")),
         }
+    }
+    let Some(mut qmp) = qmp else {
+        anyhow::bail!(
+            "cannot connect to the QEMU control socket ({}). Is the macOS VM running? Try `wsm start`",
+            last_err.unwrap_or_default()
+        );
     };
-
-    qmp_cmd(&serde_json::json!({ "execute": "qmp_capabilities" }))?;
+    let mut qmp_cmd = |payload: &serde_json::Value| -> Result<()> {
+        let command = payload["execute"].as_str().unwrap_or_default();
+        qmp.execute(command, payload.get("arguments").cloned())
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("QMP error: {e}"))
+    };
 
     let send_qcodes = |qmp: &mut dyn FnMut(&serde_json::Value) -> Result<()>,
                        keys: &[&str],

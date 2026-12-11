@@ -3,6 +3,14 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Security
+- QEMU's QMP monitor no longer listens on TCP `127.0.0.1:47902`. QMP has no authentication and can run host commands, and a web page could reach a loopback TCP port. It is now an AF_UNIX socket in a folder only your account can open (`run/qmp-<port>.sock` in the data folder). With the WSL 2 KVM backend the socket is in your WSL home and `wsmd` reaches it through `wsl.exe` with `socat` or `python3`. On Windows this needs Windows 10 1803 or later and QEMU 7.2 or later. `qmp_addr = "tcp:..."` restores the old behavior.
+- The `wsmd` control plane (`127.0.0.1:47900`) now requires every request to be signed with a per-user secret (`control-token` in the data folder, readable only by you). Other local accounts and web pages can no longer start, stop or run commands in macOS through it, and HTTP requests get no answer. `wsm` and `wsmd` must run as the same user; after updating, run `wsm --shutdown` once so an older `wsmd` is replaced.
+- The Safari WebDriver relay inside macOS refuses requests from web pages (any `Origin` header, cross-site `Sec-Fetch-Site`, or a non-loopback `Host`), accepts connections only from the host forward or macOS loopback, and now lives in `~/Library/Application Support/Orchard/` instead of `/tmp`. An older relay is replaced the next time `wsm safari --webdriver` or `wsm mcp` starts WebDriver.
+- orchard-agent's token-less bootstrap mode now answers only the host (`10.0.2.2`), and ends for good once a token has been installed (deleting the token file no longer reopens it). Run `wsm agent install` to update the agent.
+
 ## [0.1.4] - 2026-12-11
 
 ### Added

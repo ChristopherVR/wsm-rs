@@ -32,6 +32,8 @@ if [[ -n "$token_file" ]]; then
   cp "$token_file" "$support/agent-token.new"
   chmod 600 "$support/agent-token.new"
   mv -f "$support/agent-token.new" "$support/agent-token"
+  # From now on the agent never falls back to token-less bootstrap mode.
+  printf '1\n' >"$support/agent-token-required"
   umask 022
 fi
 

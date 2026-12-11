@@ -1061,7 +1061,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     Duration::from_millis(400),
                 ) {
                     let _ = s.set_write_timeout(Some(Duration::from_millis(400)));
-                    let _ = s.write_all(b"\"Heartbeat\"\n");
+                    if let Ok(line) =
+                        wsm_daemon::request_line(&wsm_daemon::DaemonRequest::Heartbeat)
+                    {
+                        let _ = s.write_all(line.as_bytes());
+                    }
                 }
             };
             send_hb();

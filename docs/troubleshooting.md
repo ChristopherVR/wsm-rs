@@ -198,7 +198,7 @@ Orchard uses these loopback ports on the host for the default instance:
 |---|---|
 | 47900 | `wsmd` control plane |
 | 47901 | `orchard-agent` (forwarded into macOS) |
-| 47902 | QEMU QMP monitor |
+| 47902 | Reserved (QEMU QMP is now a private socket, not a port) |
 | 47905, 47906 | Host bridge: file transfers and the WebDAV share mounted as `/Volumes/Host` |
 | 5900 | QEMU VNC display (read by Orchard's windows) |
 | 4444 | Safari WebDriver |

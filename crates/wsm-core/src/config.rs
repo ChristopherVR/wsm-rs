@@ -277,6 +277,119 @@ impl DaemonConfig {
     pub fn webdriver_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.webdriver_port)
     }
+
+    /// Where QEMU serves QMP for this instance and where clients reach it.
+    ///
+    /// QMP has no authentication and its JSON parser skips over garbage, so a TCP monitor on
+    /// loopback can be driven by any local user and even by a web page (`fetch` with an HTTP
+    /// body full of QMP commands). QMP therefore runs on an AF_UNIX socket in a directory only
+    /// the current user can open. `qmp_addr` selects it:
+    ///
+    /// - `unix:<path>`: that socket path.
+    /// - `tcp:<host>:<port>`: the old unauthenticated TCP monitor (explicit opt-in only).
+    /// - anything else (the default `127.0.0.1:<port>` written by older versions): a private
+    ///   socket named after the port, see [`qmp_socket_path`].
+    ///
+    /// `wsl_backend` is the WSL 2 KVM backend, where QEMU runs inside WSL and the socket lives
+    /// in the WSL user's home (see [`QmpEndpoint::WslUnix`]).
+    pub fn qmp_endpoint(&self, wsl_backend: bool) -> QmpEndpoint {
+        let addr = self.qmp_addr.trim();
+        if let Some(tcp) = addr.strip_prefix("tcp:") {
+            return QmpEndpoint::Tcp(tcp.to_string());
+        }
+        if let Some(path) = addr.strip_prefix("unix:") {
+            return if wsl_backend {
+                QmpEndpoint::WslUnix(path.to_string())
+            } else {
+                QmpEndpoint::Unix(PathBuf::from(path))
+            };
+        }
+        let name = qmp_socket_name(addr);
+        if wsl_backend {
+            QmpEndpoint::WslUnix(format!("{WSL_QMP_DIR}/{name}"))
+        } else {
+            QmpEndpoint::Unix(qmp_socket_path(&default_data_dir(), &name))
+        }
+    }
+}
+
+/// How QEMU's QMP monitor is reached. See [`DaemonConfig::qmp_endpoint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QmpEndpoint {
+    /// AF_UNIX socket on this host (Linux, and Windows 10 1803+ with QEMU 7.2+).
+    Unix(PathBuf),
+    /// AF_UNIX socket inside the WSL 2 distribution, relative to the WSL user's home unless
+    /// absolute. WSL 2 does not let Windows programs connect to Linux AF_UNIX sockets, and a
+    /// TCP monitor inside WSL would be forwarded to Windows loopback (reachable by every local
+    /// user and by web pages). Clients instead run `wsl.exe --cd ~ -e <relay> <socket>` and
+    /// talk QMP over the relay's stdin/stdout, so the monitor never listens on any network
+    /// port. The trade-off: each connection starts a short-lived `wsl.exe` process, and the
+    /// relay needs `socat` or `python3` in the distribution.
+    WslUnix(String),
+    /// Unauthenticated TCP monitor, only when `qmp_addr` starts with `tcp:`.
+    Tcp(String),
+}
+
+impl QmpEndpoint {
+    /// The `-qmp` argument for QEMU.
+    pub fn qemu_arg(&self) -> String {
+        match self {
+            // QEMU option values end at a comma; a literal comma is written twice.
+            Self::Unix(p) => format!(
+                "unix:{},server=on,wait=off",
+                p.display().to_string().replace(',', ",,")
+            ),
+            Self::WslUnix(p) => format!("unix:{},server=on,wait=off", p.replace(',', ",,")),
+            Self::Tcp(a) => format!("tcp:{a},server=on,wait=off"),
+        }
+    }
+}
+
+/// Directory (relative to the WSL user's home) holding QMP sockets for the WSL 2 backend.
+pub const WSL_QMP_DIR: &str = ".orchard/run";
+
+/// Longest AF_UNIX socket path the OS accepts (`sun_path` is 108 bytes on Linux and Windows,
+/// including the terminating NUL).
+pub const MAX_UNIX_SOCKET_PATH: usize = 107;
+
+/// File name of an instance's QMP socket, derived from its legacy `qmp_addr` so every instance
+/// (each with its own port block) gets its own socket.
+fn qmp_socket_name(addr: &str) -> String {
+    let key: String = addr
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .unwrap_or(addr)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if key.is_empty() {
+        "qmp.sock".into()
+    } else {
+        format!("qmp-{key}.sock")
+    }
+}
+
+/// Private directory for this user's runtime sockets: `<data dir>/run`.
+pub fn runtime_socket_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("run")
+}
+
+/// Socket path for `name` under [`runtime_socket_dir`].
+pub fn qmp_socket_path(data_dir: &Path, name: &str) -> PathBuf {
+    runtime_socket_dir(data_dir).join(name)
+}
+
+/// Create `dir` so only the current user can open it (mode 0700 on Unix; the per-user
+/// app data directory is already private on Windows).
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// UEFI firmware installed with QEMU, as (code, variable-store template).
@@ -528,6 +641,44 @@ mod interop_default_tests {
         let vm_only = full.split("\n[").next().unwrap();
         let cfg: WsmConfig = toml::from_str(vm_only).unwrap();
         assert_eq!(cfg.daemon.control_addr, WsmConfig::default().daemon.control_addr);
+    }
+
+    #[test]
+    fn qmp_defaults_to_a_private_unix_socket_per_instance() {
+        let d0 = DaemonConfig::for_instance(0);
+        let d1 = DaemonConfig::for_instance(1);
+        let QmpEndpoint::Unix(p0) = d0.qmp_endpoint(false) else { panic!("not unix") };
+        let QmpEndpoint::Unix(p1) = d1.qmp_endpoint(false) else { panic!("not unix") };
+        assert_ne!(p0, p1);
+        assert!(p0.ends_with("qmp-47902.sock"), "{}", p0.display());
+        assert_eq!(p0.parent().unwrap(), runtime_socket_dir(&default_data_dir()));
+        assert_eq!(
+            d0.qmp_endpoint(true),
+            QmpEndpoint::WslUnix(".orchard/run/qmp-47902.sock".into())
+        );
+    }
+
+    #[test]
+    fn qmp_addr_prefixes_select_the_transport() {
+        let mut d = DaemonConfig::for_instance(0);
+        d.qmp_addr = "unix:/run/me/q.sock".into();
+        assert_eq!(d.qmp_endpoint(false), QmpEndpoint::Unix("/run/me/q.sock".into()));
+        assert_eq!(d.qmp_endpoint(true), QmpEndpoint::WslUnix("/run/me/q.sock".into()));
+        d.qmp_addr = "tcp:127.0.0.1:47902".into();
+        assert_eq!(d.qmp_endpoint(false), QmpEndpoint::Tcp("127.0.0.1:47902".into()));
+        assert_eq!(
+            d.qmp_endpoint(false).qemu_arg(),
+            "tcp:127.0.0.1:47902,server=on,wait=off"
+        );
+        d.qmp_addr = "weird value/../x".into();
+        let QmpEndpoint::Unix(p) = d.qmp_endpoint(false) else { panic!("not unix") };
+        assert!(p.ends_with("qmp-weirdvaluex.sock"), "{}", p.display());
+    }
+
+    #[test]
+    fn qmp_unix_arg_escapes_commas() {
+        let e = QmpEndpoint::Unix(PathBuf::from("/home/a,b/q.sock"));
+        assert_eq!(e.qemu_arg(), "unix:/home/a,,b/q.sock,server=on,wait=off");
     }
 
     #[test]

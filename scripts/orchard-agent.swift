@@ -1194,10 +1194,23 @@ func startHostPortMirrorLoop() {
 // MARK: - Agent token (protocol v2 auth)
 
 /// Guest copy of the host's agent token. When the file exists and is non-empty every request
-/// must carry the same value in `"token"`; when it is absent the agent runs in bootstrap mode.
+/// must carry the same value in `"token"`. Before a token was ever installed the agent runs in
+/// bootstrap mode (see `authorize`).
 func agentTokenPath() -> String {
     return agentHomeDir() + "/Library/Application Support/Orchard/agent-token"
 }
+
+/// Written the first time a token is seen. From then on a missing or empty token file locks
+/// the agent instead of reopening bootstrap mode, so deleting the token cannot drop the
+/// authentication.
+func tokenRequiredMarkerPath() -> String {
+    return agentHomeDir() + "/Library/Application Support/Orchard/agent-token-required"
+}
+
+/// The only peer bootstrap mode answers: QEMU's user-mode gateway, which is how connections
+/// forwarded from the host's 127.0.0.1 arrive. Other macOS users (loopback) and, in bridged
+/// networking, machines on the LAN never get unauthenticated access.
+let bootstrapPeer = "10.0.2.2"
 
 enum TokenState: Equatable {
     case absent
@@ -1216,6 +1229,19 @@ struct TokenStamp: Equatable {
 let tokenLock = NSLock()
 var cachedTokenState: TokenState = .absent
 var cachedTokenStamp: TokenStamp? = nil
+/// A token has been installed on this Mac (in this run or, via the marker file, before).
+var tokenEverInstalled = FileManager.default.fileExists(atPath: tokenRequiredMarkerPath())
+
+/// Remember that a token exists (called with `tokenLock` held).
+func latchTokenInstalled() {
+    if tokenEverInstalled { return }
+    tokenEverInstalled = true
+    let marker = tokenRequiredMarkerPath()
+    if !FileManager.default.fileExists(atPath: marker) {
+        _ = FileManager.default.createFile(
+            atPath: marker, contents: Data("1\n".utf8), attributes: [.posixPermissions: 0o600])
+    }
+}
 
 /// Current token state. The file is re-read whenever its inode, size, or mtime changes, so
 /// `wsm agent install` can rotate the token without restarting the agent.
@@ -1237,6 +1263,7 @@ func currentTokenState() -> TokenState {
         if let data = FileManager.default.contents(atPath: path) {
             let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             cachedTokenState = text.isEmpty ? .absent : .value(text)
+            if !text.isEmpty { latchTokenInstalled() }
         } else {
             cachedTokenState = .unreadable
         }
@@ -1263,11 +1290,25 @@ func constantTimeEquals(_ a: String, _ b: String) -> Bool {
     return diff == 0
 }
 
-/// nil when the request is authorized, otherwise the error to send back.
-func authorize(_ json: [String: Any]) -> String? {
+/// Whether bootstrap mode (no token at all) is still open: no token was ever installed.
+func bootstrapAllowed() -> Bool {
+    tokenLock.lock()
+    defer { tokenLock.unlock() }
+    return !tokenEverInstalled && !FileManager.default.fileExists(atPath: tokenRequiredMarkerPath())
+}
+
+/// nil when the request is authorized, otherwise the error to send back. `peer` is the
+/// client's IPv4 address.
+///
+/// Bootstrap mode (no token file yet, so `wsm agent install` can push the first token) is
+/// limited to the host (`bootstrapPeer`) and ends for good once a token has been installed.
+func authorize(_ json: [String: Any], peer: String) -> String? {
     switch currentTokenState() {
     case .absent:
-        return nil
+        if peer == bootstrapPeer && bootstrapAllowed() {
+            return nil
+        }
+        return "unauthorized"
     case .unreadable:
         return "unauthorized"
     case .value(let expected):
@@ -2178,7 +2219,7 @@ func setSocketTimeout(_ fd: Int32, _ option: Int32, seconds: Int) {
 /// Serve one client connection: a single JSON request line, answered with a single JSON
 /// line, or a `shell` header line followed by a raw PTY byte stream. Each connection runs on
 /// its own thread, so a long `exec` never blocks `ping` or other requests.
-func serveConnection(_ client: Int32) {
+func serveConnection(_ client: Int32, peer: String) {
     defer { close(client) }
     var nosigpipe: Int32 = 1
     setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
@@ -2213,7 +2254,7 @@ func serveConnection(_ client: Int32) {
         _ = writeAll(client, Array("{\"ok\":false,\"error\":\"invalid json\"}\n".utf8))
         return
     }
-    if let authErr = authorize(json) {
+    if let authErr = authorize(json, peer: peer) {
         _ = writeAll(client, Array(errorLine(authErr).utf8))
         return
     }
@@ -2297,10 +2338,11 @@ Thread.detachNewThread {
             continue
         }
         _ = fcntl(client, F_SETFD, FD_CLOEXEC)
+        let peer = String(cString: inet_ntoa(clientAddr.sin_addr))
         // One thread per connection: blocking work (exec, osascript, mounts) never starves
         // the shared GCD pool or delays other requests.
         Thread.detachNewThread {
-            serveConnection(client)
+            serveConnection(client, peer: peer)
         }
     }
 }

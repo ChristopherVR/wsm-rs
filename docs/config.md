@@ -201,7 +201,7 @@ An array of tables; the key `shared_folders` itself is required (an empty list i
 |---|---|---|---|
 | `control_addr` | string | `"127.0.0.1:47900"` | Where `wsmd` listens for `wsm` commands. |
 | `guest_agent_addr` | string | `"127.0.0.1:47901"` | Host end of the `orchard-agent` forward. |
-| `qmp_addr` | string | `"127.0.0.1:47902"` | QEMU QMP monitor. |
+| `qmp_addr` | string | `"127.0.0.1:47902"` | QEMU QMP monitor. The default (any `host:port` value) means a private socket `run/qmp-<port>.sock` in the data folder, not a TCP port. `"unix:<path>"` sets the socket path. `"tcp:<host>:<port>"` restores the old unauthenticated TCP monitor (not recommended). See [Networking](networking.md#security-of-the-host-side-ports). |
 | `worker_threads` | integer | `0` | Not used. |
 | `vnc_addr` | string | `"127.0.0.1:5900"` | QEMU VNC display that Orchard's windows read from. |
 | `webdriver_port` | integer | `4444` | Host port forwarded to `safaridriver` (macOS port 4444). |
