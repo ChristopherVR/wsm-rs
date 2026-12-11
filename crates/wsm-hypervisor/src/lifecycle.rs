@@ -53,6 +53,9 @@ struct InnerState {
     child: Option<Child>,
     last_command: Option<QemuCommandSpec>,
     last_exit: Option<String>,
+    /// WSL2 backend only: root helper inside WSL that keeps passed USB devices accessible to
+    /// QEMU (see [`crate::usb::wsl_usb_access_script`]). Killed when dropped.
+    usb_helper: Option<Child>,
 }
 
 impl InnerState {
@@ -66,6 +69,7 @@ impl InnerState {
             return;
         };
         self.child = None;
+        self.usb_helper = None;
         self.started_at = None;
         if self.state == VmState::Stopping {
             self.state = VmState::Stopped;
@@ -126,6 +130,7 @@ impl VmLifecycleManager {
                 child: None,
                 last_command: None,
                 last_exit: None,
+                usb_helper: None,
             })),
             transition: tokio::sync::Mutex::new(()),
         }
@@ -243,6 +248,29 @@ impl VmLifecycleManager {
                 ])
                 .status()
                 .await;
+
+            // QEMU runs as the normal WSL user, but /dev/bus/usb nodes are root-only and are
+            // created again each time a phone re-enumerates: a root helper keeps the passed
+            // devices (usbipd-win forwards them into WSL) open to QEMU while it runs.
+            let usb_script = crate::usb::wsl_usb_access_script(
+                &crate::usb::boot_usb_ids(&self.config.devices),
+                crate::usb::AutoAttachPolicy::from_config(&self.config.devices).is_enabled(),
+            );
+            let usb_helper = if usb_script.is_empty() {
+                None
+            } else {
+                Command::new("wsl")
+                    // `-e`: no outer shell, so the script's `$` and quotes reach bash intact.
+                    .args(["-u", "root", "-e", "bash", "-c", &usb_script])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| warn!(error = %e, "could not start the WSL USB access helper"))
+                    .ok()
+            };
+            self.inner.write().usb_helper = usb_helper;
 
             // Launch as normal WSL user with WSLg display env vars so `-display gtk` renders natively on Windows 11
             let mut wsl_args = vec![
@@ -416,6 +444,7 @@ impl VmLifecycleManager {
         let mut guard = self.inner.write();
         guard.state = VmState::Stopped;
         guard.started_at = None;
+        guard.usb_helper = None;
         info!(vm = %self.config.vm.name, "VM stopped");
         Ok(())
     }

@@ -3,6 +3,21 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+- iPhone and iPad passthrough for Xcode and Finder: while macOS runs, `wsmd` attaches Apple devices in normal mode (`05ac:1290` to `05ac:12af`) automatically. QEMU matches them by vendor and product ID, so it follows a phone through "Trust This Computer", unlock prompts and mode switches. Identical models are told apart by USB port. Attach attempts are bounded per device (reset by replugging) and start over when QEMU restarts. New `[devices]` keys: `auto_attach_ios` (default on), `auto_attach_ios_recovery` (default off) and `keep_on_host`; `wsm devices enable ios` / `disable ios`.
+- `wsm devices attach` and `detach` change the running VM right away over QMP (`device_add` / `device_del`) and still save the setting for the next start. `attach --no-save` attaches for this session only; `detach` keeps the device on the host until it is unplugged, and `detach --keep-on-host` never attaches it automatically again. Both reject malformed IDs.
+- `wsm devices list` shows the USB devices QEMU can see while macOS runs, which are attached, and what is missing on the host.
+- WSL2 backend: `wsmd` forwards shared iPhones, iPads and configured USB devices into WSL with `usbipd attach --wsl --auto-attach`, explains the one-time `usbipd bind`, gives devices back to Windows when macOS stops, and keeps their `/dev/bus/usb` nodes open to QEMU inside WSL.
+- Linux: udev rule `99-orchard-usb.rules` (in the Linux download and printed by `wsm devices udev-rule`) so QEMU can open Apple devices.
+- `wsm doctor` checks USB passthrough prerequisites: UsbDk (Windows), usbipd-win (WSL2 backend), the Apple Mobile Device Service, the Linux udev rule, a host `usbmuxd` holding the phone, and access to plugged-in Apple devices. Attach errors say what to check on each host.
+- Docker: documented `/dev/bus/usb` and `device_cgroup_rules: ["c 189:* rmw"]` for phones in the container.
+
+### Changed
+- The xHCI controller has 8 USB 2 and 8 USB 3 ports (was 4 and 4 without `reims-vgpu`, 7 and 7 with it), so a phone fits next to keyboard, tablet, Bluetooth and webcam.
+- USB devices on the QEMU command line get a stable id (`usb-05ac-12a8`) so they can be detached while macOS runs; duplicate and invalid IDs in `wsm.toml` are left out instead of stopping QEMU.
+
 ## [0.1.4] - 2026-12-11
 
 ### Added

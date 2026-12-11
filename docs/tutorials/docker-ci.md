@@ -71,6 +71,19 @@ To boot real macOS you need, on a Linux host:
 3. **The Apple SMC key**: the compose file passes `WSM_APPLE_SMC_KEY` from your shell environment into the container. Set it in your shell or in an `.env` file next to the compose file that you never commit. See [The Apple SMC key](../apple-smc-key.md).
 4. **A provisioned macOS disk**: bring a disk image with macOS already installed, for example one you installed on a desktop with `wsm install-os`. The macOS installer is interactive, so installing from scratch inside a headless container is not practical.
 
+### iPhone and iPad in the container
+
+To give an iPhone or iPad to macOS from the container, pass the whole USB device tree and allow the container to open USB device nodes (character major 189). A single `--device /dev/bus/usb/001/005` is not enough: the phone gets a new node every time it re-enumerates (pairing, unlock), so the container must be allowed to open new ones.
+
+```yaml
+volumes:
+  - /dev/bus/usb:/dev/bus/usb
+device_cgroup_rules:
+  - "c 189:* rmw"   # USB device nodes, including ones created after the container started
+```
+
+On the host, stop `usbmuxd` while macOS uses the phone (`sudo systemctl stop usbmuxd && sudo systemctl mask --runtime usbmuxd`), otherwise it holds the phone and QEMU cannot claim it. The container runs as `root`, so it needs no udev rule. See [iPhone and iPad](../devices.md#iphone-and-ipad).
+
 ### Where the container keeps its data
 
 The compose file mounts a named volume `wsm-data` at `/var/lib/wsm` and your home folder at `/host-share`. Orchard does not use either path by default. Inside the container it runs as `root`, so:

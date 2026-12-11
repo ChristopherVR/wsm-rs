@@ -6,6 +6,7 @@ use wsm_compositor::WindowSummary;
 use wsm_core::TelemetrySnapshot;
 use wsm_gpu::VgpuStats;
 use wsm_hypervisor::VmStatusReport;
+use wsm_hypervisor::usb::UsbDeviceStatus;
 use wsm_proto::MacAppInfo;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +42,17 @@ pub enum DaemonRequest {
     /// Lightweight keepalive sent by active viewer windows so idle auto-pause never freezes
     /// an open macOS application or modal dialog mid-session.
     Heartbeat,
+    /// Host USB devices QEMU can see, and which are attached to macOS.
+    UsbList,
+    /// Attach a host USB device (`vid:pid`) to the running VM now.
+    UsbAttach {
+        id: String,
+    },
+    /// Detach a host USB device (`vid:pid`) from the running VM and keep it on the host until
+    /// it is unplugged.
+    UsbDetach {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +77,11 @@ pub enum DaemonResponse {
     },
     Telemetry(TelemetrySnapshot),
     Vgpu(VgpuStats),
+    Usb {
+        devices: Vec<UsbDeviceStatus>,
+        /// Setup steps still missing on this host (UsbDk, usbipd bind, ...).
+        notes: Vec<String>,
+    },
 }
 
 /// Send a single control request to a running `wsmd` daemon over its control address.

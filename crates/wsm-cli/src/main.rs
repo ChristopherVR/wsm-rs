@@ -10,6 +10,7 @@ mod parity;
 mod rfb;
 mod selfinstall;
 mod shell;
+mod usb;
 mod viewer;
 #[cfg(target_os = "linux")]
 mod viewer_linux;
@@ -443,14 +444,24 @@ enum DeviceCommands {
         /// Device kind: audio, mic, bluetooth, webcam.
         kind: String,
     },
-    /// Attach an arbitrary host USB device by VID:PID (e.g. 05ac:12a8) to macOS.
+    /// Attach a host USB device by VID:PID (e.g. 05ac:12a8) to macOS: right away if macOS is
+    /// running, and saved in wsm.toml for the next start.
     Attach {
         vid_pid: String,
+        /// Attach to the running VM only; do not save it in wsm.toml.
+        #[arg(long)]
+        no_save: bool,
     },
-    /// Detach a previously attached host USB device by VID:PID.
+    /// Detach a host USB device by VID:PID: removes it from the running VM (it stays with the
+    /// host until unplugged) and from wsm.toml.
     Detach {
         vid_pid: String,
+        /// Never attach this device automatically again (adds it to [devices] keep_on_host).
+        #[arg(long)]
+        keep_on_host: bool,
     },
+    /// Print the Linux udev rule that lets QEMU open iPhones and iPads.
+    UdevRule,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1118,7 +1129,7 @@ async fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Commands::Devices { action } => cmd_devices(config, &cfg_path, action),
+        Commands::Devices { action } => cmd_devices(config, &cfg_path, action).await,
         Commands::Install { path, inspect_only } => {
             if let Ok(inspection) = inspect_apple_package(&path) {
                 println!("Package Inspection:");
@@ -1447,6 +1458,7 @@ fn cmd_doctor(config: &WsmConfig) -> Result<()> {
     println!("  Audio Backend:      {}", caps.audio_backend);
     println!("  VirtIO-vsock:       {}", if caps.vsock_supported { "Supported" } else { "TCP Fallback" });
     println!("  QEMU Preview Args:  {} args configured", qemu_spec.args.len());
+    usb::print_usb_doctor(config, &caps);
     Ok(())
 }
 
@@ -2118,7 +2130,7 @@ fn release_private_console() {
     }
 }
 
-fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceCommands) -> Result<()> {
+async fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceCommands) -> Result<()> {
     match action {
         DeviceCommands::List => {
             println!("=== Orchard (wsm-rs) Host Device Passthrough ===");
@@ -2152,8 +2164,18 @@ fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceCommands) -
                     config.devices.usb_passthrough.join(", ")
                 }
             );
+            println!(
+                "  iPhone/iPad Auto-Attach:  {}{}",
+                if config.devices.auto_attach_ios { "ENABLED" } else { "DISABLED" },
+                if config.devices.keep_on_host.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (kept on host: {})", config.devices.keep_on_host.join(", "))
+                }
+            );
             println!();
             println!("Detected Host PC Hardware:");
+            usb::print_live_usb(&config).await;
             #[cfg(target_os = "windows")]
             {
                 let ps = r#"
@@ -2167,6 +2189,13 @@ fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceCommands) -
                         ForEach-Object {
                             $null = $_.InstanceId -match 'VID_([0-9A-F]{4})&PID_([0-9A-F]{4})'
                             Write-Output ("    - " + $_.FriendlyName + "  [USB " + $Matches[1].ToLower() + ":" + $Matches[2].ToLower() + "]")
+                        }
+                    Write-Output "  [Apple devices (iPhone, iPad)]"
+                    Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+                        Where-Object { $_.InstanceId -match '^USB\\VID_05AC&PID_([0-9A-F]{4})\\' } |
+                        ForEach-Object {
+                            $null = $_.InstanceId -match 'PID_([0-9A-F]{4})'
+                            Write-Output ("    - " + $_.FriendlyName + "  [USB 05ac:" + $Matches[1].ToLower() + "]")
                         }
                     Write-Output "  [Webcams / Cameras]"
                     Get-PnpDevice -Class Camera,Image -Status OK -ErrorAction SilentlyContinue |
@@ -2187,6 +2216,14 @@ fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceCommands) -
                     .output()
                     .map(|o| o.status.success())
                     .unwrap_or(false);
+                println!(
+                    "  [UsbDk driver]: {}",
+                    if wsm_hypervisor::usb::usbdk_installed() {
+                        "installed (QEMU for Windows can open USB devices)"
+                    } else {
+                        "not installed; QEMU for Windows needs it for USB passthrough (https://github.com/daynix/UsbDk/releases)"
+                    }
+                );
                 println!(
                     "  [USB/IP Bridge]: {}",
                     if has_usbipd {
@@ -2237,7 +2274,11 @@ fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceCommands) -
                         config.devices.webcam_usb.as_deref().unwrap_or("pass --usb <vid:pid> to bind camera")
                     );
                 }
-                other => anyhow::bail!("unknown device kind '{other}' (use: audio, mic, bluetooth, webcam)"),
+                "ios" | "iphone" | "ipad" => {
+                    config.devices.auto_attach_ios = true;
+                    println!("Enabled iPhone / iPad auto-attach.");
+                }
+                other => anyhow::bail!("unknown device kind '{other}' (use: audio, mic, bluetooth, webcam, ios)"),
             }
             config.save(cfg_path)?;
             println!("Saved configuration to {}. Run `wsm --shutdown` to apply it; the next command starts macOS with the new settings.", cfg_path.display());
@@ -2252,29 +2293,74 @@ fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceCommands) -
                 }
                 "bluetooth" | "bt" => config.devices.bluetooth_passthrough = false,
                 "webcam" | "camera" => config.devices.webcam_passthrough = false,
-                other => anyhow::bail!("unknown device kind '{other}' (use: audio, mic, bluetooth, webcam)"),
+                "ios" | "iphone" | "ipad" => config.devices.auto_attach_ios = false,
+                other => anyhow::bail!("unknown device kind '{other}' (use: audio, mic, bluetooth, webcam, ios)"),
             }
             config.save(cfg_path)?;
             println!("Disabled '{kind}' passthrough in {}.", cfg_path.display());
             Ok(())
         }
-        DeviceCommands::Attach { vid_pid } => {
-            if !config.devices.usb_passthrough.contains(&vid_pid) {
-                config.devices.usb_passthrough.push(vid_pid.clone());
+        DeviceCommands::Attach { vid_pid, no_save } => {
+            let id = parse_usb_id_arg(&vid_pid)?;
+            if !no_save {
+                let same = |x: &String| wsm_hypervisor::usb::UsbId::parse(x) == Some(id);
+                if !config.devices.usb_passthrough.iter().any(same) {
+                    config.devices.usb_passthrough.push(id.to_string());
+                }
+                config.devices.keep_on_host.retain(|x| !same(x));
                 config.save(cfg_path)?;
             }
-            println!("Attached host USB device {vid_pid} in {}.", cfg_path.display());
-            #[cfg(target_os = "windows")]
-            println!("Tip: on WSL2 KVM, also bind/attach the USB device to WSL via `usbipd attach --wsl --hardware-id {vid_pid}`.");
+            match usb::live_attach(&config, id).await {
+                Some(Ok(msg)) => println!("{msg}"),
+                Some(Err(msg)) if usb::is_not_running(&msg) => {
+                    if no_save {
+                        anyhow::bail!("{msg}; nothing attached (drop --no-save to save it for the next start)");
+                    }
+                    println!("Saved {id} in {}. macOS is not running; QEMU gets it at the next start.", cfg_path.display());
+                }
+                Some(Err(msg)) => {
+                    if !no_save {
+                        println!("Saved {id} in {}.", cfg_path.display());
+                    }
+                    anyhow::bail!("{msg}");
+                }
+                None if no_save => anyhow::bail!("wsmd is not running; nothing attached"),
+                None => println!("Saved {id} in {}. QEMU gets it the next time macOS starts.", cfg_path.display()),
+            }
             Ok(())
         }
-        DeviceCommands::Detach { vid_pid } => {
-            config.devices.usb_passthrough.retain(|x| x != &vid_pid);
+        DeviceCommands::Detach { vid_pid, keep_on_host } => {
+            let id = parse_usb_id_arg(&vid_pid)?;
+            let same = |x: &String| wsm_hypervisor::usb::UsbId::parse(x) == Some(id) || x == &vid_pid;
+            config.devices.usb_passthrough.retain(|x| !same(x));
+            if keep_on_host && !config.devices.keep_on_host.iter().any(same) {
+                config.devices.keep_on_host.push(id.to_string());
+            }
             config.save(cfg_path)?;
-            println!("Detached host USB device {vid_pid} from {}.", cfg_path.display());
+            match usb::live_detach(&config, id).await {
+                Some(Ok(msg)) => println!("{msg}"),
+                Some(Err(msg)) if usb::is_not_running(&msg) => {}
+                Some(Err(msg)) => anyhow::bail!("{msg}"),
+                None => {}
+            }
+            println!(
+                "Removed {id} from {}{}.",
+                cfg_path.display(),
+                if keep_on_host { " and added it to [devices] keep_on_host" } else { "" }
+            );
+            Ok(())
+        }
+        DeviceCommands::UdevRule => {
+            print!("{}", wsm_hypervisor::usb::LINUX_UDEV_RULE);
             Ok(())
         }
     }
+}
+
+fn parse_usb_id_arg(spec: &str) -> Result<wsm_hypervisor::usb::UsbId> {
+    wsm_hypervisor::usb::UsbId::parse(spec).ok_or_else(|| {
+        anyhow::anyhow!("'{spec}' is not a USB ID: use vid:pid with four hex digits each, for example 05ac:12a8 (`wsm devices list` shows them)")
+    })
 }
 
 /// Sign in to the macOS login screen from the CLI via QEMU QMP `send-key` and wait for orchard-agent.

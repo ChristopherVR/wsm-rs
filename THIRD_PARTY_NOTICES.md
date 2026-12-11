@@ -56,6 +56,14 @@ subsystem for Windows. Orchard is an independent Rust implementation. Where Orch
 reimplements behavior documented by WSM (guest trim and simulator tuning profiles, window
 rounding, Finder metadata handling on host shares), credit goes to the WSM authors.
 
+`crates/wsm-hypervisor/src/usb.rs` adapts the iPhone / iPad auto-attach behavior of WSM's
+`src/wsm-runtime/include/wsm/usb_bridge.hpp` (Apache-2.0): the iOS product ID range, attaching
+by vendor and product ID so QEMU follows a re-enumerating phone, keeping a device on the host
+until it is unplugged, bounded retries and resetting on QEMU restart. The file is modified (a
+Rust rewrite with other changes) and says so. WSM's NOTICE: "WSM - Windows Subsystem for macOS.
+Copyright 2026 mxhm11cr and WSM contributors. https://github.com/mxhm11cr/WSM. Original WSM code
+and documentation are licensed under Apache-2.0, unless a file states otherwise."
+
 ## Rust dependencies
 
 Rust crate dependencies and their licenses are listed in `Cargo.lock` and can be audited with
