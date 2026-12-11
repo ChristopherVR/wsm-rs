@@ -201,6 +201,18 @@ jobs:
           Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
           $dir = (Get-ChildItem -Recurse -Directory winget-out | Where-Object { Test-Path (Join-Path $_.FullName "ChristopherVR.Orchard.yaml") }).FullName
           .\wingetcreate.exe submit --token $env:WINGET_TOKEN $dir
+      - name: Close superseded winget pull requests
+        # Closes older open ChristopherVR.Orchard PRs that only bots and the author have
+        # commented on; any moderator or other human comment keeps the PR open.
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+        run: |
+          if (-not $env:GH_TOKEN) { Write-Host "No WINGET_TOKEN secret: skipping."; exit 0 }
+          # Give GitHub a moment to list the pull request wingetcreate just opened.
+          Start-Sleep -Seconds 20
+          .\scripts\close-superseded-winget-prs.ps1 -Version $env:TAG
 
   # Scoop bucket (ChristopherVR/scoop-orchard) and Homebrew tap on Linux
   # (ChristopherVR/homebrew-orchard): the manifest and formula are generated from the published

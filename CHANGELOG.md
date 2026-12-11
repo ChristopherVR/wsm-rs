@@ -3,6 +3,11 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Changed
+- After submitting a new version to winget, the release workflow closes older open `ChristopherVR.Orchard` pull requests in microsoft/winget-pkgs, unless someone other than a bot or the author has commented on or reviewed them (`scripts/close-superseded-winget-prs.ps1`, which also takes `-DryRun`).
+
 ## [0.1.5] - 2026-12-11
 
 **Upgrading from 0.1.4:** run `wsm --shutdown` once so the new `wsmd` replaces the old one (the control plane now requires a signed request), then `wsm agent install` so macOS gets `orchard-agent` 2.1.3.
