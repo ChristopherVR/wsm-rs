@@ -21,6 +21,8 @@ use wsm_proto::{ControlMessage, MacAppInfo, PeerCapabilities, PeerRole, WsmCodec
 
 use crate::control::{DaemonRequest, DaemonResponse};
 
+mod usb;
+
 /// Main multi-threaded WSM-RS Host Daemon coordinating all subsystems.
 pub struct WsmDaemon {
     pub config: WsmConfig,
@@ -54,6 +56,8 @@ pub struct WsmDaemon {
     automount_misses: AtomicU64,
     /// What the guest-settings task last applied in macOS.
     guest_settings: parking_lot::Mutex<GuestSettingsState>,
+    /// USB passthrough: iPhone / iPad auto-attach, live attach and detach, usbipd-win.
+    usb: usb::UsbState,
 }
 
 /// Guest profile and time zone already applied, per agent session.
@@ -222,6 +226,7 @@ impl WsmDaemon {
             host_mounted: std::sync::atomic::AtomicBool::new(false),
             automount_misses: AtomicU64::new(0),
             guest_settings: parking_lot::Mutex::new(GuestSettingsState::default()),
+            usb: usb::UsbState::default(),
         })
     }
 
@@ -396,7 +401,10 @@ impl WsmDaemon {
         let now_secs = epoch_secs();
         if !matches!(
             req,
-            DaemonRequest::Status | DaemonRequest::Telemetry | DaemonRequest::VgpuStats
+            DaemonRequest::Status
+                | DaemonRequest::Telemetry
+                | DaemonRequest::VgpuStats
+                | DaemonRequest::UsbList
         ) {
             self.last_activity_epoch_secs
                 .store(now_secs, Ordering::Relaxed);
@@ -664,6 +672,9 @@ impl WsmDaemon {
                     message: "alive".into(),
                 }
             }
+            DaemonRequest::UsbList => self.usb_list().await,
+            DaemonRequest::UsbAttach { id } => self.usb_attach(&id).await,
+            DaemonRequest::UsbDetach { id } => self.usb_detach(&id).await,
         }
     }
 
@@ -974,6 +985,18 @@ impl WsmDaemon {
                     if fwd.forwarded_ports.lock().observe(st.state, st.pid) {
                         fwd.sync_localhost_forwards(st.pid).await;
                     }
+                }
+            });
+        }
+
+        // USB: attach iPhones and iPads as they appear, follow QEMU restarts, and on the WSL2
+        // backend keep usbipd-win forwarding the devices into WSL.
+        if !self.simulator_mode {
+            let usb_daemon = Arc::clone(&self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(usb::USB_TICK).await;
+                    usb_daemon.usb_tick().await;
                 }
             });
         }

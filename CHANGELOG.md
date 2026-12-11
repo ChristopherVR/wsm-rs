@@ -6,17 +6,12 @@ into its GitHub release notes.
 ## [Unreleased]
 
 ### Added
-- Mouse wheel and touchpad scroll like on Windows and Linux: Orchard turns off macOS natural scrolling once. New `[input] natural_scrolling` setting (default `false`).
-- macOS follows the host's time zone (Windows zones are mapped to IANA names), when macOS starts and whenever the host's zone changes. New `[guest] sync_time_zone` setting (default `true`). Needs passwordless `sudo` in macOS, or `wsm trim --password` once.
-- Seamless windows no longer go black or locked after a while: the macOS screensaver is off and asks for no password, and `orchard-agent` keeps the display awake with a power assertion (plus `pmset displaysleep 0` and no screen lock with administrator rights).
-- Setup Assistant's screens (the `DidSee*` keys for macOS 14 to 26) are marked as seen once per macOS build, so the screens it shows after a macOS update do not cover your apps.
-- iOS Simulator devices booted from Xcode, the Simulator menu or `simctl` are tuned automatically, not only those started with `wsm ios boot`.
-- `wsm run Xcode` runs Xcode's first-launch setup again when it is needed (for example after Xcode updates) and warns when macOS has less than 8192 MiB of memory.
-
 ### Changed
 - `wsmd` applies these macOS settings once per macOS session, and `wsm agent install` and `wsm trim` apply them right away.
 - `orchard-agent` 2.1.0 (still protocol 2): `ping` and `version` report when the agent started, and its long-running loops release memory on every pass.
 - `wsm install-os`, `wsm setup` and `wsm upgrade-macos` still refuse macOS 27 and later, but now say that it cannot be installed directly and point to `wsm macos27`.
+- The xHCI controller has 8 USB 2 and 8 USB 3 ports (was 4 and 4 without `reims-vgpu`, 7 and 7 with it), so a phone fits next to keyboard, tablet, Bluetooth and webcam.
+- USB devices on the QEMU command line get a stable id (`usb-05ac-12a8`) so they can be detached while macOS runs; duplicate and invalid IDs in `wsm.toml` are left out instead of stopping QEMU.
 
 ### Fixed
 - Host drives (WebDAV): MOVE and COPY with `Overwrite: T` no longer delete the existing destination first. It is renamed aside, the new item is moved or copied into place, and only then is the old one deleted; if the rename fails (a file open in another Windows program, access denied) or a copy fails part way (disk full), the old item is put back.

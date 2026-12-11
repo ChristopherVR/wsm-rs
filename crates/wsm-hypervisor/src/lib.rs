@@ -8,6 +8,7 @@
 pub mod lifecycle;
 pub mod qemu;
 pub mod qmp;
+pub mod usb;
 
 pub use lifecycle::{VmBackendKind, VmLifecycleManager, VmState, VmStatusReport};
 pub use qemu::{

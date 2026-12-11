@@ -212,6 +212,17 @@ pub struct DevicesConfig {
     /// Additional host USB devices to pass through by `vid:pid` hex format (e.g. ["05ac:12a8"]).
     #[serde(default)]
     pub usb_passthrough: Vec<String>,
+    /// Give iPhones and iPads (Apple `05ac:1290`-`05ac:12af`) to macOS automatically while it
+    /// runs, for Xcode and Finder. `wsm devices detach` keeps one on the host until unplugged.
+    #[serde(default = "default_true")]
+    pub auto_attach_ios: bool,
+    /// Also follow Apple devices into recovery and DFU mode (restores from Finder in macOS).
+    /// Off by default so a restore started on the host is not taken over by macOS.
+    #[serde(default)]
+    pub auto_attach_ios_recovery: bool,
+    /// USB devices (`vid:pid`) never attached automatically.
+    #[serde(default)]
+    pub keep_on_host: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -236,6 +247,9 @@ impl Default for DevicesConfig {
             webcam_passthrough: false,
             webcam_usb: None,
             usb_passthrough: Vec::new(),
+            auto_attach_ios: true,
+            auto_attach_ios_recovery: false,
+            keep_on_host: Vec::new(),
         }
     }
 }

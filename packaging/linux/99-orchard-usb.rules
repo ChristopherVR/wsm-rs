@@ -1,0 +1,7 @@
+# Orchard (wsm-rs): let QEMU's usb-host open Apple devices (iPhone, iPad, recovery and DFU mode)
+# so they can be given to macOS. Install:
+#   sudo install -m 0644 99-orchard-usb.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger
+# The logged-in user gets access through uaccess; the kvm group covers daemons and containers.
+# Add a line with another ATTR{idVendor} (and ATTR{idProduct}) for other passed-through devices.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05ac", MODE="0660", GROUP="kvm", TAG+="uaccess"

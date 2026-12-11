@@ -10,6 +10,10 @@ services:
     # devices:
     #   - /dev/kvm:/dev/kvm   # hardware virtualization (KVM)
     #   - /dev/dri:/dev/dri   # GPU passthrough for Vulkan
+    # iPhone / iPad passthrough (Linux hosts): also mount /dev/bus/usb (see volumes) and let the
+    # container open USB device nodes, including ones created when a phone re-enumerates.
+    # device_cgroup_rules:
+    #   - "c 189:* rmw"
     ports:
       # wsmd control plane
       - "127.0.0.1:47900:47900"
@@ -29,6 +33,8 @@ services:
       - ${HOME:-.}:/host-share
       # Optional Linux Wayland / X11 seamless display forwarding
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      # Optional USB passthrough (iPhone / iPad), together with device_cgroup_rules above
+      # - /dev/bus/usb:/dev/bus/usb
     # Default to simulator mode for instant CI smoke-testing; remove --simulator for full KVM macOS boot
     command: ["--simulator", "--headless"]
 

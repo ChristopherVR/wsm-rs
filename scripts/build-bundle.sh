@@ -27,6 +27,8 @@ mkdir -p "$STAGE"
 install -m 0755 target/release/wsm "$STAGE/wsm"
 install -m 0755 target/release/wsmd "$STAGE/wsmd"
 cp README.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$STAGE/"
+# udev rule that lets QEMU open iPhones and iPads (also printed by `wsm devices udev-rule`)
+install -m 0644 packaging/linux/99-orchard-usb.rules "$STAGE/99-orchard-usb.rules"
 cat > "$STAGE/INSTALL.txt" <<'TXT'
 Orchard - macOS Subsystem for Windows and Linux
 

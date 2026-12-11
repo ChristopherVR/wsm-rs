@@ -357,13 +357,15 @@ pub fn build_macos_qemu_command_with_display(
         ]);
     }
 
-    // 8. USB xHCI controller for 1 ms keyboard & absolute tablet pointer injection
+    // 8. USB xHCI controller for 1 ms keyboard & absolute tablet pointer injection. Eight USB 2
+    // and eight USB 3 ports leave room for an iPhone or iPad next to keyboard, tablet,
+    // Bluetooth and webcam (QEMU's default is four of each).
     args.extend([
         "-device".into(),
         if use_reims_vgpu {
-            "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7".into()
+            "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=8,p3=8".into()
         } else {
-            "qemu-xhci,id=xhci".into()
+            "qemu-xhci,id=xhci,p2=8,p3=8".into()
         },
         "-device".into(),
         "usb-kbd,bus=xhci.0".into(),
@@ -406,26 +408,11 @@ pub fn build_macos_qemu_command_with_display(
         }
     }
 
-    // 9b. Host USB Hardware Passthrough (Bluetooth, Webcam, and custom USB devices via xHCI)
-    let mut usb_ids: Vec<&str> = Vec::new();
-    if config.devices.bluetooth_passthrough
-        && let Some(id) = config.devices.bluetooth_usb.as_deref() {
-            usb_ids.push(id);
-        }
-    if config.devices.webcam_passthrough
-        && let Some(id) = config.devices.webcam_usb.as_deref() {
-            usb_ids.push(id);
-        }
-    for id in &config.devices.usb_passthrough {
-        usb_ids.push(id.as_str());
-    }
-    for id in usb_ids {
-        if let Some((vid, pid)) = parse_usb_vid_pid(id) {
-            args.extend([
-                "-device".into(),
-                format!("usb-host,bus=xhci.0,vendorid=0x{vid},productid=0x{pid}"),
-            ]);
-        }
+    // 9b. Host USB Hardware Passthrough (Bluetooth, Webcam, and custom USB devices via xHCI).
+    // Each gets a stable `id` so wsmd can detach it at runtime (`device_del`). iPhones and iPads
+    // are attached later over QMP by wsmd's auto-attach, not here.
+    for id in crate::usb::boot_usb_ids(&config.devices) {
+        args.extend(["-device".into(), crate::usb::boot_usb_host_device(id)]);
     }
 
     // 10. Host folders are not passed to QEMU: macOS has no 9p / virtiofs client. They are served
@@ -491,21 +478,6 @@ fn select_install_media(config: &WsmConfig) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn parse_usb_vid_pid(spec: &str) -> Option<(&str, &str)> {
-    let (v, p) = spec.trim().split_once(':')?;
-    let v = v.trim().trim_start_matches("0x").trim_start_matches("0X");
-    let p = p.trim().trim_start_matches("0x").trim_start_matches("0X");
-    if v.len() == 4
-        && p.len() == 4
-        && v.chars().all(|c| c.is_ascii_hexdigit())
-        && p.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        Some((v, p))
-    } else {
-        None
-    }
-}
-
 fn split_host_port(addr: &str) -> (&str, &str) {
     addr.rsplit_once(':').unwrap_or(("127.0.0.1", "47901"))
 }
@@ -545,7 +517,18 @@ mod tests {
         assert!(cmd.contains("memory-backend-ram,id=ram"));
         assert!(cmd.contains("max-ram-below-4g=1G"));
         assert!(cmd.contains("detect-zeroes=on,l2-cache-size=32M"));
+        assert!(cmd.contains("qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=8,p3=8"));
         assert!(!cmd.contains("virtio-balloon-pci"));
+    }
+
+    #[test]
+    fn duplicate_or_invalid_usb_ids_never_reach_qemu() {
+        let mut cfg = WsmConfig::default();
+        cfg.vm.reims_rom = None;
+        cfg.devices.usb_passthrough = vec!["05ac:12a8".into(), "05AC:12A8".into(), "bogus".into()];
+        let cmd = build_macos_qemu_command(&cfg, HostOs::Linux, HypervisorKind::Kvm).to_command_line();
+        assert_eq!(cmd.matches("id=usb-05ac-12a8").count(), 1, "{cmd}");
+        assert!(!cmd.contains("bogus"));
     }
 
     #[test]
@@ -572,9 +555,10 @@ mod tests {
         let cmd = spec.to_command_line();
         assert!(cmd.contains("pa,id=audio0,server=unix:/mnt/wslg/PulseServer"));
         assert!(cmd.contains("hda-duplex,audiodev=audio0"));
-        assert!(cmd.contains("usb-host,bus=xhci.0,vendorid=0x8087,productid=0x0033"));
-        assert!(cmd.contains("usb-host,bus=xhci.0,vendorid=0x046d,productid=0x085e"));
-        assert!(cmd.contains("usb-host,bus=xhci.0,vendorid=0x05ac,productid=0x12a8"));
+        assert!(cmd.contains("usb-host,id=usb-8087-0033,bus=xhci.0,vendorid=0x8087,productid=0x0033"));
+        assert!(cmd.contains("usb-host,id=usb-046d-085e,bus=xhci.0,vendorid=0x046d,productid=0x085e"));
+        assert!(cmd.contains("usb-host,id=usb-05ac-12a8,bus=xhci.0,vendorid=0x05ac,productid=0x12a8"));
+        assert!(cmd.contains("qemu-xhci,id=xhci,p2=8,p3=8"), "{cmd}");
         // VNC has no password: it must never listen beyond loopback, even in WSL2 mode.
         assert!(cmd.contains("-vnc 127.0.0.1:0"));
         assert!(!cmd.contains("-vnc :0"));
