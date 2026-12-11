@@ -327,26 +327,28 @@ impl DCompSurface {
                 self.backdrop = Some((bv, sc));
                 self.backdrop_size = (0, 0);
             }
-            if self.backdrop_size != (w, h) {
-                if let Some((bv, _)) = &self.backdrop {
-                    let matrix = Matrix3x2 {
-                        M11: w as f32 / 2.0,
-                        M12: 0.0,
-                        M21: 0.0,
-                        M22: h as f32 / 2.0,
-                        M31: 0.0,
-                        M32: 0.0,
-                    };
-                    let _ = bv.SetTransform2(&matrix);
-                    let _ = dev.dcomp_device.Commit();
-                    self.backdrop_size = (w, h);
-                }
+            if self.backdrop_size != (w, h)
+                && let Some((bv, _)) = &self.backdrop
+            {
+                let matrix = Matrix3x2 {
+                    M11: w as f32 / 2.0,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: h as f32 / 2.0,
+                    M31: 0.0,
+                    M32: 0.0,
+                };
+                let _ = bv.SetTransform2(&matrix);
+                let _ = dev.dcomp_device.Commit();
+                self.backdrop_size = (w, h);
             }
         }
     }
 
     /// Upload premultiplied BGRA pixels to the DXGI backbuffer using row-diff dirty-rect `Present1`
     /// when only a sub-band changed, or full `Present` on first frame / resize.
+    // Mirrors the DirectComposition upload + transform parameters one to one.
+    #[allow(clippy::too_many_arguments)]
     pub fn present_bgra(
         &mut self,
         dev: &DCompDevice,
@@ -477,7 +479,7 @@ pub fn apply_opaque_and_round_corners(pixels: &mut [u8], width: usize, height: u
         return;
     }
     // QEMU VNC sends X=0 in BGRX; DirectComposition premultiplied alpha needs A=255 for opaque pixels.
-    for px in pixels[..width * height * 4].chunks_exact_mut(4) {
+    for px in pixels[..width * height * 4].as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     let radius = radius.clamp(0.0, (width.min(height) as f64) / 2.0);
@@ -515,7 +517,7 @@ mod tests {
     fn rounds_corners_with_premultiplied_alpha() {
         let (w, h) = (64, 64);
         let mut px = vec![0u8; w * h * 4];
-        for p in px.chunks_exact_mut(4) {
+        for p in px.as_chunks_mut::<4>().0 {
             p[0] = 200;
             p[1] = 200;
             p[2] = 200;
