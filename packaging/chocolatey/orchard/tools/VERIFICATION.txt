@@ -1,0 +1,26 @@
+VERIFICATION
+Verification is intended to assist the Chocolatey moderators and community
+in verifying that this package's contents are trustworthy.
+
+This package does not contain the Orchard binaries. chocolateyinstall.ps1
+downloads the official release archive published by the Orchard maintainer
+on GitHub and checks it against a SHA-256 checksum before extracting it:
+
+  Release page: https://github.com/ChristopherVR/wsm-rs/releases/tag/{{TAG}}
+  Archive:      {{URL}}
+  SHA-256:      {{SHA256}}
+
+To verify the checksum yourself:
+
+  1. Download the archive from the URL above.
+  2. Run one of:
+       Get-FileHash -Algorithm SHA256 orchard-windows-x64.zip
+       choco install checksum -y; checksum -t sha256 -f orchard-windows-x64.zip
+  3. Compare the result with the value above, and with the orchard-windows-x64.zip
+     line of the release's SHA256SUMS.txt:
+       https://github.com/ChristopherVR/wsm-rs/releases/download/{{TAG}}/SHA256SUMS.txt
+
+The archive is built from source by the project's public release workflow:
+  https://github.com/ChristopherVR/wsm-rs/blob/main/.github/workflows/release.yml
+
+LICENSE.txt in this folder holds the project's licences (MIT OR Apache-2.0).

@@ -106,6 +106,24 @@ curl -fsSL https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/i
 
 The Linux release does not bundle QEMU or OVMF. Install them from your distribution as described in [Install on Linux hosts](linux-hosts.md).
 
+### Install with a package manager
+
+Instead of the installer scripts you can install Orchard with a package manager. It then updates Orchard together with your other packages. Each package installs only `wsm` and `wsmd`; continue with [Step 2](#step-2-check-that-your-machine-is-ready) afterwards. You do not need `wsm self install`.
+
+| Package manager | Host | Install | Update |
+|---|---|---|---|
+| [winget](https://learn.microsoft.com/windows/package-manager/) | Windows | `winget install ChristopherVR.Orchard` | `winget upgrade ChristopherVR.Orchard` |
+| [Scoop](https://scoop.sh/) | Windows | `scoop bucket add orchard https://github.com/ChristopherVR/scoop-orchard`<br>`scoop install orchard/orchard` | `scoop update orchard` |
+| [Chocolatey](https://chocolatey.org/) | Windows | `choco install orchard` (administrator shell) | `choco upgrade orchard` |
+| [Homebrew](https://brew.sh/) | Linux | `brew install ChristopherVR/orchard/orchard` | `brew upgrade orchard` |
+
+- **winget** installs QEMU for Windows (`SoftwareFreedomConservancy.QEMU`) as a dependency. The package is waiting for approval in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs); until it is merged, use the installer script.
+- **Scoop** does not install QEMU for you. Install it with `scoop install main/qemu` (or with winget). `wsm` finds QEMU in Scoop's `apps\qemu\current` folder, in `C:\Program Files\qemu` and on `PATH`.
+- **Chocolatey** installs the community `qemu` package as a dependency. Upgrading or uninstalling runs `wsm --shutdown` first, because Windows cannot replace a running `wsmd.exe`. The first version is waiting for Chocolatey's moderation; until it is approved, `choco install orchard` does not find it.
+- **Homebrew** (Linux only; Orchard does not run on macOS hosts) installs Homebrew's `qemu` as a dependency. The UEFI firmware still comes from your distribution: `sudo apt install ovmf` (Debian, Ubuntu), `sudo dnf install edk2-ovmf` (Fedora) or `sudo pacman -S edk2-ovmf` (Arch). Your user also needs access to `/dev/kvm`; see [Install on Linux hosts](linux-hosts.md).
+
+Before you update Orchard with any of them, stop macOS with `wsm shutdown`, then run `wsm update` afterwards to update the agent inside macOS (see [Updates](#updates)). To uninstall, use the package manager's uninstall command (`winget uninstall`, `scoop uninstall`, `choco uninstall`, `brew uninstall`); your macOS instances and settings are kept, see [Uninstall](#uninstall).
+
 ### Check the install
 
 Open a new terminal and run:
@@ -243,7 +261,7 @@ Next, read [Basic commands](../basic-commands.md) and [Set up a development envi
 
 Orchard has no self-update command yet. To update:
 
-1. Stop macOS and the daemon with `wsm shutdown`, then run the installer command again. It downloads the latest release and replaces the files in the install folder. (On Windows a running program cannot be overwritten, which is why `wsmd.exe` must be stopped first.)
+1. Stop macOS and the daemon with `wsm shutdown`, then run the installer command again (or your package manager's update command, see [Install with a package manager](#install-with-a-package-manager)). It downloads the latest release and replaces the files in the install folder. (On Windows a running program cannot be overwritten, which is why `wsmd.exe` must be stopped first.)
 2. Update the agent inside macOS to the version that ships with the new `wsm`:
 
    ```text
@@ -256,7 +274,7 @@ Check the [Release notes](../release-notes.md) for changes. macOS itself updates
 
 ## Uninstall
 
-There is no `wsm uninstall` command. Remove Orchard by hand:
+There is no `wsm uninstall` command. Remove Orchard by hand (if you installed it with a package manager, uninstall the package instead of steps 3 and 4):
 
 1. Stop everything: `wsm shutdown`.
 2. Delete the macOS instance and its disk if you no longer need it: `wsm unregister macOS` (asks you to type the name, or pass `--yes`). Instances you imported have their own names (list them with `wsm list`), and their disks live in the folder you gave `wsm import`.

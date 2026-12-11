@@ -273,16 +273,14 @@ fn find_qemu_binary() -> Option<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        let common = [
-            r"C:\Program Files\qemu\qemu-system-x86_64.exe",
-            r"C:\msys64\ucrt64\bin\qemu-system-x86_64.exe",
-            r"C:\msys64\mingw64\bin\qemu-system-x86_64.exe",
-        ];
-        for p in common {
-            let pb = PathBuf::from(p);
-            if pb.is_file() {
-                return Some(pb);
-            }
+        // Official installer (winget, Chocolatey), Scoop, MSYS2: found even before a new
+        // shell picks up the PATH entry the package manager added.
+        let found = crate::config::windows_qemu_dirs(|k| std::env::var_os(k))
+            .into_iter()
+            .map(|d| d.join(exe_name))
+            .find(|p| p.is_file());
+        if found.is_some() {
+            return found;
         }
     }
 

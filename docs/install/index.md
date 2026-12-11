@@ -13,7 +13,7 @@ Installing Orchard has two parts:
 
 | Page | What it covers |
 |---|---|
-| [Install Orchard](install.md) | Requirements, the one-line installers, setting up macOS, first start and first app, updating and uninstalling |
+| [Install Orchard](install.md) | Requirements, the one-line installers, package managers (winget, Scoop, Chocolatey, Homebrew on Linux), setting up macOS, first start and first app, updating and uninstalling |
 | [Manual installation steps](manual.md) | Downloading a release archive yourself, checking checksums, `PATH`, installing QEMU and firmware yourself |
 | [Install on Linux hosts](linux-hosts.md) | Distribution packages, `/dev/kvm` access, Wayland and X11, what differs from Windows |
 | [macOS versions and the Apple SMC key](macos-versions.md) | Which macOS releases run, why macOS 27 cannot be installed directly, and what the SMC key is |

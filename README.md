@@ -217,6 +217,17 @@ Installs `wsm` and `wsmd` into `~/.local/bin` and adds it to your shell `PATH`. 
 | Arch | `sudo pacman -S qemu-desktop edk2-ovmf` |
 | openSUSE | `sudo zypper install qemu-x86 qemu-tools qemu-ovmf-x86_64` |
 
+#### Package managers
+
+| Package manager | Host | Command |
+|---|---|---|
+| winget | Windows | `winget install ChristopherVR.Orchard` (pending approval in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs)) |
+| Scoop | Windows | `scoop bucket add orchard https://github.com/ChristopherVR/scoop-orchard`, then `scoop install orchard/orchard` (add QEMU with `scoop install main/qemu`) |
+| Chocolatey | Windows | `choco install orchard` (pending the first moderated publish on community.chocolatey.org) |
+| Homebrew | Linux | `brew install ChristopherVR/orchard/orchard` (OVMF still comes from your distribution, see the table above) |
+
+winget and Chocolatey install QEMU for Windows as a dependency, Homebrew installs its own `qemu`. Details: [Install with a package manager](https://christophervr.github.io/wsm-rs/install/install/#install-with-a-package-manager).
+
 #### Manual download
 
 Every [release](https://github.com/ChristopherVR/wsm-rs/releases/latest) has one archive per platform; its notes explain which file is which:
