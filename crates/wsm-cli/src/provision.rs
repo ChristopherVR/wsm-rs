@@ -582,7 +582,12 @@ impl<G: GuestIo> Provisioner<G> {
         self.state.account_user = Some(account.user.clone());
         self.save();
         let result = self.first_boot_setup_inner();
-        // The stick holds the password: never leave it behind.
+        // The stick holds the password: never leave it behind. On Windows a running QEMU
+        // keeps the image open and it cannot be deleted (a failed repair left it), so a
+        // failed setup stops the VM first; the failure screen is already saved.
+        if result.is_err() && self.io.vm_running().unwrap_or(false) {
+            let _ = self.io.stop_vm(true);
+        }
         self.remove_stick();
         result
     }
@@ -1374,6 +1379,25 @@ mod tests {
                 .iter()
                 .any(|(t, _)| t.contains("diskutil eraseDisk APFS 'Macintosh HD' GPT $T"))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed first-boot setup must not leave the stick (with the password) behind: on
+    /// Windows the running QEMU keeps it open, so the VM is stopped first.
+    #[test]
+    fn failed_first_boot_setup_stops_the_vm_and_removes_the_stick() {
+        let dir = tmp("fbfail");
+        let mut fake = Fake::new().reply("orchard_offline_setup", &[RED]);
+        fake.disk = 34 * GIB;
+        fake.after_install = true;
+        fake.running = true;
+        let account = load_or_create_account(&dir).unwrap();
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        let err = p.stage_first_boot_setup(&account).unwrap_err().to_string();
+        assert!(err.contains("first-boot setup script failed"), "{err}");
+        drop(p);
+        assert!(!fake.running);
+        assert!(!setup_state::setup_stick_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

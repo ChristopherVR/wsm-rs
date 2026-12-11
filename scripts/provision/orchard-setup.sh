@@ -140,7 +140,9 @@ orchard_offline_setup() {
     if dscl -f "$DS" localonly -read "/Local/Target/Users/$U" >/dev/null 2>&1; then
         UID_=$(dscl -f "$DS" localonly -read "/Local/Target/Users/$U" UniqueID | awk '{print $2}')
         orchard_log "account $U exists (uid $UID_)"
+        OLD_PW=$PW
     else
+        OLD_PW=
         UID_=501
         used=$(dscl -f "$DS" localonly -list /Local/Target/Users UniqueID 2>/dev/null | awk '{print $2}')
         while printf '%s\n' "$used" | grep -qx "$UID_"; do UID_=$((UID_ + 1)); done
@@ -154,8 +156,15 @@ orchard_offline_setup() {
         orchard_log "account $U created (uid $UID_)"
     fi
     case "$UID_" in ''|*[!0-9]*) orchard_log "no uid for $U"; return 1 ;; esac
-    # The host keeps this password; set it every run so it always matches kcpassword.
-    dscl -f "$DS" localonly -passwd "/Local/Target/Users/$U" "$PW" || return 1
+    # The host keeps this password; set it every run so it always matches kcpassword. An
+    # account that has signed in holds a SecureToken, and dscl then asks for its old password
+    # on the terminal (a repair hung there): pass it, the host's copy, so dscl never prompts.
+    if [ -n "$OLD_PW" ]; then
+        dscl -f "$DS" localonly -passwd "/Local/Target/Users/$U" "$OLD_PW" "$PW" </dev/null || {
+            orchard_log "cannot set the password of $U: it was changed in macOS"; return 1; }
+    else
+        dscl -f "$DS" localonly -passwd "/Local/Target/Users/$U" "$PW" </dev/null || return 1
+    fi
     H="$D/Users/$U"
     mkdir -p "$H/Library/Preferences" "$H/Library/LaunchAgents" "$H/Library/Application Support/Orchard" || return 1
     mkdir -p "$D/private/etc/sudoers.d"

@@ -495,4 +495,14 @@ mod tests {
         assert!(SETUP_SCRIPT.contains("--agreetolicense"));
         assert!(!SETUP_SCRIPT.contains('\u{2014}'), "no em-dash");
     }
+
+    /// `wsm repair` on a signed-in account: dscl asks for the old password on the terminal
+    /// unless it is given, and nothing answers there.
+    #[test]
+    fn setup_script_never_lets_dscl_prompt() {
+        for line in SETUP_SCRIPT.lines().filter(|l| l.contains("-passwd ")) {
+            assert!(line.contains("</dev/null"), "{line}");
+        }
+        assert!(SETUP_SCRIPT.contains("\"$OLD_PW\" \"$PW\" </dev/null"));
+    }
 }
