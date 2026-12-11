@@ -43,3 +43,9 @@ Docker plays a specific, well-defined role in a hardware-virtualized macOS subsy
 
 - Never include Claude Code session links (`claude.ai/code/session_...`) or `Claude-Session:` trailers in commit messages, tags, pull request titles or descriptions, or release notes. CI rejects pull requests that contain them.
 - Commit with the GitHub noreply address, never a personal email.
+
+## 7. Releases
+
+- Every push to `main` that changes something users download or run is released automatically once CI passes (`.github/workflows/auto-release.yml`): the patch version is bumped, the `## [Unreleased]` section of `CHANGELOG.md` is dated, and `vX.Y.Z` is tagged and published.
+- Docs (GitHub Pages), README, CHANGELOG, examples, workflows and maintainer-only scripts never start a release. The list of paths that do is `RELEASE_PATHS` in `scripts/prepare-release.py`; `python3 scripts/prepare-release.py check` shows what the current `HEAD` would do.
+- Write user-facing notes under `## [Unreleased]` in the same pull request. Put `[skip release]`, `[release minor]` or `[release major]` in the last commit message to skip the release or bump a larger part of the version.

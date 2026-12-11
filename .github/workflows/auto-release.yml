@@ -1,0 +1,77 @@
+name: Auto release
+
+# After CI passes on a push to main, release automatically when something that ships changed
+# since the last release tag (see RELEASE_PATHS in scripts/prepare-release.py). Docs (GitHub
+# Pages), README, CHANGELOG, examples, workflows and maintainer scripts never trigger a release.
+#
+# The head commit message can say "[skip release]", "[release minor]" or "[release major]".
+# Otherwise the patch version is bumped. Hand-written notes under "## [Unreleased]" in
+# CHANGELOG.md become the release notes; without them the commit subjects are listed.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Bump version, tag and start the release
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Decide
+        id: decide
+        env:
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # Release only the commit CI just passed, and only while it is still the tip of main:
+          # if main has moved on, the CI run for the newer commit handles it.
+          if [ "$(git rev-parse HEAD)" != "$CI_SHA" ]; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "main has moved past $CI_SHA: leaving it to the newer CI run."
+            exit 0
+          fi
+          python3 scripts/prepare-release.py check | tee -a "$GITHUB_OUTPUT"
+
+      - name: Bump version and changelog
+        id: bump
+        if: steps.decide.outputs.release == 'true'
+        run: python3 scripts/prepare-release.py bump | tee -a "$GITHUB_OUTPUT"
+
+      - name: Commit, tag and push
+        if: steps.decide.outputs.release == 'true'
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git commit -m "Release $VERSION"
+          git tag -a "$TAG" -m "Orchard $VERSION"
+          # Pushes made with GITHUB_TOKEN start no workflows, so this commit cannot loop back
+          # here and the tag does not start release.yml twice.
+          git push --atomic origin HEAD:main "$TAG"
+
+      - name: Start the release workflow
+        if: steps.decide.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          gh workflow run release.yml --ref "$TAG" -f tag="$TAG"
+          echo "Started the release for $TAG."

@@ -6,6 +6,7 @@ into its GitHub release notes.
 ## [Unreleased]
 
 ### Changed
+- Releases are automatic: after CI passes on a push to `main` that changes something users download or run (code, embedded scripts, installers, packaging, the Docker image, licenses), the version is bumped, the changelog dated, and the release tagged and published. Docs and other changes that do not ship never start one. `[skip release]`, `[release minor]` and `[release major]` in the last commit message control it.
 - Chocolatey package: the description no longer contains a local URL, and the `qemu` dependency asks for version 2023.1.1 or later (QEMU 7.2+), as Chocolatey's package review recommends. A push that Chocolatey refuses with 403 while an earlier version is still in moderation is reported as a warning instead of failing the release.
 
 ## [0.1.6] - 2026-12-12
