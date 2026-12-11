@@ -33,6 +33,9 @@ impl ScreenFacts {
     }
 }
 
+/// Disk growth smaller than this does not count as the installer still writing.
+const QUIET_SLACK: u64 = 64 * 1024 * 1024;
+
 /// Install-wait limits.
 #[derive(Debug, Clone, Copy)]
 pub struct InstallLimits {
@@ -151,7 +154,9 @@ impl InstallWatch {
             }
             b
         });
-        if disk_bytes > self.last_disk {
+        // A set-up macOS keeps writing logs at Setup Assistant (the qcow2 grew 64 KiB a
+        // minute in a live install): only real growth breaks the disk's quiet time.
+        if disk_bytes > self.last_disk.saturating_add(QUIET_SLACK) || self.last_disk == 0 {
             self.last_disk = disk_bytes;
             self.last_growth_at = t;
         }
@@ -558,6 +563,26 @@ mod tests {
                 InstallAction::Wait { .. }
             ));
         }
+    }
+
+    /// Live macOS 15.4.1: Setup Assistant's logs grew the qcow2 by 64 KiB about once a
+    /// minute, which kept the disk from ever counting as quiet.
+    #[test]
+    fn log_writes_at_setup_assistant_do_not_hold_the_finish() {
+        let mut w = InstallWatch::resumed(InstallLimits::default());
+        let card = screen(0.8, Some(CARD), Verdict::None, 1);
+        let mut disk = 32 * GIB;
+        let mut finished = None;
+        for t in (0..1200).step_by(30) {
+            if t % 60 == 0 {
+                disk += 64 * 1024;
+            }
+            if let InstallAction::Finished(_) = w.observe(t, true, disk, Some(&card)) {
+                finished = Some(t);
+                break;
+            }
+        }
+        assert_eq!(finished, Some(480));
     }
 
     #[test]
