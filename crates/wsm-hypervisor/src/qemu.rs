@@ -280,6 +280,7 @@ pub fn build_macos_qemu_command_with_display(
             format!("ide-hd,bus={hdd_bus},drive=MacHDD")
         },
     ]);
+    args.extend(work_disk_args(config, &fmt_path));
 
     // 5. Display / vGPU: reims-graphics-pci (Metal 3 -> Vulkan, 60 Hz) or vmware-svga fallback
     if let Some(rom) = &reims_rom {
@@ -453,6 +454,23 @@ fn even_vcpus(configured: u32) -> u32 {
 
 /// Installed macOS disks are many GiB; an image below this is still waiting for an install.
 const FRESH_DISK_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The temporary work disk (`vm.work_disk`, used by `wsm macos27 build`) as an extra VirtIO
+/// disk, when the file exists. Commas in the path are doubled for QEMU's option parser.
+fn work_disk_args(config: &WsmConfig, fmt_path: &dyn Fn(&std::path::Path) -> String) -> Vec<String> {
+    let Some(disk) = config.vm.work_disk.as_deref().filter(|p| p.is_file()) else {
+        return Vec::new();
+    };
+    vec![
+        "-drive".into(),
+        format!(
+            "file={},if=none,id=OrchardWork,format=qcow2,cache=writeback",
+            fmt_path(disk).replace(',', ",,")
+        ),
+        "-device".into(),
+        "virtio-blk-pci,drive=OrchardWork".into(),
+    ]
+}
 
 /// Installer media to attach, if macOS has not been installed onto the disk yet: the configured
 /// `vm.install_media`, else the recovery image fetched by `wsm setup --download`.
@@ -640,5 +658,29 @@ mod tests {
         cfg.vm.opencore_image = PathBuf::from("OpenCore.qcow2");
         let cmd = build_macos_qemu_command(&cfg, HostOs::Linux, HypervisorKind::Kvm).to_command_line();
         assert!(cmd.contains("id=OpenCoreBoot,if=none,format=qcow2,"), "{cmd}");
+    }
+
+    #[test]
+    fn attaches_work_disk_only_when_it_exists() {
+        let dir = std::env::temp_dir().join(format!("wsm-workdisk,test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("work.qcow2");
+        let mut cfg = WsmConfig::default();
+        cfg.vm.reims_rom = None;
+        cfg.vm.work_disk = Some(work.clone());
+        let cmd = build_macos_qemu_command(&cfg, HostOs::Linux, HypervisorKind::Kvm);
+        assert!(!cmd.args.iter().any(|a| a.contains("OrchardWork")), "{cmd:?}");
+
+        std::fs::write(&work, b"qcow2").unwrap();
+        let cmd = build_macos_qemu_command(&cfg, HostOs::Linux, HypervisorKind::Kvm);
+        let drive = cmd.args.iter().find(|a| a.contains("id=OrchardWork")).unwrap();
+        assert!(drive.contains("wsm-workdisk,,test-"), "{drive}");
+        assert!(drive.ends_with(",if=none,id=OrchardWork,format=qcow2,cache=writeback"), "{drive}");
+        assert!(cmd.args.iter().any(|a| a == "virtio-blk-pci,drive=OrchardWork"));
+
+        cfg.vm.work_disk = None;
+        let cmd = build_macos_qemu_command(&cfg, HostOs::Linux, HypervisorKind::Kvm);
+        assert!(!cmd.args.iter().any(|a| a.contains("OrchardWork")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

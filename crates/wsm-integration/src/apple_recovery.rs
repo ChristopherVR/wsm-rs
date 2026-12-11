@@ -56,10 +56,12 @@ pub enum MacOsRelease {
 }
 
 /// macOS 27 and later run only on Apple silicon (arm64), which cannot be virtualized on a
-/// Windows or Linux PC. Orchard runs an x86_64 Mac, so macOS 26 Tahoe is the newest it can boot.
-pub const APPLE_SILICON_ONLY: &str = "macOS 27 and later run only on Apple silicon Macs, so they cannot run under \
-Orchard, which emulates an Intel (x86_64) Mac on Windows and Linux PCs. macOS 26 Tahoe is the newest \
-release Orchard supports: use `--macos tahoe`.";
+/// Windows or Linux PC. Orchard runs an x86_64 Mac, so macOS 26 Tahoe is the newest release it
+/// installs. An experimental conversion of a working macOS 26 runtime exists (`wsm macos27`).
+pub const APPLE_SILICON_ONLY: &str = "macOS 27 and later run only on Apple silicon Macs, so they cannot be \
+installed directly under Orchard, which emulates an Intel (x86_64) Mac on Windows and Linux PCs. Use \
+`--macos tahoe`. An experimental conversion of a working macOS 26 runtime exists: see `wsm macos27` \
+(https://christophervr.github.io/wsm-rs/install/macos-27/).";
 
 /// Release names and numbers that need Apple silicon.
 pub fn is_apple_silicon_only(name: &str) -> bool {
@@ -881,6 +883,8 @@ mod apple_silicon_tests {
             assert!(is_apple_silicon_only(v), "{v}");
             let err = MacOsRelease::parse(v).unwrap_err().to_string();
             assert!(err.contains("Apple silicon"), "{v}: {err}");
+            assert!(err.contains("cannot be installed directly"), "{v}: {err}");
+            assert!(err.contains("wsm macos27"), "{v}: {err}");
         }
         for v in ["26", "26.1", "tahoe", "15", "sequoia"] {
             assert!(!is_apple_silicon_only(v), "{v}");

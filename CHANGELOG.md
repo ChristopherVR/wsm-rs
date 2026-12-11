@@ -3,6 +3,16 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Experimental
+- `wsm macos27 build|status|remove-26`: converts a working macOS 26 runtime into macOS 27 (Windows hosts with the `reims-vgpu` runtime only), ported from WSM 0.2.7. It uses the third-party Liberator kit by nullmoth (PolyForm Noncommercial 1.0.0, noncommercial use only), which the build downloads inside macOS from its official release and checks against pinned SHA-256 values; Orchard does not include it. The build asks you to accept Liberator's license and the security trade-offs (SIP lowered to `0x00000A03`, code-signing enforcement off) or takes `--accept-liberator-license`, needs Apple's macOS 27.2 Kernel Debug Kit that you download yourself (`--kdk`, SHA-256 checked), takes several hours, and resumes where it stopped when you run it again. See the new [macOS 27 (experimental)](https://christophervr.github.io/wsm-rs/install/macos-27/) page.
+- `[vm] work_disk` attaches an extra qcow2 work disk as a VirtIO disk (used by the macOS 27 build).
+- Orchard's OpenCore generator can apply the macOS 27 boot changes (`generate_opencore_config_plist_with`, `apply_macos27_boot_config`).
+
+### Changed
+- `wsm install-os`, `wsm setup` and `wsm upgrade-macos` still refuse macOS 27 and later, but now say that it cannot be installed directly and point to `wsm macos27`.
+
 ## [0.1.4] - 2026-12-11
 
 ### Added

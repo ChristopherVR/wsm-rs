@@ -39,6 +39,8 @@ release tag. This offer is valid for anyone who received the binaries.
 | Component | License | Notes |
 |---|---|---|
 | macOS | Apple software license agreement | Downloaded by the user from Apple's recovery servers. Not included in Orchard. |
+| [Liberator](https://github.com/nullmoth/liberator) v3.0.0-beta.8 (nullmoth) | PolyForm Noncommercial 1.0.0 | Downloaded on demand inside macOS by the experimental `wsm macos27 build` from its official GitHub release and checked against pinned SHA-256 values (see `scripts/macos27/orchard27-build.sh`). Not redistributed and not relicensed: Orchard's MIT/Apache-2.0 license does not extend to it, and it may be used for noncommercial purposes only. Copyright and terms remain with nullmoth. |
+| Apple macOS 27.2 Kernel Debug Kit and macOS 27 IPSW | Apple software license agreement | Used only by `wsm macos27 build`: the user downloads the KDK from developer.apple.com and passes it with `--kdk`; Liberator downloads the IPSW inside the user's macOS. Not included in Orchard. |
 | `reims-vgpu` | See its project | Optional QEMU build with a vGPU device that provides Metal acceleration. Installed separately by the user. |
 | QEMU, OVMF / EDK2 | GPL-2.0 / BSD-2-Clause-Patent | Installed from their publishers (see above). |
 | [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) 1.0.8 (acidanthera) | BSD-3-Clause | Downloaded by `wsm setup` / `wsm install-os` at setup time from the official acidanthera GitHub release (SHA-256 pinned) to build the local OpenCore boot image. You can also bring your own image (`wsm setup --opencore`). Orchard does not redistribute it. The OpenCorePkg license text is written into the boot image (`LICENSE-OpenCorePkg.txt`) and the download cache. |
@@ -48,6 +50,12 @@ release tag. This offer is valid for anyone who received the binaries.
 | Data | Source | License |
 |---|---|---|
 | Apple chunklist RSA public keys (used to verify macOS recovery downloads) | [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) `OcAppleKeysLib.c` | BSD-3-Clause |
+
+## Adapted code
+
+| Files | Source | License |
+|---|---|---|
+| `scripts/macos27/*` (macOS 27 build, remove-26, tune and first-login scripts), `crates/wsm-cli/src/macos27.rs` (build steps, output parsers, state machine), `apply_macos27_boot_config` in `crates/wsm-integration/src/opencore.rs` | [WSM](https://github.com/mxhm11cr/WSM) (mxhm11cr), commit `458e134`: `src/wsm-guest/macos27/` and `src/wsm-runtime/include/wsm/macos27.hpp`, `src/wsm-runtime/src/macos27_build.cpp`. Copyright 2026 mxhm11cr and WSM contributors. Modified by Orchard contributors; each file says so. | Apache-2.0 |
 
 ## Inspiration
 

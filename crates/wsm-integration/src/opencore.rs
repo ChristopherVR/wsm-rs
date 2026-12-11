@@ -204,13 +204,25 @@ pub fn generate_opencore_config_plist(
     sample_plist: &[u8],
     identity: &MachineIdentity,
 ) -> Result<Vec<u8>> {
+    generate_opencore_config_plist_with(sample_plist, identity, false)
+}
+
+/// [`generate_opencore_config_plist`], plus the experimental macOS 27 boot changes
+/// ([`apply_macos27_boot_config`]) when `macos27` is set.
+pub fn generate_opencore_config_plist_with(
+    sample_plist: &[u8],
+    identity: &MachineIdentity,
+    macos27: bool,
+) -> Result<Vec<u8>> {
     let mut root = Value::from_reader(Cursor::new(sample_plist))
         .context("OpenCorePkg Sample.plist is not a valid property list")?;
-    apply_orchard_config(
-        root.as_dictionary_mut()
-            .context("OpenCorePkg Sample.plist root is not a dictionary")?,
-        identity,
-    )?;
+    let dict = root
+        .as_dictionary_mut()
+        .context("OpenCorePkg Sample.plist root is not a dictionary")?;
+    apply_orchard_config(dict, identity)?;
+    if macos27 {
+        apply_macos27_boot_config(dict)?;
+    }
     let mut out = Vec::new();
     root.to_writer_xml(&mut out)
         .context("failed to serialize config.plist")?;
@@ -402,6 +414,117 @@ fn apply_orchard_config(root: &mut Dictionary, id: &MachineIdentity) -> Result<(
         q.insert("RequestBootVarRouting".into(), b(true));
         q.insert("ResizeGpuBars".into(), i(-1));
     }
+    Ok(())
+}
+
+/// OpenCore `InstanceIdentifier` of the experimental macOS 27 configuration. macOS 26's boot
+/// entry is hidden from this instance only (`.contentVisibility` = `ORCHARD27:Disabled`).
+pub const MACOS27_INSTANCE_ID: &str = "ORCHARD27";
+/// `csr-active-config` Liberator needs in macOS 26's configuration while macOS 27 is built
+/// (0x00000A03, little-endian).
+pub const MACOS27_CSR_ACTIVE_CONFIG: [u8; 4] = [0x03, 0x0A, 0x00, 0x00];
+/// reims-vgpu's Metal driver kexts. Liberator caps them at `MaxKernel` 26.99.99.
+pub const REIMS_VGPU_KEXTS: [&str; 3] = ["Graft.kext", "ReimsGraphics.kext", "RgfxGate.kext"];
+/// Apple graphics kexts OpenCore injects from the user's macOS 27.2 Kernel Debug Kit, in their
+/// final `Kernel.Add` order (index 0, 1, 2). macOS 27's kernelmanagerd crashes under Liberator's
+/// translator, so kexts from the system collection never register on their own.
+pub const MACOS27_KDK_KEXTS: [&str; 3] = [
+    "AppleGraphicsDeviceControl",
+    "IOAcceleratorFamily2",
+    "AppleGPUWrangler",
+];
+
+/// The changes the experimental macOS 27 build makes to the OpenCore configuration that boots
+/// macOS 27 (the same edits `scripts/macos27/orchard27-build.sh fixconfig` makes with `plutil`
+/// inside macOS). Adapted from WSM (mxhm11cr/WSM, Apache-2.0) `wsm27-build.sh` (`fixconfig`).
+///
+/// - Disables Liberator's NVIDIA driver (`NVRM.kext`): the VM has no NVIDIA GPU.
+/// - Lifts `MaxKernel` to 99.99.99 on reims-vgpu's kexts when the config carries them.
+/// - Adds `Kernel.Add` entries for the three KDK graphics kexts at index 0 (`MinKernel` 27.0.0).
+///   The kext bundles themselves must be copied into `EFI/OC/Kexts` from the user's own KDK.
+/// - Appends `a2x_hangwd=0` to `boot-args` (the translator's hang watchdog restarts slow first
+///   boots).
+/// - `ShowPicker` = false and `InstanceIdentifier` = [`MACOS27_INSTANCE_ID`].
+///
+/// Running it twice changes nothing more.
+pub fn apply_macos27_boot_config(root: &mut Dictionary) -> Result<()> {
+    {
+        let kernel = dict(root, "Kernel")?;
+        if !kernel.contains_key("Add") {
+            kernel.insert("Add".into(), Value::Array(vec![]));
+        }
+        let add = kernel
+            .get_mut("Add")
+            .and_then(Value::as_array_mut)
+            .context("config.plist Kernel.Add is not an array")?;
+        let bundle = |e: &Value| {
+            e.as_dictionary()
+                .and_then(|d| d.get("BundlePath"))
+                .and_then(Value::as_string)
+                .map(str::to_string)
+        };
+        for e in add.iter_mut() {
+            let Some(bp) = bundle(e) else { continue };
+            let Some(d) = e.as_dictionary_mut() else { continue };
+            if bp == "NVRM.kext" {
+                d.insert("Enabled".into(), b(false));
+            } else if REIMS_VGPU_KEXTS.contains(&bp.as_str()) {
+                d.insert("MaxKernel".into(), s("99.99.99"));
+            }
+        }
+        let have = |add: &Vec<Value>, name: &str| {
+            add.iter().any(|e| bundle(e).as_deref() == Some(&format!("{name}.kext")))
+        };
+        if !have(add, MACOS27_KDK_KEXTS[0]) {
+            // Inserted at 0 in reverse, as the guest script does, so the final order is
+            // MACOS27_KDK_KEXTS.
+            for name in MACOS27_KDK_KEXTS.iter().rev() {
+                if have(add, name) {
+                    continue;
+                }
+                add.insert(
+                    0,
+                    entry(&[
+                        ("Arch", s("x86_64")),
+                        ("BundlePath", s(&format!("{name}.kext"))),
+                        ("Comment", s("Orchard: macOS 27 graphics (KDK 26B123)")),
+                        ("Enabled", b(true)),
+                        ("ExecutablePath", s(&format!("Contents/MacOS/{name}"))),
+                        ("MaxKernel", s("")),
+                        ("MinKernel", s("27.0.0")),
+                        ("PlistPath", s("Contents/Info.plist")),
+                    ]),
+                );
+            }
+        }
+    }
+    {
+        let apple = dict(dict(dict(root, "NVRAM")?, "Add")?, APPLE_NVRAM_GUID)?;
+        let args = apple
+            .get("boot-args")
+            .and_then(Value::as_string)
+            .unwrap_or("")
+            .to_string();
+        if !args.split_whitespace().any(|a| a == "a2x_hangwd=0") {
+            let joined = if args.trim().is_empty() {
+                "a2x_hangwd=0".to_string()
+            } else {
+                format!("{args} a2x_hangwd=0")
+            };
+            apple.insert("boot-args".into(), s(&joined));
+        }
+    }
+    let boot = dict(dict(root, "Misc")?, "Boot")?;
+    boot.insert("ShowPicker".into(), b(false));
+    boot.insert("InstanceIdentifier".into(), s(MACOS27_INSTANCE_ID));
+    Ok(())
+}
+
+/// macOS 26's side of the macOS 27 build: `csr-active-config` = 0x00000A03 (SIP lowered), which
+/// Liberator needs. The build keeps an unchanged copy of the 26 boot image for Recovery.
+pub fn apply_macos27_sip(root: &mut Dictionary) -> Result<()> {
+    let apple = dict(dict(dict(root, "NVRAM")?, "Add")?, APPLE_NVRAM_GUID)?;
+    apple.insert("csr-active-config".into(), data(&MACOS27_CSR_ACTIVE_CONFIG));
     Ok(())
 }
 
@@ -709,6 +832,111 @@ mod tests {
                 .and_then(|d| d.get(k))
                 .unwrap_or_else(|| panic!("missing {k}"))
         })
+    }
+
+    fn bundles(v: &Value) -> Vec<String> {
+        get(v, &["Kernel", "Add"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                e.as_dictionary().unwrap().get("BundlePath").unwrap().as_string().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn macos27_flag_is_off_by_default() {
+        let id = MachineIdentity::generate().unwrap();
+        let plain = generate_opencore_config_plist(FAKE_SAMPLE.as_bytes(), &id).unwrap();
+        let off = generate_opencore_config_plist_with(FAKE_SAMPLE.as_bytes(), &id, false).unwrap();
+        assert_eq!(plain, off);
+        let v = Value::from_reader(Cursor::new(&plain)).unwrap();
+        assert!(get(&v, &["Misc", "Boot"]).as_dictionary().unwrap().get("InstanceIdentifier").is_none());
+    }
+
+    #[test]
+    fn macos27_flag_applies_the_boot_changes() {
+        let id = MachineIdentity::generate().unwrap();
+        let xml = generate_opencore_config_plist_with(FAKE_SAMPLE.as_bytes(), &id, true).unwrap();
+        let v = Value::from_reader(Cursor::new(&xml)).unwrap();
+        assert_eq!(
+            bundles(&v),
+            [
+                "AppleGraphicsDeviceControl.kext",
+                "IOAcceleratorFamily2.kext",
+                "AppleGPUWrangler.kext"
+            ]
+        );
+        let first = get(&v, &["Kernel", "Add"]).as_array().unwrap()[0].clone();
+        assert_eq!(get(&first, &["MinKernel"]), &s("27.0.0"));
+        assert_eq!(get(&first, &["Arch"]), &s("x86_64"));
+        assert_eq!(
+            get(&first, &["ExecutablePath"]),
+            &s("Contents/MacOS/AppleGraphicsDeviceControl")
+        );
+        assert_eq!(
+            get(&v, &["NVRAM", "Add", APPLE_NVRAM_GUID, "boot-args"]),
+            &s("keepsyms=1 tlbto_us=0 vti=9 a2x_hangwd=0")
+        );
+        assert_eq!(get(&v, &["Misc", "Boot", "ShowPicker"]), &b(false));
+        assert_eq!(get(&v, &["Misc", "Boot", "InstanceIdentifier"]), &s("ORCHARD27"));
+    }
+
+    #[test]
+    fn macos27_changes_fit_a_liberator_staged_config_and_are_idempotent() {
+        let kext = |name: &str, max: &str| {
+            entry(&[
+                ("BundlePath", s(name)),
+                ("Enabled", b(true)),
+                ("MaxKernel", s(max)),
+            ])
+        };
+        let mut root = Dictionary::new();
+        dict(&mut root, "Kernel").unwrap().insert(
+            "Add".into(),
+            Value::Array(vec![
+                kext("Lilu.kext", ""),
+                kext("NVRM.kext", ""),
+                kext("Graft.kext", "26.99.99"),
+                kext("ReimsGraphics.kext", "26.99.99"),
+                kext("RgfxGate.kext", "26.99.99"),
+            ]),
+        );
+        dict(dict(dict(&mut root, "NVRAM").unwrap(), "Add").unwrap(), APPLE_NVRAM_GUID)
+            .unwrap()
+            .insert("boot-args".into(), s("-v a2x_hangwd=0"));
+        apply_macos27_boot_config(&mut root).unwrap();
+        let once = Value::Dictionary(root.clone());
+        apply_macos27_boot_config(&mut root).unwrap();
+        let v = Value::Dictionary(root);
+        assert_eq!(v, once);
+        assert_eq!(bundles(&v)[..3], MACOS27_KDK_KEXTS.map(|k| format!("{k}.kext")));
+        let add = get(&v, &["Kernel", "Add"]).as_array().unwrap();
+        let find = |name: &str| add.iter().find(|e| get(e, &["BundlePath"]) == &s(name)).unwrap();
+        assert_eq!(get(find("NVRM.kext"), &["Enabled"]), &b(false));
+        assert_eq!(get(find("Lilu.kext"), &["Enabled"]), &b(true));
+        for k in REIMS_VGPU_KEXTS {
+            assert_eq!(get(find(k), &["MaxKernel"]), &s("99.99.99"));
+        }
+        // Already present: not appended twice.
+        assert_eq!(
+            get(&v, &["NVRAM", "Add", APPLE_NVRAM_GUID, "boot-args"]),
+            &s("-v a2x_hangwd=0")
+        );
+    }
+
+    #[test]
+    fn macos27_sip_value_is_0xa03_little_endian() {
+        let mut root = Dictionary::new();
+        apply_macos27_sip(&mut root).unwrap();
+        let v = Value::Dictionary(root);
+        assert_eq!(
+            get(&v, &["NVRAM", "Add", APPLE_NVRAM_GUID, "csr-active-config"]),
+            &data(&[0x03, 0x0A, 0x00, 0x00])
+        );
+        // The guest script writes the same bytes as base64 "AwoAAA==".
+        assert_eq!(u32::from_le_bytes(MACOS27_CSR_ACTIVE_CONFIG), 0x0A03);
     }
 
     #[test]

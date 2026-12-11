@@ -67,7 +67,7 @@ Not yet verified or limited:
 - **iOS Simulator:** built in, but not verified end to end for the same reason.
 - **Memory reclaim:** idle auto-pause stops the vCPUs; it does not return guest memory to the host.
 - **Metal acceleration:** only when the separately installed third-party `reims-vgpu` QEMU device is present. See [GPU acceleration](gpu.md).
-- **macOS versions:** 12 Monterey through 26 Tahoe. macOS 27 and later cannot run, because they require Apple silicon. See [Supported macOS versions](install/macos-versions.md).
+- **macOS versions:** 12 Monterey through 26 Tahoe. macOS 27 and later cannot be installed directly, because they require Apple silicon; an experimental conversion exists (see [macOS 27 (experimental)](install/macos-27.md)). See [Supported macOS versions](install/macos-versions.md).
 
 ## What Orchard is not
 

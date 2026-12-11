@@ -43,9 +43,11 @@ Use Software Update inside macOS as usual. `wsm upgrade-macos` lists the full ma
 
 ## macOS 27 and later
 
-**macOS 27 and later cannot run in Orchard.** Apple made them Apple silicon (arm64) only, and an arm64 Mac cannot be virtualized on a Windows or Linux PC. macOS 26 Tahoe is the newest release Orchard can boot.
+**macOS 27 and later cannot be installed directly in Orchard.** Apple made them Apple silicon (arm64) only, and an arm64 Mac cannot be virtualized on a Windows or Linux PC. macOS 26 Tahoe is the newest release Orchard installs.
 
 `wsm` refuses these releases up front instead of failing partway through a download: `--macos 27` (or any version from 27 up, or its name) for `wsm install-os` and `wsm setup`, and `--version 27.x` for `wsm upgrade-macos`, stop with a message that points you to `--macos tahoe`.
+
+An **experimental conversion** of a working macOS 26 runtime exists: `wsm macos27 build` (Windows with the `reims-vgpu` runtime only). It uses the third-party Liberator kit, which is licensed for noncommercial use only, lowers SIP and turns off code-signing enforcement, and takes several hours. See [macOS 27 (experimental)](macos-27.md) before you try it.
 
 ## The Apple SMC key
 

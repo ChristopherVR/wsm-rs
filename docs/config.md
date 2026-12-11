@@ -112,6 +112,7 @@ Every key the current code defines. "Required" keys must be present in the file;
 | `memory_mb` | integer | `8192` | Guest RAM in MiB. Required. |
 | `disk_image` | path | `<data>/images/macos.qcow2` | The macOS disk. See [Manage disk space](disk-space.md). Required. |
 | `install_media` | path | none | macOS installer or recovery image (`.dmg`, `.iso` or raw `.img`) to boot while the disk is still empty (smaller than 2 GiB). Ignored once macOS is installed. Optional. |
+| `work_disk` | path | none | Extra qcow2 disk attached as a VirtIO disk while it exists. `wsm macos27 build` sets it for its temporary work disk and removes it when the build is done ([macOS 27 (experimental)](install/macos-27.md)). Optional. |
 | `opencore_image` | path | `OpenCore.qcow2` in the firmware folder; `wsm install-os` and `wsm setup` set it to the image they build, `<data>/runtime/firmware/OpenCore.img` | OpenCore boot disk. An existing image you configure (for example the `reims-vgpu` one) is kept. See [The OpenCore boot image](install/install.md#the-opencore-boot-image). Required. |
 | `ovmf_code` | path | `OVMF_CODE.fd` in the firmware folder if it exists; otherwise the firmware installed with QEMU (`C:\Program Files\qemu\share\edk2-x86_64-code.fd` on Windows, the distribution's OVMF on Linux) | UEFI firmware code. Required. |
 | `ovmf_vars` | path | `OVMF_VARS.fd` in the firmware folder | UEFI variable store (writable). When `ovmf_code` is the firmware installed with QEMU, a private copy is made from its template on first start. Required. |

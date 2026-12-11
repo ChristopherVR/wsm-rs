@@ -65,6 +65,11 @@ pub struct VmConfig {
     /// the disk is still empty. Ignored once macOS is installed.
     #[serde(default)]
     pub install_media: Option<PathBuf>,
+    /// Temporary qcow2 work disk attached as an extra VirtIO disk (`wsm macos27 build` sets it
+    /// while it builds macOS 27 and removes it when it is done). Not attached when the file is
+    /// missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_disk: Option<PathBuf>,
     pub opencore_image: PathBuf,
     pub ovmf_code: PathBuf,
     pub ovmf_vars: PathBuf,
@@ -417,6 +422,7 @@ impl Default for WsmConfig {
                 memory_mb: 8192,
                 disk_image: base_dir.join("images").join("macos.qcow2"),
                 install_media: None,
+                work_disk: None,
                 opencore_image: reims_oc.unwrap_or_else(|| fw_dir.join("OpenCore.qcow2")),
                 ovmf_code: reims_ovmf_code.unwrap_or_else(|| {
                     let bundled = fw_dir.join("OVMF_CODE.fd");
