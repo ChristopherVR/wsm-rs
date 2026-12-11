@@ -24,6 +24,28 @@ New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 
 Copy-Item "target\release\wsm.exe", "target\release\wsmd.exe" $bundleDir
 Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md" $bundleDir
+# The installer travels with the binaries: run it from the extracted folder, or run
+# `wsm.exe self install`, or double-click wsm.exe. All three do the same.
+Copy-Item "scripts\install.ps1" $bundleDir
+Set-Content -Path (Join-Path $bundleDir "INSTALL.txt") -Encoding ascii -Value @"
+Orchard - macOS Subsystem for Windows and Linux
+
+Install (pick one):
+  - Double-click wsm.exe
+  - In PowerShell, in this folder:  .\wsm.exe self install
+  - In PowerShell, in this folder:  .\install.ps1
+
+This copies wsm.exe and wsmd.exe to %LOCALAPPDATA%\wsm-rs\bin, adds that folder to your
+PATH, and installs the official QEMU for Windows with winget if it is missing.
+
+Then open a new terminal and run:
+  wsm doctor
+  wsm install-os
+  wsm run safari
+
+Guide: https://christophervr.github.io/wsm-rs/install/install/
+Uninstall: wsm self uninstall
+"@
 
 Write-Host "[2/2] Creating dist\orchard-windows-x64.zip..."
 $zipPath = "$bundleDir.zip"
