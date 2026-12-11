@@ -10,3 +10,6 @@
 # Apple SMC key: user-supplied, never committed (see docs/apple-smc-key.md)
 apple-smc-key.txt
 *.osk
+
+# Claude Code agent worktrees and local settings
+.claude/
