@@ -21,9 +21,10 @@ wsm run Safari
 wsm run Notes
 wsm run com.apple.TextEdit          # a bundle identifier also works
 wsm run Safari http://localhost:3000
+wsm run "Visual Studio Code" D:\src\my-app   # a host folder, opened in the macOS app
 ```
 
-`wsm run <target> [args...]` opens the app in what the CLI calls Seamless App-Only Mode: one host window per macOS window, cropped to that window, with no macOS desktop around it. The first argument after the target is passed to the app; if it is a `localhost` URL, Orchard forwards that host port into macOS first, so Safari can reach a dev server running on the host.
+`wsm run <target> [args...]` opens the app in what the CLI calls Seamless App-Only Mode: one host window per macOS window, cropped to that window, with no macOS desktop around it. The first argument after the target is passed to the app; if it is a `localhost` URL, Orchard forwards that host port into macOS first, so Safari can reach a dev server running on the host. If it is a file or folder on the host, the app gets its macOS path under `/Volumes/Host` (see [Working across file systems](filesystems.md)).
 
 Options (from `wsm run --help`):
 
