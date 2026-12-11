@@ -6,7 +6,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tracing::{info, warn};
-use wsm_core::{HostCapabilities, WsmConfig};
+use wsm_core::{HostCapabilities, QmpEndpoint, WsmConfig};
 
 use crate::qemu::{
     QemuCommandSpec, build_macos_qemu_command, build_macos_qemu_command_with_display,
@@ -88,6 +88,33 @@ impl InnerState {
     }
 }
 
+/// Make `path` usable as a QEMU AF_UNIX listening socket: its directory is created private to
+/// the current user, a stale socket file from a previous QEMU is removed, and the path must fit
+/// `sun_path`.
+fn prepare_unix_socket(path: &std::path::Path) -> Result<()> {
+    let len = path.as_os_str().len();
+    if len > wsm_core::config::MAX_UNIX_SOCKET_PATH {
+        bail!(
+            "the QEMU control socket path {} is {len} characters, longer than the {} the OS allows. \
+             Set a shorter path with `qmp_addr = \"unix:<path>\"` in the [daemon] section of wsm.toml.",
+            path.display(),
+            wsm_core::config::MAX_UNIX_SOCKET_PATH
+        );
+    }
+    if let Some(dir) = path.parent() {
+        wsm_core::create_private_dir(dir)
+            .with_context(|| format!("cannot create the QEMU control socket folder {}", dir.display()))?;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("cannot remove the stale QEMU control socket {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
 /// How long `stop` waits for macOS to power off after an ACPI shutdown request.
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -134,6 +161,13 @@ impl VmLifecycleManager {
             })),
             transition: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Where this VM's QEMU serves QMP (a private socket; see [`wsm_core::DaemonConfig::qmp_endpoint`]).
+    pub fn qmp_endpoint(&self) -> QmpEndpoint {
+        // Same rule as the `-qmp` argument in `build_macos_qemu_command`.
+        let wsl = self.caps.hypervisor == wsm_core::HypervisorKind::WslKvm;
+        self.config.daemon.qmp_endpoint(wsl)
     }
 
     pub fn preview_qemu_command(&self) -> QemuCommandSpec {
@@ -227,6 +261,15 @@ impl VmLifecycleManager {
             guard.last_exit = Some(format!("cannot create the UEFI variable store: {e}"));
             bail!("cannot create the UEFI variable store {}: {e}", self.config.vm.ovmf_vars.display());
         }
+        // QMP socket: a directory only this user can open, without a stale socket file.
+        if let QmpEndpoint::Unix(path) = self.qmp_endpoint()
+            && let Err(e) = prepare_unix_socket(&path)
+        {
+            let mut guard = self.inner.write();
+            guard.state = VmState::Stopped;
+            guard.last_exit = Some(e.to_string());
+            return Err(e);
+        }
         let spec = build_macos_qemu_command_with_display(
             &self.config,
             self.caps.os,
@@ -272,9 +315,20 @@ impl VmLifecycleManager {
             };
             self.inner.write().usb_helper = usb_helper;
 
-            // Launch as normal WSL user with WSLg display env vars so `-display gtk` renders natively on Windows 11
+            // Launch as normal WSL user with WSLg display env vars so `-display gtk` renders natively on Windows 11.
+            // QEMU starts in the WSL home (`--cd ~`) so the relative QMP socket path lands in
+            // `~/.orchard/run`, created private (0700) first.
             let mut wsl_args = vec![
+                "--cd".to_string(),
+                "~".to_string(),
                 "-e".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "mkdir -p {d} && chmod 700 {d} && exec \"$@\"",
+                    d = wsm_core::config::WSL_QMP_DIR
+                ),
+                "orchard-qemu".to_string(),
                 "env".to_string(),
                 "DISPLAY=:0".to_string(),
                 "WAYLAND_DISPLAY=wayland-0".to_string(),
@@ -341,10 +395,10 @@ impl VmLifecycleManager {
         drop(guard);
 
         // Automatically press Enter past OpenCore's picker after 7s so users never touch a bootloader
-        let qmp_addr = self.config.daemon.qmp_addr.clone();
+        let qmp_endpoint = self.qmp_endpoint();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(7)).await;
-            if let Ok(mut qmp) = QmpClient::connect(&qmp_addr).await {
+            if let Ok(mut qmp) = QmpClient::connect(&qmp_endpoint).await {
                 let _ = qmp.send_key("ret").await;
             }
         });
@@ -365,7 +419,7 @@ impl VmLifecycleManager {
             guard.backend
         };
         if backend != VmBackendKind::InProcessSimulator {
-            let mut qmp = QmpClient::connect(&self.config.daemon.qmp_addr)
+            let mut qmp = QmpClient::connect(&self.qmp_endpoint())
                 .await
                 .context("QEMU control socket (QMP) is unreachable; VM not paused")?;
             qmp.pause_vm().await.context("QMP stop failed")?;
@@ -392,7 +446,7 @@ impl VmLifecycleManager {
             guard.backend
         };
         if backend != VmBackendKind::InProcessSimulator {
-            let mut qmp = QmpClient::connect(&self.config.daemon.qmp_addr)
+            let mut qmp = QmpClient::connect(&self.qmp_endpoint())
                 .await
                 .context("QEMU control socket (QMP) is unreachable; VM not resumed")?;
             qmp.resume_vm().await.context("QMP cont failed")?;
@@ -416,7 +470,7 @@ impl VmLifecycleManager {
 
         if backend != VmBackendKind::InProcessSimulator {
             let mut graceful = false;
-            if let Ok(mut qmp) = QmpClient::connect(&self.config.daemon.qmp_addr).await {
+            if let Ok(mut qmp) = QmpClient::connect(&self.qmp_endpoint()).await {
                 if force {
                     let _ = qmp.quit().await;
                 } else {

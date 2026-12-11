@@ -5,7 +5,6 @@ into its GitHub release notes.
 
 ## [Unreleased]
 
-### Added
 ### Changed
 - `wsmd` applies these macOS settings once per macOS session, and `wsm agent install` and `wsm trim` apply them right away.
 - `orchard-agent` 2.1.0 (still protocol 2): `ping` and `version` report when the agent started, and its long-running loops release memory on every pass.
@@ -20,6 +19,12 @@ into its GitHub release notes.
 - Host drives: a MOVE between drives no longer deletes source members it could not copy (links that point outside the shared folder). They stay at the source and the reply is 207 Multi-Status listing them. Real files with Finder metadata names (for example `.hidden` or `Backups.backupdb`) are now moved too, as a move on the same drive does.
 - Host drives: the bridge's temporary files are never listed in Finder.
 - Host drives: a `Range` header with several ranges, or with a `+` sign, is ignored and the whole file is sent.
+
+### Security
+- QEMU's QMP monitor no longer listens on TCP `127.0.0.1:47902`. QMP has no authentication and can run host commands, and a web page could reach a loopback TCP port. It is now an AF_UNIX socket in a folder only your account can open (`run/qmp-<port>.sock` in the data folder). With the WSL 2 KVM backend the socket is in your WSL home and `wsmd` reaches it through `wsl.exe` with `socat` or `python3`. On Windows this needs Windows 10 1803 or later and QEMU 7.2 or later. `qmp_addr = "tcp:..."` restores the old behavior.
+- The `wsmd` control plane (`127.0.0.1:47900`) now requires every request to be signed with a per-user secret (`control-token` in the data folder, readable only by you). Other local accounts and web pages can no longer start, stop or run commands in macOS through it, and HTTP requests get no answer. `wsm` and `wsmd` must run as the same user; after updating, run `wsm --shutdown` once so an older `wsmd` is replaced.
+- The Safari WebDriver relay inside macOS refuses requests from web pages (any `Origin` header, cross-site `Sec-Fetch-Site`, or a non-loopback `Host`), accepts connections only from the host forward or macOS loopback, and now lives in `~/Library/Application Support/Orchard/` instead of `/tmp`. An older relay is replaced the next time `wsm safari --webdriver` or `wsm mcp` starts WebDriver.
+- orchard-agent's token-less bootstrap mode now answers only the host (`10.0.2.2`), and ends for good once a token has been installed (deleting the token file no longer reopens it). Run `wsm agent install` to update the agent.
 
 ### Experimental
 - `wsm macos27 build|status|remove-26`: converts a working macOS 26 runtime into macOS 27 (Windows hosts with the `reims-vgpu` runtime only), ported from WSM 0.2.7. It uses the third-party Liberator kit by nullmoth (PolyForm Noncommercial 1.0.0, noncommercial use only), which the build downloads inside macOS from its official release and checks against pinned SHA-256 values; Orchard does not include it. The build asks you to accept Liberator's license and the security trade-offs (SIP lowered to `0x00000A03`, code-signing enforcement off) or takes `--accept-liberator-license`, needs Apple's macOS 27.2 Kernel Debug Kit that you download yourself (`--kdk`, SHA-256 checked), takes several hours, and resumes where it stopped when you run it again. See the new [macOS 27 (experimental)](https://christophervr.github.io/wsm-rs/install/macos-27/) page.

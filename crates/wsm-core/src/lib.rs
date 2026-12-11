@@ -12,7 +12,8 @@ pub mod telemetry;
 pub use capabilities::{HostCapabilities, HostOs, HypervisorKind, detect_host_capabilities};
 pub use config::{
     AudioConfig, CompositorConfig, DevicesConfig, GpuBackendKind, GpuConfig, KeyboardRemapMode,
-    AutomountConfig, DaemonConfig, GuestConfig, InputConfig, InteropConfig, NetworkMode, SharedFolderConfig, VmConfig, WsmConfig, default_config_path,
+    AutomountConfig, DaemonConfig, GuestConfig, InputConfig, InteropConfig, NetworkMode, QmpEndpoint,
+    SharedFolderConfig, VmConfig, WsmConfig, create_private_dir, default_config_path,
     default_data_dir,
 };
 pub use shm::{ShmError, ShmSurfaceRing};

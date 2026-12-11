@@ -418,11 +418,11 @@ pub fn build_macos_qemu_command_with_display(
     // 10. Host folders are not passed to QEMU: macOS has no 9p / virtiofs client. They are served
     // by wsmd's host bridge over WebDAV and mounted by orchard-agent at /Volumes/Host.
 
-    // 11. QMP Control Socket (pause/resume, hotplug, dynamic localhost port forwarding)
-    let (qmp_host, qmp_port) = split_host_port(&config.daemon.qmp_addr);
+    // 11. QMP Control Socket (pause/resume, hotplug, dynamic localhost port forwarding).
+    // A private AF_UNIX socket, never a TCP port: QMP has no authentication.
     args.extend([
         "-qmp".into(),
-        format!("tcp:{qmp_host}:{qmp_port},server=on,wait=off"),
+        config.daemon.qmp_endpoint(is_wsl_kvm).qemu_arg(),
     ]);
 
     QemuCommandSpec {
@@ -499,6 +499,18 @@ mod tests {
         assert!(cmd.contains("dsound,id=audio0"));
         assert!(cmd.contains("iothread,id=iothread-disk0"));
         assert!(cmd.contains("hostfwd=tcp:127.0.0.1:4444-:4444"));
+        let qmp = &spec.args[spec.args.iter().position(|a| a == "-qmp").unwrap() + 1];
+        assert!(qmp.starts_with("unix:") && qmp.contains("qmp-47902.sock"), "{qmp}");
+        assert!(!cmd.contains("tcp:127.0.0.1:47902"), "QMP must not listen on TCP: {cmd}");
+    }
+
+    #[test]
+    fn wsl_kvm_qmp_socket_lives_in_the_wsl_home() {
+        let mut cfg = WsmConfig::default();
+        cfg.vm.reims_rom = None;
+        let spec = build_macos_qemu_command(&cfg, HostOs::Windows, HypervisorKind::WslKvm);
+        let qmp = &spec.args[spec.args.iter().position(|a| a == "-qmp").unwrap() + 1];
+        assert_eq!(qmp, "unix:.orchard/run/qmp-47902.sock,server=on,wait=off");
     }
 
     #[test]

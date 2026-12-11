@@ -45,7 +45,7 @@ fn hidden(cmd: &mut Command) -> &mut Command {
 impl WsmDaemon {
     /// The one place USB code opens QMP, so a transport change touches only this function.
     async fn usb_qmp(&self) -> anyhow::Result<QmpClient> {
-        Ok(QmpClient::connect(&self.config.daemon.qmp_addr).await?)
+        Ok(QmpClient::connect(&self.vm.qmp_endpoint()).await?)
     }
 
     fn usb_host_kind(&self, backend: VmBackendKind) -> UsbHostKind {

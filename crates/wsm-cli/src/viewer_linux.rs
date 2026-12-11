@@ -2131,7 +2131,11 @@ fn spawn_heartbeat(shared: Arc<Shared>, control_addr: String) {
             if let Some(a) = addr
                 && let Ok(mut s) = TcpStream::connect_timeout(&a, Duration::from_millis(400)) {
                     let _ = s.set_write_timeout(Some(Duration::from_millis(400)));
-                    let _ = s.write_all(b"\"Heartbeat\"\n");
+                    if let Ok(line) =
+                        wsm_daemon::request_line(&wsm_daemon::DaemonRequest::Heartbeat)
+                    {
+                        let _ = s.write_all(line.as_bytes());
+                    }
                 }
         };
         send();

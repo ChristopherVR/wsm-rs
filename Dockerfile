@@ -37,8 +37,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /src/target/release/wsm /usr/local/bin/wsm
 COPY --from=builder /src/target/release/wsmd /usr/local/bin/wsmd
 
-# Control plane (47900), guest agent (47901), QMP (47902), safaridriver WebDriver (4444)
-EXPOSE 47900 47901 47902 4444
+# Control plane (47900), guest agent (47901), safaridriver WebDriver (4444). QMP is a private
+# AF_UNIX socket in the data dir, not a port.
+EXPOSE 47900 47901 4444
 
 VOLUME ["/var/lib/wsm", "/host-share"]
 

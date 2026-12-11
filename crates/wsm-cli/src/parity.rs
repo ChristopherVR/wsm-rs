@@ -1240,7 +1240,8 @@ fn daemon_vm_state(control_addr: &str) -> Option<String> {
     let addr = control_addr.parse().ok()?;
     let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    stream.write_all(b"\"Status\"\n").ok()?;
+    let req = wsm_daemon::request_line(&wsm_daemon::DaemonRequest::Status).ok()?;
+    stream.write_all(req.as_bytes()).ok()?;
     let mut line = String::new();
     std::io::BufReader::new(stream).read_line(&mut line).ok()?;
     let v: serde_json::Value = serde_json::from_str(&line).ok()?;

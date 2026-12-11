@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
 use parking_lot::RwLock;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::Framed;
@@ -19,7 +19,10 @@ use wsm_integration::agent::AgentClient;
 use wsm_integration::{AudioRingBridge, ClipboardBridge, PathTranslator};
 use wsm_proto::{ControlMessage, MacAppInfo, PeerCapabilities, PeerRole, WsmCodec, WsmMessage};
 
-use crate::control::{DaemonRequest, DaemonResponse};
+use crate::control::{ControlAuth, DaemonRequest, DaemonResponse, Rejection};
+
+/// Longest accepted control request line (an `InstallPackage` path or `ExecCommand` fits easily).
+const CONTROL_MAX_LINE_BYTES: u64 = 1 << 20;
 
 mod usb;
 
@@ -812,7 +815,7 @@ impl WsmDaemon {
             .filter(|p| *p >= 1024 && !is_reserved_host_port(*p))
             .collect();
         let current = self.forwarded_ports.lock().ports.clone();
-        let Ok(mut qmp) = wsm_hypervisor::QmpClient::connect(&self.config.daemon.qmp_addr).await
+        let Ok(mut qmp) = wsm_hypervisor::QmpClient::connect(&self.vm.qmp_endpoint()).await
         else {
             return;
         };
@@ -1001,22 +1004,35 @@ impl WsmDaemon {
             });
         }
 
+        // Every control request must be signed with this user's control token (other local
+        // users and processes can connect to the loopback port, but cannot read the token).
+        let auth = Arc::new(ControlAuth::new(
+            crate::control::load_or_create_control_token()
+                .context("cannot create the control-plane token")?,
+        ));
         let listener = TcpListener::bind(&self.config.daemon.control_addr).await?;
         info!(addr = %self.config.daemon.control_addr, "wsmd control plane listening");
         loop {
             let (stream, _) = listener.accept().await?;
             let _ = stream.set_nodelay(true);
             let daemon = Arc::clone(&self);
+            let auth = Arc::clone(&auth);
             tokio::spawn(async move {
                 let (read_half, mut write_half) = tokio::io::split(stream);
-                let mut reader = BufReader::new(read_half);
+                // One request line per connection, bounded so a client cannot grow it forever.
+                let mut reader = BufReader::new(read_half.take(CONTROL_MAX_LINE_BYTES));
                 let mut line = String::new();
                 if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                    let resp = match serde_json::from_str::<DaemonRequest>(&line) {
+                    let resp = match auth.check_line(&line) {
                         Ok(req) => daemon.handle_request(req).await,
-                        Err(e) => DaemonResponse::Error {
-                            message: format!("invalid request JSON: {e}"),
-                        },
+                        Err(Rejection::Reply(message)) => {
+                            warn!("rejected an unauthenticated control request");
+                            DaemonResponse::Error { message }
+                        }
+                        Err(Rejection::Http) => {
+                            warn!("rejected an HTTP request on the control port");
+                            return;
+                        }
                     };
                     if let Ok(mut out) = serde_json::to_string(&resp) {
                         out.push('\n');

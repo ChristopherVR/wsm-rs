@@ -17,3 +17,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 wsm-core.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+socket2.workspace = true
