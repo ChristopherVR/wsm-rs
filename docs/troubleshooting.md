@@ -1,0 +1,210 @@
+---
+title: Troubleshooting
+nav_order: 19
+---
+
+# Troubleshooting
+
+Start with the two built-in checks, then find your symptom below. Orchard is in early development; if something here does not help, a diagnostics report makes a bug report much easier to act on.
+
+## First steps
+
+### `wsm doctor`
+
+```bash
+wsm doctor
+```
+
+Checks the host without touching the VM. It reports:
+
+| Line | What to look for |
+|---|---|
+| Hypervisor | `READY`. `NOT AVAILABLE` means neither WHPX nor KVM in WSL 2 (Windows), or KVM (Linux), is available; see [macOS does not start](#macos-does-not-start) |
+| Apple SMC key | Whether the key is present and valid. macOS does not boot without it; see [The Apple SMC key](apple-smc-key.md) |
+| Vulkan Loader | `READY`, or `MISSING` if no Vulkan loader is installed |
+| reims-vgpu Metal3 | `READY` or `FALLBACK (vmware-svga)`. Fallback is normal unless you installed `reims-vgpu`; see [GPU acceleration](gpu.md) |
+| QEMU Binary | A path. `Not found in PATH` means QEMU is missing |
+| Display Server, Audio Backend | What the windows and sound will use |
+| Logical CPUs, System Memory | With the recommended VM vCPUs and RAM |
+
+### `wsm status`
+
+```bash
+wsm status
+```
+
+Shows whether the VM is running, paused or stopped, the hypervisor backend in use, CPUs, memory, uptime, the `orchard-agent` version, and the control, VNC and WebDriver addresses. When the VM stopped unexpectedly it also prints a `Last exit:` line with the reason. If `wsmd` is not running at all it says so; any `wsm` command that needs it starts it automatically.
+
+### `wsm diagnostics`
+
+```bash
+wsm diagnostics
+```
+
+Writes a report named `Orchard-diagnostics-<timestamp>.txt` to your Desktop (or to the logs folder if there is no Desktop folder) and prints its path. It contains host details (OS, CPUs, memory, hypervisor, `reims-vgpu`, Vulkan, QEMU, display and audio), your `wsm.toml`, the end of the QEMU logs, and whether `orchard-agent` answers. Your user name and home folder path are replaced before the file is written. Read it before you share it: `wsm.toml` can contain paths and settings you consider private.
+
+## Where things are
+
+| What | Windows | Linux |
+|---|---|---|
+| Configuration (`wsm.toml`) | `%APPDATA%\wsm-rs\wsm\config\wsm.toml` | `~/.config/wsm/wsm.toml` |
+| Apple SMC key file | `apple-smc-key.txt` next to `wsm.toml` | same |
+| Additional instances | `...\config\instances\<name>\wsm.toml` | `~/.config/wsm/instances/<name>/wsm.toml` |
+| Data (disks, runtime, icons, drops) | `%LOCALAPPDATA%\wsm-rs\wsm\data\` | `~/.local/share/wsm/` |
+| QEMU output | `%LOCALAPPDATA%\wsm-rs\wsm\data\logs\qemu.log` | `~/.local/share/wsm/logs/qemu.log` |
+| Agent log (inside macOS) | `/tmp/orchard-agent.log` | same |
+| `safaridriver` log (inside macOS) | `/tmp/safaridriver.log` | same |
+
+`qemu.log` is rewritten each time a VM starts, and all instances share the file, so it shows the most recently started VM. To read a macOS log from the host, run for example `wsm tail -n 50 /tmp/orchard-agent.log`.
+
+`wsmd`, when started automatically, does not write a log file. To watch its output, start it yourself in a terminal before running other commands, while no `wsmd` is running yet:
+
+```bash
+RUST_LOG=info wsm daemon             # Linux
+$env:RUST_LOG = "info"; wsm daemon   # Windows PowerShell
+```
+
+## macOS does not start
+
+### No hardware virtualization
+
+`wsm doctor` shows `Hypervisor: ... [NOT AVAILABLE]`, or `wsm status` shows a `QemuTcg` backend. Without a hypervisor, QEMU falls back to software emulation, which is far too slow to boot macOS usefully.
+
+**Windows:** enable virtualization (Intel VT-x or AMD-V) in the firmware settings. Then set up one of the two runtimes that boot macOS (see [Install Orchard](install/install.md#windows)):
+
+- **QEMU in WSL 2 with KVM:** run `wsl --install`, then `sudo apt install qemu-system-x86` inside WSL, and check that `/dev/kvm` exists there. Orchard turns on `kvm.ignore_msrs` and `/dev/kvm` access itself.
+- **`reims-vgpu`:** turn on the **Windows Hypervisor Platform** feature, restart, and install `reims-vgpu`.
+
+Orchard uses `reims-vgpu` on WHPX when it is installed, otherwise QEMU in WSL 2. Set `WSM_HYPERVISOR=whpx` or `WSM_HYPERVISOR=wsl` to override.
+
+### macOS hangs right after the boot loader (Windows)
+
+Stock QEMU on Windows Hypervisor Platform does not boot macOS: it stops right after OpenCore hands over to the macOS kernel. Orchard falls back to WHPX when `reims-vgpu` is missing and WSL 2 has no `/dev/kvm`, or when `WSM_HYPERVISOR=whpx` is set. `wsm status` then shows a `Whpx` backend. Set up QEMU in WSL 2 (and remove `WSM_HYPERVISOR=whpx` if you set it), or install `reims-vgpu`.
+
+**Linux:** `/dev/kvm` must exist and be usable by your user. Enable virtualization in the firmware, make sure the `kvm_intel` or `kvm_amd` module is loaded, and add yourself to the group that owns `/dev/kvm` (usually `kvm`), then log out and back in:
+
+```bash
+ls -l /dev/kvm
+sudo usermod -aG kvm "$USER"
+```
+
+### The Apple SMC key is missing or wrong
+
+The VM refuses to start and the error explains what is wrong with the key. `wsm doctor` shows the key status. See [The Apple SMC key](apple-smc-key.md).
+
+### QEMU is missing
+
+```text
+QEMU binary '...' not found. Install QEMU (Windows: winget install SoftwareFreedomConservancy.QEMU; Linux: your distribution's qemu-system-x86 package) and run `wsm doctor`.
+```
+
+Orchard downloads do not include QEMU. On Windows, install the official QEMU for Windows build with `winget install SoftwareFreedomConservancy.QEMU` (or run the installer again without `-NoQemu`). Without `reims-vgpu`, also install QEMU inside WSL: `sudo apt install qemu-system-x86`. On Linux, install QEMU from your distribution; see the next section for the package names.
+
+### `wsm install-os` fails with "Block node is read-only"
+
+Fixed in v0.1.3. Older versions attached the recovery image read-only, which QEMU refuses for an IDE disk. Update Orchard and run `wsm install-os` again; the downloaded image is reused.
+
+
+### UEFI firmware not found
+
+On Windows, `wsm` uses the firmware that comes with QEMU for Windows: `C:\Program Files\qemu\share\edk2-x86_64-code.fd` and `edk2-i386-vars.fd` (or the same files next to a `qemu-system-x86_64.exe` on your `PATH`). Install QEMU to its default folder, or set `ovmf_code` and `ovmf_vars` in `wsm.toml`.
+
+Linux releases use your distribution's QEMU and OVMF packages:
+
+| Distribution | Command |
+|---|---|
+| Ubuntu, Debian | `sudo apt install qemu-system-x86 qemu-utils ovmf` |
+| Fedora | `sudo dnf install qemu-system-x86 qemu-img edk2-ovmf` |
+| Arch | `sudo pacman -S qemu-desktop edk2-ovmf` |
+| openSUSE | `sudo zypper install qemu-x86 qemu-tools qemu-ovmf-x86_64` |
+
+Orchard looks for a matching firmware code and variable store pair in these locations, in order:
+
+- `/usr/share/OVMF/OVMF_CODE_4M.fd` and `OVMF_VARS_4M.fd`
+- `/usr/share/OVMF/OVMF_CODE.fd` and `OVMF_VARS.fd`
+- `/usr/share/edk2/ovmf/OVMF_CODE.fd` and `OVMF_VARS.fd`
+- `/usr/share/edk2/x64/OVMF_CODE.4m.fd` and `OVMF_VARS.4m.fd`
+- `/usr/share/edk2-ovmf/x64/OVMF_CODE.fd` and `OVMF_VARS.fd`
+- `/usr/share/qemu/ovmf-x86_64-4m-code.bin` and `ovmf-x86_64-4m-vars.bin` (openSUSE)
+- `/usr/share/qemu/ovmf-x86_64-code.bin` and `ovmf-x86_64-vars.bin` (openSUSE)
+
+It keeps a private, writable copy of the variable store. If your distribution installs OVMF somewhere else, set `ovmf_code` and `ovmf_vars` in the `[vm]` section of `wsm.toml` to the firmware files (the variable store path must be writable). An error starting with `cannot create the UEFI variable store` means that path could not be created.
+
+### Something else
+
+Check `Last exit:` in `wsm status` and the end of `qemu.log` (see [Where things are](#where-things-are)). Then run `wsm vm-cmd` to print the exact QEMU command line Orchard uses.
+
+## macOS is paused or slow to respond
+
+When nothing uses macOS (no app windows, shells, running commands or WebDriver sessions), `wsmd` pauses the VM so it stops using host CPU. Commands that need macOS wake it automatically and print:
+
+```text
+Resuming paused macOS subsystem...
+```
+
+That is expected. A stopped VM prints `Starting macOS subsystem...` instead, followed by `Waiting for macOS to finish booting and sign in...` for up to three minutes. Pausing does not return memory to the host (macOS has no VirtIO balloon driver); to free the RAM, stop the VM with `wsm stop` or `wsm --shutdown`. The idle timings are `idle_pause_secs` and `idle_shutdown_secs` in `[vm]`; see [Advanced settings configuration](config.md).
+
+You can also pause and resume by hand with `wsm pause` and `wsm resume`.
+
+## orchard-agent is not responding
+
+Most commands need `orchard-agent`, the helper inside macOS. Symptoms: `wsm status` shows `orchard-agent: not answering yet (macOS booting or signed out)`, or a command fails with `orchard-agent is not reachable at ...` or `macOS is not ready`.
+
+1. **macOS is still booting or at the login screen.** Wait, or sign in from the terminal with `wsm login`. To skip the login screen in future, set up automatic login with `wsm autologin --user <user> --password <password>`.
+2. **The agent was never installed.** Run `wsm agent bootstrap` and paste the printed command into Terminal in macOS (open the desktop with `wsm view`). The Command Line Tools must be installed first (`xcode-select --install`).
+3. **The agent is out of date or stopped.** Run `wsm agent install` (same as `wsm update`). It compiles the agent that matches your `wsm` version inside macOS and restarts it. If the agent does not come back within 60 seconds, read `/tmp/orchard-agent.log` in macOS.
+4. **Token mismatch.** The host and the agent share a token. If they disagree, commands fail with:
+
+   ```text
+   orchard-agent rejected this request: agent token mismatch. Run `wsm agent install` to re-sync it.
+   ```
+
+   Run `wsm agent install`.
+
+`wsm agent status` shows the agent's version and what is keeping macOS busy.
+
+## macOS permission prompts
+
+macOS asks before an app may use certain folders or devices. In seamless mode these prompts can be hidden, because they are not part of the app window you are looking at. A command that waits on a hidden prompt looks like it hangs.
+
+- **Host drives and your Desktop, Documents and Downloads folders.** After `wsm agent install`, macOS asks whether `orchard-agent` may use them. `wsm agent install` checks this and, if access is still pending, opens the macOS desktop for you with the message `Opening the macOS desktop: click Allow on each prompt`. Click **Allow** on each one. The agent is signed with a certificate created on your Mac, so macOS remembers these answers across agent updates. If something is still blocked, open `wsm view` and allow it, or go to **System Settings > Privacy & Security > Files and Folders** in macOS.
+- **"Background Items Added".** macOS shows this notification when the agent's launch item is installed or changed. It is informational.
+- **Local Network.** macOS 15 and later ask before a non-Apple program may connect to devices on the local network, which includes the host at `10.0.2.2`. The agent routes its own host connections through Apple's tools, so it does not need this permission. A program of your own that talks to the host may trigger the prompt; allow it in **System Settings > Privacy & Security > Local Network**.
+- **Safari automation.** WebDriver and `wsm mcp` need **Safari > Settings > Developer > Allow remote automation**.
+
+When anything seems stuck, `wsm view` shows the whole macOS desktop, including any dialog waiting for you.
+
+## App windows do not appear
+
+1. **Is the agent online?** Run `wsm status`; see [above](#orchard-agent-is-not-responding).
+2. **Does macOS see the window?** `wsm windows` lists every window the agent reports. If your app is not in the list, it has no window yet (still launching, or it opened a dialog elsewhere). Look with `wsm view`.
+3. **Is the app installed, and under which name?** `wsm apps` lists installed apps with their bundle identifiers. `wsm run` accepts the name or the bundle identifier.
+4. **Was the app built for Apple silicon only?** Orchard's macOS is an Intel Mac, and `wsm install` reports arm64-only apps with `... is Apple Silicon only ... and cannot run on x86_64 macOS`.
+5. **Linux: menus are cut off at the window edge.** Your compositor lacks the protocol needed for menus as separate surfaces; see [Linux differences](gui-apps.md#linux-differences).
+
+## Installing a package fails
+
+- **`ERROR: package installer failed`** for a `.pkg`: package installs use `sudo -n`, which fails if your macOS account needs a password for `sudo`. Install it from the macOS desktop (`wsm view`) instead.
+- **`ERROR: no .app or .pkg found inside archive`**: the `.dmg`, `.zip` or `.xip` does not contain an app or installer package at its top level (or one folder below).
+- **`ERROR: failed to download ... from the host bridge (is wsmd running?)`**: macOS could not reach `wsmd`. Check `wsm status`.
+
+## Port conflicts
+
+Orchard uses these loopback ports on the host for the default instance:
+
+| Port | Used for |
+|---|---|
+| 47900 | `wsmd` control plane |
+| 47901 | `orchard-agent` (forwarded into macOS) |
+| 47902 | QEMU QMP monitor |
+| 47905, 47906 | Host bridge: file transfers and the WebDAV share mounted as `/Volumes/Host` |
+| 5900 | QEMU VNC display (read by Orchard's windows) |
+| 4444 | Safari WebDriver |
+
+Each additional instance gets its own block (47910-47916 for the second, and so on; VNC 5901, WebDriver 44441). If another program already uses one of these ports, change it in the `[daemon]` section of that instance's `wsm.toml` (`control_addr`, `guest_agent_addr`, `qmp_addr`, `vnc_addr`, `webdriver_port`, `bridge_drops_port`, `bridge_webdav_port`) and run `wsm --shutdown` so the next command starts with the new ports. Port 4444 often clashes with a local Selenium Grid.
+
+Localhost forwarding of macOS servers to the host skips ports that are already in use on the host, so a server on such a port is not reachable from the host until you free the port.
+
+## Report a problem
+
+Open an issue at [github.com/ChristopherVR/wsm-rs/issues](https://github.com/ChristopherVR/wsm-rs/issues) with the output of `wsm --version`, `wsm doctor` and `wsm status`, plus the report from `wsm diagnostics` after reviewing it. Never include your Apple SMC key.

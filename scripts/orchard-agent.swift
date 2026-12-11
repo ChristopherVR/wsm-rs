@@ -341,28 +341,54 @@ func extractAppIconBgra(_ app: String, size: Int = 64) -> String? {
     return Data(bgra).base64EncodedString()
 }
 
+/// Apps that have a seamless window on the host, by their name needles. Activating one app
+/// hides the other macOS apps (so their windows never show through), but never these: a
+/// hidden app has no window on screen, and its host window would take that as the app having
+/// closed. Names, not pids: a just-launched app may not be listed as running yet.
+var seamlessAppNeedles = Set<String>()
+let seamlessLock = NSLock()
+
+func appMatches(_ running: NSRunningApplication, _ needles: [String]) -> Bool {
+    let name = (running.localizedName ?? "").lowercased()
+    let bid = (running.bundleIdentifier ?? "").lowercased()
+    return needles.contains(where: { name == $0 || bid == $0 || name.contains($0) })
+}
+
 func activateAppInProcess(_ app: String) {
     let needles = canonicalOwnerNeedles(app)
-    var targetPid: pid_t? = nil
-    for running in NSWorkspace.shared.runningApplications {
-        let name = (running.localizedName ?? "").lowercased()
-        let bid = (running.bundleIdentifier ?? "").lowercased()
-        if needles.contains(where: { name == $0 || bid == $0 || name.contains($0) }) {
-            targetPid = running.processIdentifier
-            running.unhide()
-            running.activate(options: .activateAllWindows)
-            break
+    seamlessLock.lock()
+    seamlessAppNeedles.formUnion(needles)
+    let keep = Array(seamlessAppNeedles)
+    seamlessLock.unlock()
+    var found = false
+    for running in NSWorkspace.shared.runningApplications where appMatches(running, needles) {
+        running.unhide()
+        running.activate(options: .activateAllWindows)
+        // Since macOS 14 activation is cooperative: a background agent's activate() is ignored
+        // while another visible app is frontmost. LaunchServices always brings the app forward.
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != running.processIdentifier,
+           let url = running.bundleURL {
+            runProc("/usr/bin/open", ["-a", url.path])
         }
+        found = true
+        break
     }
     // Hide other regular macOS apps so no background window (Finder, Terminal, etc.)
     // can ever steal the screen or bleed over the active seamless app!
-    if let keepPid = targetPid {
+    if found {
         for other in NSWorkspace.shared.runningApplications {
-            if other.processIdentifier != keepPid && other.activationPolicy == .regular && !other.isHidden {
+            if other.activationPolicy == .regular && !other.isHidden && !appMatches(other, keep) {
                 other.hide()
             }
         }
     }
+}
+
+/// The host closed the seamless window of `app`: it may be hidden again.
+func forgetSeamlessApp(_ app: String) {
+    seamlessLock.lock()
+    seamlessAppNeedles.subtract(canonicalOwnerNeedles(app))
+    seamlessLock.unlock()
 }
 
 func resizeViaAX(_ app: String, x: Int, y: Int, w: Int, h: Int) -> Bool {
@@ -1874,7 +1900,9 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
             resp["window"] = encodeJSON(win)
         }
     case "close":
-        closeAppWindow(try optString(json, "app") ?? "")
+        let app = try optString(json, "app") ?? ""
+        closeAppWindow(app)
+        forgetSeamlessApp(app)
     case "focus":
         activateAppInProcess(try optString(json, "app") ?? "")
     case "drop_files":

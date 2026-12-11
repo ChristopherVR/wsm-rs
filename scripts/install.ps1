@@ -2,15 +2,16 @@
 # Usage:
 #   irm https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.ps1 | iex
 #   .\install.ps1 -Version v0.1.2         # a specific release
-#   .\install.ps1 -NoQemu                 # only wsm.exe and wsmd.exe; bring your own QEMU
+#   .\install.ps1 -NoQemu                 # do not install QEMU; bring your own
 
 param(
     [string]$Repo = "ChristopherVR/wsm-rs",
     [string]$Version = "latest",
     [string]$InstallDir = "$env:LOCALAPPDATA\wsm-rs\bin",
-    # Install only wsm.exe and wsmd.exe, without the bundled QEMU and UEFI firmware.
+    # Do not install QEMU. Orchard does not redistribute QEMU: by default the official QEMU for
+    # Windows build is installed with winget (its UEFI firmware comes with it).
     [switch]$NoQemu,
-    # Kept for older instructions: the full bundle is now the default.
+    # Kept for older instructions; has no effect.
     [switch]$Full,
     # Override the download location (mirrors, testing). Defaults to the GitHub release.
     [string]$BaseUrl = ""
@@ -59,7 +60,10 @@ function Get-VerifiedAsset([string]$Name, [string]$Destination) {
 Write-Host "Installing Orchard (wsm-rs) to $InstallDir..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-$asset = if ($NoQemu) { "orchard-windows-x64-no-qemu.zip" } else { "orchard-windows-x64.zip" }
+# v0.1.3 and later publish one Windows archive (wsm.exe and wsmd.exe). v0.1.2 also had a
+# "-no-qemu" variant; prefer it there when -NoQemu is given.
+$asset = "orchard-windows-x64.zip"
+if ($NoQemu -and $sums.ContainsKey("orchard-windows-x64-no-qemu.zip")) { $asset = "orchard-windows-x64-no-qemu.zip" }
 if ($sums.ContainsKey($asset)) {
     $tmpZip = Join-Path $env:TEMP ("wsm-" + [Guid]::NewGuid().ToString("N") + ".zip")
     $tmpDir = Join-Path $env:TEMP ("wsm-" + [Guid]::NewGuid().ToString("N"))
@@ -111,11 +115,55 @@ if (-not (($env:Path -split ";") | Where-Object { $_.TrimEnd("\").ToLowerInvaria
     $env:Path = "$InstallDir;$env:Path"
 }
 
+# QEMU: Orchard uses the official QEMU for Windows build (GPL; installed from its publisher,
+# not redistributed by Orchard). Skip when one is already available.
+function Find-Qemu {
+    $candidates = @()
+    if ($env:ProgramFiles) { $candidates += Join-Path $env:ProgramFiles "qemu\qemu-system-x86_64.exe" }
+    $candidates += Join-Path $InstallDir "runtime\qemu\qemu-system-x86_64.exe"
+    foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
+    $onPath = Get-Command qemu-system-x86_64.exe -ErrorAction SilentlyContinue
+    if ($onPath) { return $onPath.Source }
+    return $null
+}
+$qemu = Find-Qemu
+if ($qemu) {
+    Write-Host "Using QEMU at $qemu" -ForegroundColor DarkGray
+} elseif ($NoQemu) {
+    Write-Host "QEMU is not installed. Install it before starting macOS: https://qemu.weilnetz.de/w64/" -ForegroundColor Yellow
+} elseif (Get-Command winget.exe -ErrorAction SilentlyContinue) {
+    Write-Host "Installing QEMU for Windows with winget (Windows may ask for permission)..." -ForegroundColor Cyan
+    & winget.exe install --id SoftwareFreedomConservancy.QEMU --exact --silent --accept-package-agreements --accept-source-agreements
+    $qemu = Find-Qemu
+    if ($qemu) { Write-Host "Installed QEMU at $qemu" -ForegroundColor Green }
+    else { Write-Host "QEMU did not install. Install it yourself from https://qemu.weilnetz.de/w64/ and run 'wsm doctor'." -ForegroundColor Yellow }
+} else {
+    Write-Host "winget is not available. Install QEMU for Windows from https://qemu.weilnetz.de/w64/ and run 'wsm doctor'." -ForegroundColor Yellow
+}
+
+# macOS runs through the reims-vgpu runtime when it is installed (GPU acceleration), and
+# otherwise through QEMU inside WSL2 with KVM: stock QEMU on WHPX does not boot macOS.
+$reims = Join-Path $env:LOCALAPPDATA "wsm-rs\wsm\data\runtime\reims-vgpu\qemu\bin\qemu-system-x86_64.exe"
+if (-not (Test-Path $reims)) {
+    $wslQemu = $false
+    if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+        & wsl.exe -e sh -c "command -v qemu-system-x86_64 >/dev/null && test -e /dev/kvm" 2>$null
+        $wslQemu = ($LASTEXITCODE -eq 0)
+    }
+    if (-not $wslQemu) {
+        Write-Host ""
+        Write-Host "macOS needs one of these to run on Windows:" -ForegroundColor Yellow
+        Write-Host "  - WSL2 with QEMU (free):  wsl --install, then in WSL: sudo apt install qemu-system-x86"
+        Write-Host "  - the reims-vgpu runtime (GPU acceleration); see the Orchard docs"
+        Write-Host "  Details: https://christophervr.github.io/wsm-rs/install/install/"
+    }
+}
+
 Write-Host ""
 Write-Host "Orchard (wsm-rs) installed successfully!" -ForegroundColor Green
 & (Join-Path $InstallDir "wsm.exe") --version
 Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Cyan
 Write-Host "  1. Open a new terminal (or use this one) and run: wsm doctor"
-Write-Host "  2. Set up macOS:                                  wsm setup --download"
-Write-Host "  3. Start and launch an app:                       wsm start && wsm run safari"
+Write-Host "  2. Install macOS (downloads it from Apple):       wsm install-os"
+Write-Host "  3. Launch an app:                                 wsm run safari"

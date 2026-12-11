@@ -3,49 +3,45 @@
 Orchard (`wsm-rs`) source code is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
 The components below are not part of Orchard's source code. They keep their own licenses.
 
-## Redistributed in the Windows release (`orchard-windows-x64.zip`)
+## Release downloads
 
-| Component | License | Where its license ships | Source |
-|---|---|---|---|
-| QEMU (`qemu-system-x86_64`, `qemu-img` and their runtime DLLs) | GPL-2.0 (some parts LGPL-2.1 and others) | `runtime/licenses/QEMU-*`, with the exact version in `runtime/licenses/QEMU-VERSION.txt` | <https://www.qemu.org/download/> (source tarballs for every release) |
-| OVMF / EDK2 UEFI firmware | BSD-2-Clause-Patent | QEMU's `share/` data (`edk2-licenses.txt`) | <https://github.com/tianocore/edk2> |
+Since v0.1.3, every release download (`orchard-windows-x64.zip`, `orchard-linux-x64.tar.gz`)
+contains only Orchard's own `wsm` and `wsmd`, its documentation and its license files. No
+third-party binaries are redistributed:
 
-The Windows bundle takes QEMU from the Windows QEMU builds (<https://qemu.weilnetz.de/>) of an
-official QEMU release (never a development snapshot), so the upstream release tarball is its
-source. `orchard-windows-x64-no-qemu.zip` contains no third-party binaries.
+- **QEMU and the UEFI firmware (OVMF / EDK2)** come from their publishers. On Linux they are
+  your distribution's packages. On Windows the installer installs the official QEMU for Windows
+  build (<https://qemu.weilnetz.de/w64/>, GPL-2.0, with its EDK2 firmware under
+  BSD-2-Clause-Patent) with `winget`; its publisher provides its source.
+- **OpenCore** is downloaded from the official OpenCorePkg release at setup time (see below).
 
-The Linux release (`orchard-linux-x64.tar.gz`) contains only Orchard's own `wsm` and `wsmd`:
-QEMU and OVMF come from the user's distribution packages. (Releases v0.1.0 and v0.1.1 bundled
-Ubuntu's QEMU and OVMF in their Linux archive and published those Ubuntu source packages as
-`qemu-ovmf-source-linux.tar`.)
+### Earlier releases that bundled QEMU
 
-### Corresponding source (GPL-2.0)
-
-Every GitHub release publishes the corresponding source of the GPL software it bundles as
-release assets next to the binaries (GPL-2.0 section 3(a)):
-
-- `source-qemu-for-windows.tar.xz`: the upstream QEMU release tarball matching the version in
-  `runtime/licenses/QEMU-VERSION.txt` of `orchard-windows-x64.zip` (named
-  `qemu-source-windows.tar.xz` in v0.1.0 and v0.1.1).
+The Windows archives of v0.1.0 to v0.1.2 (`orchard-wsm-windows-x86_64-full.zip` and the v0.1.2
+`orchard-windows-x64.zip`) included QEMU (GPL-2.0, some parts LGPL-2.1 and others) and OVMF
+(BSD-2-Clause-Patent), with license texts in `runtime/licenses/`. The v0.1.0 and v0.1.1 Linux
+archives included Ubuntu's QEMU and OVMF. Those releases keep their corresponding source
+attached as release assets (`source-qemu-for-windows.tar.xz`, `qemu-source-windows.tar.xz`,
+`qemu-ovmf-source-linux.tar`).
 
 ### Written offer
 
-For at least three years after the date of each Orchard release, and for as long as we offer
-spare parts or support for it, the Orchard maintainers will give any third party, for a charge
-no more than our cost of physically performing the source distribution, a complete
-machine-readable copy of the corresponding source code of the GPL-licensed software (QEMU and
-its GPL/LGPL libraries) shipped in that release, on a medium customarily used for software
-interchange. To request it, open an issue at <https://github.com/ChristopherVR/wsm-rs/issues>
-titled "GPL source request" and name the release tag. This offer is valid for anyone who
-received the binaries.
+For at least three years after the date of each of those releases, the Orchard maintainers
+will give any third party, for a charge no more than our cost of physically performing the
+source distribution, a complete machine-readable copy of the corresponding source code of the
+GPL-licensed software (QEMU and its GPL/LGPL libraries) shipped in that release, on a medium
+customarily used for software interchange. To request it, open an issue at
+<https://github.com/ChristopherVR/wsm-rs/issues> titled "GPL source request" and name the
+release tag. This offer is valid for anyone who received the binaries.
 
 ## Used but not redistributed
 
 | Component | License | Notes |
 |---|---|---|
 | macOS | Apple software license agreement | Downloaded by the user from Apple's recovery servers. Not included in Orchard. |
-| `reims-vgpu` | See its project | Optional QEMU vGPU device that provides Metal acceleration. Installed separately. |
-| OpenCore | BSD-3-Clause | Optional bootloader supplied by the user (`wsm setup --opencore`). |
+| `reims-vgpu` | See its project | Optional QEMU build with a vGPU device that provides Metal acceleration. Installed separately by the user. |
+| QEMU, OVMF / EDK2 | GPL-2.0 / BSD-2-Clause-Patent | Installed from their publishers (see above). |
+| [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) 1.0.8 (acidanthera) | BSD-3-Clause | Downloaded by `wsm setup` / `wsm install-os` at setup time from the official acidanthera GitHub release (SHA-256 pinned) to build the local OpenCore boot image. You can also bring your own image (`wsm setup --opencore`). Orchard does not redistribute it. The OpenCorePkg license text is written into the boot image (`LICENSE-OpenCorePkg.txt`) and the download cache. |
 
 ## Embedded data
 

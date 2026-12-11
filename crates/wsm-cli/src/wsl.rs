@@ -324,8 +324,8 @@ pub async fn cmd_list(verbose: bool, running: bool, quiet: bool, online: bool) -
         println!("macOS releases that `wsm --install --macos <NAME>` can download from Apple:\n");
         println!("  NAME       VERSION");
         for (name, ver) in [
-            ("tahoe", "macOS 26"),
-            ("sequoia", "macOS 15 (default)"),
+            ("tahoe", "macOS 26 (default)"),
+            ("sequoia", "macOS 15"),
             ("sonoma", "macOS 14"),
             ("ventura", "macOS 13"),
             ("monterey", "macOS 12"),
@@ -389,18 +389,25 @@ pub async fn cmd_list(verbose: bool, running: bool, quiet: bool, online: bool) -
 }
 
 /// `wsm --shutdown`: gracefully stop every running instance.
+/// Stops every instance's VM and its `wsmd`, so the next command starts fresh daemons that
+/// read `wsm.toml` again (like `wsl --shutdown`, which is how WSL applies `.wslconfig`).
 pub async fn cmd_shutdown() -> Result<()> {
     let mut stopped = 0;
     for name in list_instances() {
         let Ok(cfg) = WsmConfig::load_or_default(&instance_config_path(&name)) else {
             continue;
         };
-        if matches!(instance_state(&cfg).await, VmState::Running | VmState::Paused) {
+        let state = instance_state(&cfg).await;
+        if matches!(state, VmState::Running | VmState::Paused) {
             println!("Shutting down {name}...");
-            send_daemon_request(&cfg.daemon.control_addr, &DaemonRequest::StopVm { force: false })
-                .await
-                .with_context(|| format!("could not stop {name}"))?;
             stopped += 1;
+        }
+        // Every reachable daemon exits, also with the VM already stopped, so config edits
+        // apply on the next start. An unreachable daemon is simply not running.
+        if let Ok(DaemonResponse::Error { message }) =
+            send_daemon_request(&cfg.daemon.control_addr, &DaemonRequest::Shutdown).await
+        {
+            bail!("could not shut down {name}: {message}");
         }
     }
     if stopped == 0 {

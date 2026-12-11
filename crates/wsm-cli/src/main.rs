@@ -27,8 +27,8 @@ use wsm_daemon::{DaemonRequest, DaemonResponse, WsmDaemon, send_daemon_request};
 use wsm_gpu::{ShaderCache, TileCompositorEngine, probe_vulkan};
 use wsm_hypervisor::build_macos_qemu_command;
 use wsm_integration::{
-    MacOsRelease, PathTranslator, download_recovery_assets, generate_opencore_config_plist,
-    inspect_apple_package, resolve_apple_recovery_image, sync_app_shortcuts,
+    MacOsRelease, PathTranslator, download_recovery_assets, inspect_apple_package,
+    resolve_apple_recovery_image, sync_app_shortcuts,
 };
 use wsm_proto::{
     CompositorMessage, PixelFormat, ShaderStage, WsmMessage, encode_message,
@@ -114,6 +114,10 @@ enum Commands {
         /// Power-user override: path to custom OVMF_CODE.fd UEFI firmware.
         #[arg(long)]
         ovmf_code: Option<PathBuf>,
+        /// Rebuild the OpenCore boot image from the pinned OpenCorePkg release (keeps the
+        /// machine's SMBIOS UUID and ROM). Without it, the image is built only when missing.
+        #[arg(long, default_value_t = false)]
+        rebuild_opencore: bool,
     },
     /// Initialize wsm.toml and inspect the internal VM runtime configuration.
     Init {
@@ -141,6 +145,7 @@ enum Commands {
     },
     /// Stop the background macOS VM.
     Stop {
+        /// Power off immediately instead of asking macOS to shut down (unsaved work is lost).
         #[arg(long, default_value_t = false)]
         force: bool,
     },
@@ -156,6 +161,8 @@ enum Commands {
     },
     /// List installed macOS apps and optionally sync Start Menu / .desktop shortcuts.
     Apps {
+        /// Create a Start Menu shortcut (Windows) or .desktop entry (Linux) with its icon for
+        /// every installed app, and remove ones for apps that are gone.
         #[arg(long, default_value_t = false)]
         sync_shortcuts: bool,
     },
@@ -191,8 +198,8 @@ enum Commands {
     Shortcut {
         /// macOS app name (e.g. Safari, Terminal, Notes, OrchardHello).
         app: String,
-        /// Also place shortcut on the Windows Desktop (default: true).
-        #[arg(long, default_value_t = true)]
+        /// Also put a shortcut on the Desktop (the Start Menu one is always made).
+        #[arg(long)]
         desktop: bool,
     },
     /// List live macOS application windows reported by orchard-agent.
@@ -619,8 +626,30 @@ async fn ensure_guest_display_ready(config: &WsmConfig) -> bool {
     true
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Argument parsing and the command dispatcher need more stack than the 1 MiB main thread
+    // Windows gives unoptimized builds, so run them on a thread with a larger stack there.
+    // Linux keeps the main thread (8 MiB by default): winit's event loop must run on it.
+    if !cfg!(windows) {
+        return tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(Box::pin(run()));
+    }
+    std::thread::Builder::new()
+        .name("wsm-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(Box::pin(run()))
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+async fn run() -> Result<()> {
     // Logs go to stderr: stdout carries command output and, for `wsm mcp`, the JSON-RPC stream.
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("warn".parse()?))
@@ -648,6 +677,8 @@ async fn main() -> Result<()> {
     let _heartbeat = matches!(
         cli.command,
         Commands::Run { .. }
+            | Commands::Apps { .. }
+            | Commands::Shortcut { .. }
             | Commands::Shell { .. }
             | Commands::Exec { .. }
             | Commands::Install { .. }
@@ -690,6 +721,7 @@ async fn main() -> Result<()> {
             qemu,
             opencore,
             ovmf_code,
+            rebuild_opencore,
         } => {
             cmd_setup(
                 config,
@@ -702,10 +734,11 @@ async fn main() -> Result<()> {
                 qemu,
                 opencore,
                 ovmf_code,
+                rebuild_opencore,
             )
             .await
         }
-        Commands::Init { write_opencore } => cmd_init(&config, &cfg_path, write_opencore),
+        Commands::Init { write_opencore } => cmd_init(&config, &cfg_path, write_opencore).await,
         Commands::Start { gui, win_frame } => {
             let resp = send_or_autostart(&config, &DaemonRequest::StartVm { gui }).await?;
             print_response(resp);
@@ -816,17 +849,22 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Apps { sync_shortcuts } => {
+            // Resume an idle-paused VM (or start a stopped one) like `wsm exec` does.
+            ensure_guest_ready(&config).await;
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
             if agent.ping()
                 && let Ok(guest_apps) = agent.list_installed_apps()
                 && !guest_apps.is_empty()
             {
-                println!("Installed macOS applications ({}):", guest_apps.len());
-                for app in &guest_apps {
-                    println!(
-                        "  - {:<24} {:<36} v{:<10} {}",
-                        app.name, app.bundle_id, app.version, app.path
-                    );
+                // With --sync-shortcuts only the sync summary is printed.
+                if !sync_shortcuts {
+                    println!("Installed macOS applications ({}):", guest_apps.len());
+                    for app in &guest_apps {
+                        println!(
+                            "  - {:<24} {:<36} v{:<10} {}",
+                            app.name, app.bundle_id, app.version, app.path
+                        );
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 if sync_shortcuts {
@@ -844,6 +882,11 @@ async fn main() -> Result<()> {
                         report.target_dir.display()
                     );
                     return Ok(());
+                }
+                #[cfg(target_os = "windows")]
+                if sync_shortcuts {
+                    let names: Vec<String> = guest_apps.iter().map(|a| a.name.clone()).collect();
+                    return sync_windows_shortcuts(&names, &config.daemon.guest_agent_addr);
                 }
                 if sync_shortcuts {
                     let converted: Vec<wsm_proto::MacAppInfo> = guest_apps
@@ -880,6 +923,11 @@ async fn main() -> Result<()> {
                         app.version
                     );
                 }
+                #[cfg(target_os = "windows")]
+                if sync_shortcuts {
+                    let names: Vec<String> = apps.iter().map(|a| a.name.clone()).collect();
+                    return sync_windows_shortcuts(&names, &config.daemon.guest_agent_addr);
+                }
                 if sync_shortcuts {
                     let report = sync_app_shortcuts(&apps, "wsm", None)?;
                     println!(
@@ -909,6 +957,8 @@ async fn main() -> Result<()> {
             if is_terminal && !gui {
                 return shell::run_inline_macos_shell(&config.daemon.guest_agent_addr, None);
             }
+            #[cfg(target_os = "windows")]
+            release_private_console();
             let candidate = PathBuf::from(&target);
             let ext = candidate
                 .extension()
@@ -1000,6 +1050,8 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Shortcut { app, desktop } => {
+            // The app's icon comes from macOS: wake the VM if it is paused.
+            ensure_guest_ready(&config).await;
             create_windows_app_shortcut(&app, desktop, &config.daemon.guest_agent_addr)?;
             Ok(())
         }
@@ -1365,7 +1417,7 @@ fn cmd_doctor(config: &WsmConfig) -> Result<()> {
 }
 
 async fn cmd_install_os(
-    config: WsmConfig,
+    mut config: WsmConfig,
     cfg_path: &Path,
     macos_release: &str,
     disk_gb: u32,
@@ -1377,6 +1429,8 @@ async fn cmd_install_os(
     let img_dir = data_dir.join("images");
     std::fs::create_dir_all(&recovery_dir)?;
     std::fs::create_dir_all(&img_dir)?;
+    // QEMU boots macOS through OpenCore: build the boot image before anything else is fetched.
+    provision_opencore(&mut config, false).await?;
     config.save(cfg_path)?;
 
     let disk_gb = disk_gb.max(64);
@@ -1483,6 +1537,7 @@ async fn cmd_setup(
     qemu: Option<PathBuf>,
     opencore: Option<PathBuf>,
     ovmf_code: Option<PathBuf>,
+    rebuild_opencore: bool,
 ) -> Result<()> {
     let release = MacOsRelease::parse(macos_release)?;
     let (board_id, _) = release.recovery_identifiers();
@@ -1509,11 +1564,12 @@ async fn cmd_setup(
     if let Some(ovmf) = ovmf_code {
         config.vm.ovmf_code = ovmf;
     }
+    // Make sure the OpenCore boot image macOS starts from exists (built locally from the
+    // pinned OpenCorePkg release); `--check-only` stays a read-only probe.
+    if !check_only || rebuild_opencore {
+        provision_opencore(&mut config, rebuild_opencore).await?;
+    }
     config.save(cfg_path)?;
-
-    // Provision internal bootloader metadata silently inside managed runtime dir
-    let internal_boot = runtime_dir.join("boot-profile.plist");
-    std::fs::write(&internal_boot, generate_opencore_config_plist(&config))?;
 
     println!("=== Orchard (wsm-rs) Subsystem Setup ===");
     println!("  Host Platform:    {:?} ({:?} hypervisor)", caps.os, caps.hypervisor);
@@ -1570,7 +1626,7 @@ async fn cmd_setup(
     Ok(())
 }
 
-fn cmd_init(config: &WsmConfig, cfg_path: &Path, write_opencore: bool) -> Result<()> {
+async fn cmd_init(config: &WsmConfig, cfg_path: &Path, write_opencore: bool) -> Result<()> {
     config.save(cfg_path)?;
     println!("Saved WSM-RS config to {}", cfg_path.display());
 
@@ -1579,14 +1635,45 @@ fn cmd_init(config: &WsmConfig, cfg_path: &Path, write_opencore: bool) -> Result
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("opencore-config.plist");
-        let plist_xml = generate_opencore_config_plist(config);
-        std::fs::write(&oc_path, plist_xml)?;
-        println!("Generated OpenCore profile at {}", oc_path.display());
+        // The config.plist a new boot image would get (SMBIOS identity of the current image
+        // when it is one Orchard built). Needs the OpenCorePkg release, so offline is not fatal.
+        use wsm_integration::opencore::{opencore_cache_dir, render_config_plist};
+        match render_config_plist(&config.vm.opencore_image, &opencore_cache_dir()).await {
+            Ok(plist_xml) => {
+                std::fs::write(&oc_path, plist_xml)?;
+                println!("Generated OpenCore profile at {}", oc_path.display());
+            }
+            Err(e) => eprintln!("warning: could not generate the OpenCore profile: {e:#}"),
+        }
     }
 
     let caps = detect_host_capabilities();
     let spec = build_macos_qemu_command(config, caps.os, caps.hypervisor);
     println!("\nTuned QEMU Command ({:?} / {:?}):\n{}", spec.host_os, spec.hypervisor, spec.to_command_line());
+    Ok(())
+}
+
+/// Make sure `config.vm.opencore_image` names an existing OpenCore boot image, building one
+/// from the pinned OpenCorePkg release when it is missing (or always with `rebuild`). The
+/// caller saves the config.
+async fn provision_opencore(config: &mut WsmConfig, rebuild: bool) -> Result<()> {
+    use anyhow::Context as _;
+    use wsm_integration::opencore::{
+        OPENCORE_VERSION, ensure_opencore_image, opencore_cache_dir, opencore_image_target,
+    };
+    let configured = config.vm.opencore_image.clone();
+    if rebuild || (!configured.is_file() && !opencore_image_target(&configured).is_file()) {
+        println!(
+            "Building the OpenCore boot image from OpenCorePkg {OPENCORE_VERSION} (acidanthera, BSD-3-Clause)..."
+        );
+    }
+    let status = ensure_opencore_image(&configured, &opencore_cache_dir(), rebuild)
+        .await
+        .context("could not provision the OpenCore boot image")?;
+    if status.built {
+        println!("  OpenCore Image:   {} (built)", status.path.display());
+    }
+    config.vm.opencore_image = status.path;
     Ok(())
 }
 
@@ -1862,92 +1949,138 @@ fn create_windows_app_shortcut(app: &str, include_desktop: bool, agent_addr: &st
         return Ok(());
     }
     #[allow(unreachable_code)]
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wsm.exe"));
-    let exe_str = exe.display().to_string();
-    let safe_name: String = app
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
-        .collect();
-    let label = if safe_name.is_empty() { "macOS App" } else { &safe_name };
-
-    // Extract & save the real macOS app icon as a Windows .ico file
-    let ico_path = wsm_core::default_data_dir()
-        .join("icons")
-        .join(format!("{}.ico", label.to_ascii_lowercase().replace(' ', "_")));
-    let agent = agent_client::AgentClient::new(agent_addr);
-    let has_ico = if let Some((sz, bgra)) = agent.get_app_icon_bgra(app, 64) {
-        agent_client::write_bgra_as_ico(sz, &bgra, &ico_path).is_ok()
-    } else {
-        ico_path.is_file()
-    };
-
-    #[cfg(target_os = "windows")]
     {
-        let mut targets = Vec::new();
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let sm = PathBuf::from(appdata)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs")
-                .join("Orchard macOS Apps");
-            let _ = std::fs::create_dir_all(&sm);
-            targets.push(sm.join(format!("{label}.lnk")));
-        }
-        if include_desktop {
-            if let Ok(profile) = std::env::var("USERPROFILE") {
-                targets.push(
-                    PathBuf::from(profile)
-                        .join("Desktop")
-                        .join(format!("{label} (macOS).lnk")),
-                );
-            }
-        }
-        let icon_line = if has_ico {
-            format!(
-                "$s.IconLocation = '{},0'; ",
-                ico_path.display().to_string().replace('\'', "''")
-            )
-        } else {
-            String::new()
-        };
-        for lnk in targets {
-            let ps = format!(
-                "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{}'); \
-                 $s.TargetPath = '{}'; \
-                 $s.Arguments = 'run \"{}\"'; \
-                 $s.WindowStyle = 7; \
-                 {}\
-                 $s.Description = 'Launch {} seamlessly via Orchard macOS Subsystem'; \
-                 $s.Save()",
-                lnk.display().to_string().replace('\'', "''"),
-                exe_str.replace('\'', "''"),
-                // Inside a single-quoted PowerShell string: drop double quotes (they delimit the
-                // argument) and double any single quotes.
-                app.replace('"', "").replace('\'', "''"),
-                icon_line,
-                app.replace('\'', "''"),
-            );
-            let status = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", &ps])
-                .status()?;
-            if !status.success() {
-                anyhow::bail!("PowerShell could not create the shortcut {}", lnk.display());
-            }
-            println!(
-                "Created Windows shortcut: {}{}",
-                lnk.display(),
-                if has_ico { " (with native macOS app icon)" } else { "" }
-            );
+        for lnk in create_windows_app_shortcuts(&[app.to_string()], include_desktop, agent_addr)? {
+            println!("Created Windows shortcut: {}", lnk.display());
         }
         Ok(())
     }
+}
 
+/// Start Menu folder for the launchers `wsm shortcut` and `wsm apps --sync-shortcuts` create.
+#[cfg(target_os = "windows")]
+fn windows_start_menu_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| {
+        PathBuf::from(a)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Orchard macOS Apps")
+    })
+}
+
+/// Create `.lnk` launchers, each with the macOS app's own icon, that open the app as a seamless
+/// window (`wsm run <app>`). All shortcuts are written by one PowerShell call.
+fn create_windows_app_shortcuts(
+    apps: &[String],
+    include_desktop: bool,
+    agent_addr: &str,
+) -> Result<Vec<PathBuf>> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (exe_str, label, include_desktop, has_ico, ico_path);
-        println!("Shortcuts are only supported on Windows and Linux hosts.");
-        Ok(())
+        let _ = (apps, include_desktop, agent_addr);
+        anyhow::bail!("Windows shortcuts can only be created on Windows");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use anyhow::Context as _;
+        use std::io::Write as _;
+        let q = |p: &Path| p.display().to_string().replace('\'', "''");
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wsm.exe"));
+        let agent = agent_client::AgentClient::new(agent_addr);
+        let start_menu = windows_start_menu_dir().context("APPDATA is not set")?;
+        std::fs::create_dir_all(&start_menu)?;
+        let icons = wsm_core::default_data_dir().join("icons");
+        let mut script = String::from("$ErrorActionPreference = 'Stop'\n$sh = New-Object -ComObject WScript.Shell\n");
+        let mut created = Vec::new();
+        for app in apps {
+            let safe: String = app
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+                .collect();
+            let label = if safe.trim().is_empty() { "macOS App".to_string() } else { safe.trim().to_string() };
+            let ico = icons.join(format!("{}.ico", label.to_ascii_lowercase().replace(' ', "_")));
+            let has_ico = match agent.get_app_icon_bgra(app, 64) {
+                Some((sz, bgra)) => agent_client::write_bgra_as_ico(sz, &bgra, &ico).is_ok(),
+                None => ico.is_file(),
+            };
+            // "(macOS)" tells it apart from a Windows app of the same name (Calculator, Maps...).
+            let mut targets = vec![start_menu.join(format!("{label} (macOS).lnk"))];
+            // Older versions named Start Menu launchers without the suffix.
+            let _ = std::fs::remove_file(start_menu.join(format!("{label}.lnk")));
+            if include_desktop && let Some(profile) = std::env::var_os("USERPROFILE") {
+                targets.push(PathBuf::from(profile).join("Desktop").join(format!("{label} (macOS).lnk")));
+            }
+            // Inside single-quoted PowerShell strings: drop double quotes (they delimit the
+            // argument) and double single quotes.
+            let arg = app.replace('"', "").replace('\'', "''");
+            for lnk in targets {
+                script.push_str(&format!(
+                    "$s = $sh.CreateShortcut('{}'); $s.TargetPath = '{}'; $s.Arguments = 'run \"{arg}\"'; \
+                     $s.WindowStyle = 7; {}$s.Description = 'Open {arg} from macOS (Orchard)'; $s.Save()\n",
+                    q(&lnk),
+                    q(&exe),
+                    if has_ico { format!("$s.IconLocation = '{},0'; ", q(&ico)) } else { String::new() },
+                ));
+                created.push(lnk);
+            }
+        }
+        // The script goes through stdin: one shortcut per app can exceed the command-line limit.
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        child.stdin.take().context("no stdin for PowerShell")?.write_all(script.as_bytes())?;
+        if !child.wait()?.success() {
+            anyhow::bail!("PowerShell could not create the shortcuts in {}", start_menu.display());
+        }
+        Ok(created)
+    }
+}
+
+/// `wsm apps --sync-shortcuts` on Windows: a Start Menu launcher for every installed macOS app.
+#[cfg(target_os = "windows")]
+fn sync_windows_shortcuts(apps: &[String], agent_addr: &str) -> Result<()> {
+    let created = create_windows_app_shortcuts(apps, false, agent_addr)?;
+    // Drop launchers for apps that are no longer installed in macOS.
+    let mut removed = 0usize;
+    if let Some(dir) = windows_start_menu_dir()
+        && let Ok(entries) = std::fs::read_dir(&dir)
+    {
+        for e in entries.flatten() {
+            let p = e.path();
+            let is_lnk = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"));
+            if is_lnk && !created.contains(&p) && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    // Versions before 0.1.3 wrote icon-less .cmd launchers into "WSM macOS Apps".
+    if let Some(dir) = windows_start_menu_dir()
+        && let Some(legacy) = dir.parent().map(|p| p.join("WSM macOS Apps"))
+        && legacy.is_dir()
+    {
+        let _ = std::fs::remove_dir_all(legacy);
+    }
+    println!(
+        "Synced {} shortcuts into the Start Menu folder \"Orchard macOS Apps\"{}",
+        created.len(),
+        if removed > 0 { format!(" (removed {removed} for apps no longer installed)") } else { String::new() }
+    );
+    Ok(())
+}
+
+/// Started from a shortcut or Explorer, `wsm` gets a console of its own (minimized by the
+/// shortcut). Release it, so a seamless macOS app has no console window or taskbar button
+/// beside it. Started from a terminal the console is shared, and nothing changes.
+#[cfg(target_os = "windows")]
+fn release_private_console() {
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut pids = [0u32; 4];
+    if unsafe { GetConsoleProcessList(&mut pids) } == 1 {
+        let _ = unsafe { FreeConsole() };
     }
 }
 
@@ -2073,7 +2206,7 @@ fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceCommands) -
                 other => anyhow::bail!("unknown device kind '{other}' (use: audio, mic, bluetooth, webcam)"),
             }
             config.save(cfg_path)?;
-            println!("Saved configuration to {}. Restart VM (`wsm stop && wsm start`) to apply hardware changes.", cfg_path.display());
+            println!("Saved configuration to {}. Run `wsm --shutdown` to apply it; the next command starts macOS with the new settings.", cfg_path.display());
             Ok(())
         }
         DeviceCommands::Disable { kind } => {

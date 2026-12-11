@@ -1,0 +1,140 @@
+---
+title: Manage disk space
+nav_order: 16
+---
+
+# Manage disk space
+
+Each macOS instance lives in a single `qcow2` virtual disk file on the host. This page shows where that file is, how big it gets, how to shrink it with `wsm compact`, what `wsm trim` does (and does not do), how memory is handled, and how to back an instance up.
+
+## Where the disk image is
+
+The path is the `disk_image` key under `[vm]` in the instance's `wsm.toml` (see [Advanced settings configuration](config.md)). For the default instance it is:
+
+| Host | Default disk image |
+|---|---|
+| Windows | `%LOCALAPPDATA%\wsm-rs\wsm\data\images\macos.qcow2` |
+| Linux | `~/.local/share/wsm/images/macos.qcow2` |
+
+Imported instances keep their disk in the folder you gave `wsm --import` (or where it already was, with `--in-place`). `wsm -l -v` lists every instance with its disk path:
+
+```bash
+wsm -l -v
+```
+
+## How big the disk is
+
+`wsm --install` (`wsm install-os`) creates the disk as a sparse `qcow2` file:
+
+```bash
+wsm --install --disk-gb 120
+```
+
+| Setting | Value |
+|---|---|
+| Default size | 80 GiB (`--disk-gb`), enough for macOS plus Xcode |
+| Minimum | 64 GiB; smaller values are raised to 64 |
+
+The size is the most the disk can hold, not what it uses on the host. The file starts small and grows as macOS writes data. Full Xcode alone needs tens of GiB, and `wsm upgrade-macos --fetch` downloads a full macOS installer of about 17.5 GB into macOS, so plan for growth.
+
+Orchard has no command to make an existing disk larger. If you expect to need more space, choose a larger `--disk-gb` when you create the instance. `wsm setup --disk-image <path>` points an instance at a different, existing disk instead.
+
+To see how full the disk is from inside macOS:
+
+```bash
+wsm df -h /
+```
+
+## Shrink the image with `wsm compact`
+
+The `qcow2` file never shrinks on its own: space freed inside macOS stays allocated in the file. `wsm compact` rewrites the image to reclaim what it can:
+
+```bash
+wsm stop
+wsm compact
+```
+
+What it does:
+
+1. Refuses to run unless the VM is stopped (it checks both `wsmd` and the agent; a paused VM counts as running).
+2. Converts the disk with `qemu-img convert` into a new file next to it (`macos.compact.qcow2`), skipping unallocated and all-zero blocks and compressing the data with zstd.
+3. Verifies the new file with `qemu-img check`, then replaces the original and prints the size before and after.
+
+Things to know:
+
+- **Free space.** The conversion writes a full copy before the original is removed, so the host drive needs room for the compacted image.
+- **`qemu-img`.** It uses `qemu-img` next to the configured `qemu_binary`, then the one in the `reims-vgpu` runtime, then `qemu-img` on `PATH`.
+- **What it can reclaim.** Blocks that are unallocated or contain only zeros, plus whatever compression saves. Files deleted inside macOS leave their old data in place on the virtual disk, and Orchard does not pass TRIM or discard requests from macOS to the image, so deleting files in macOS frees much less in the image than it frees in macOS.
+- **Compression is not permanent.** Data macOS writes after compaction is stored uncompressed, so the file grows again with use.
+
+## What `wsm trim` really does
+
+Despite the name, `wsm trim` has nothing to do with SSD TRIM or disk space. It applies a guest performance profile inside macOS so the background VM uses less CPU and stays out of the way of seamless windows:
+
+```bash
+wsm trim
+wsm trim --password '<macOS password>'   # also apply the system-level changes
+```
+
+It changes, for the signed-in macOS user:
+
+- **Dock and windows**: hides the Dock, turns off window animations, desktop icons and widgets, Stage Manager, click-to-show-desktop and edge tiling, and stops apps from restoring windows at login.
+- **Setup prompts**: suppresses the post-update Setup Assistant screens.
+- **Background jobs**: disables and stops user agents for Siri, suggestions, Spotlight helpers, photo and media analysis, news, weather, Tips, Game Center, Home, notification center and crash reporting, while keeping App Store and Apple ID services enabled.
+
+With `sudo` (`--password`, or passwordless `sudo` for your macOS user), it also:
+
+- turns off display, system and disk sleep and Power Nap (`pmset`),
+- mutes the startup chime,
+- turns off Spotlight indexing on all volumes (`mdutil -a -i off`),
+- turns off automatic macOS update checks and downloads, and Time Machine's offer to use new disks,
+- disables system jobs for power and performance logging, analytics, spindump and Time Machine backups.
+
+Without `sudo` access the system-level steps are skipped silently. The password is passed to macOS in the command environment, not written into the script. `--force` is accepted, but the current profile applies every rule on every run anyway.
+
+Some of these changes reduce disk activity (no Spotlight index, no automatic update downloads), but `wsm trim` does not free disk space. To undo a change, reverse it inside macOS (for example `sudo mdutil -a -i on`).
+
+## Memory
+
+The VM's memory is set by `[vm] memory_mb` (default 8192 MiB; change it with `wsm resources --memory <MiB>`). How it behaves:
+
+- **Idle auto-pause** stops the VM's vCPUs after `idle_pause_secs` (default 300) with nothing using macOS. It saves CPU, not memory.
+- **No memory reclamation while running or paused.** macOS has no VirtIO balloon driver, so Orchard does not attach a balloon device, and the host cannot take RAM back from a running or paused VM.
+- **To release the RAM**, stop the VM: `wsm stop`, `wsm --shutdown`, or automatically with `idle_shutdown_secs` (shut down after the VM has been paused that long).
+- With `reims-vgpu` on a Linux host, guest RAM is allocated up front when the VM starts.
+
+See [Idle auto-pause and memory](config.md#idle-auto-pause-and-memory).
+
+## Other files Orchard keeps
+
+Besides the disk image, the data folder (`%LOCALAPPDATA%\wsm-rs\wsm\data` on Windows, `~/.local/share/wsm` on Linux) holds:
+
+| Folder | Contents | Safe to delete? |
+|---|---|---|
+| `runtime/recovery` | The macOS recovery image (`BaseSystem.dmg`) and its bootable conversion (`BaseSystem.img`) | Only used while a disk is still empty (under 2 GiB). Delete after macOS is installed; `wsm install-os` (`wsm --install`) fetches it again. |
+| `drops/to-macos` | Copies of files you dropped onto macOS windows | Yes, while no drop is in progress. Not cleaned automatically. |
+| `drops/from-macos` | Files dragged or copied out of macOS | Yes, once you have pasted or dropped them where you want them. Not cleaned automatically. |
+| `cache/shaders`, `icons` | Shader cache and extracted app icons | Yes; they are rebuilt. |
+| `logs` | `qemu.log` and other logs | Yes |
+| `runtime/firmware`, `runtime/reims-vgpu` | Firmware and the optional `reims-vgpu` runtime | No |
+| `agent-token` | Shared secret between the host and `orchard-agent` | No |
+
+Inside macOS, dropped files collect in `~/Orchard/Drops`, and `~/Orchard/Export` holds files you placed there to copy to the host.
+
+## Back up with export
+
+Export the instance while it is stopped:
+
+```bash
+wsm stop                                  # shut it down gracefully
+wsm --export macOS D:\backup\macos.tar    # disk + settings
+wsm --export macOS D:\backup\macos.qcow2  # disk only
+```
+
+A `.tar` archive contains the disk and the instance's `wsm.toml`; a file name ending in `.qcow2` copies just the disk. Either way the export is a full copy of the image file, so compacting first makes it smaller. Restore with `wsm --import`. See [Import, export and manage instances](instances.md).
+
+## Related pages
+
+- [Advanced settings configuration](config.md)
+- [Import, export and manage instances](instances.md)
+- [Troubleshooting](troubleshooting.md)

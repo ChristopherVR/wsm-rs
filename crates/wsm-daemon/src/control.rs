@@ -18,6 +18,9 @@ pub enum DaemonRequest {
     StopVm {
         force: bool,
     },
+    /// Stop the VM gracefully, then exit the daemon (WSL's `--shutdown`). The next `wsm`
+    /// command starts a fresh daemon, which reads `wsm.toml` again.
+    Shutdown,
     PauseVm,
     ResumeVm,
     ListApps,

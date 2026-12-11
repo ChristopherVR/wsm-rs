@@ -1,62 +1,887 @@
-use wsm_core::WsmConfig;
+//! OpenCore boot image provisioning.
+//!
+//! QEMU boots macOS through an OpenCore EFI disk. Orchard never ships one: on setup it
+//! downloads the official OpenCorePkg release from acidanthera (SHA-256 pinned), takes the
+//! bootloader, a few drivers and one ACPI table from it, generates a `config.plist` tuned for
+//! Orchard's QEMU machine from the release's `Docs/Sample.plist`, and writes a raw GPT disk
+//! (`OpenCore.img`) with a FAT32 EFI System Partition.
 
-/// Generate a minimal, QEMU-ready OpenCore `config.plist` XML profile for x86_64 macOS guests.
-pub fn generate_opencore_config_plist(config: &WsmConfig) -> String {
-    let boot_args = "-v keepsyms=1 debug=0x100 agdpmod=pikera wsm_headless=1";
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use plist::{Dictionary, Value};
+use sha2::{Digest, Sha256};
+
+use crate::efi_image;
+
+/// Pinned OpenCorePkg release.
+pub const OPENCORE_VERSION: &str = "1.0.8";
+/// Official release archive of [`OPENCORE_VERSION`].
+pub const OPENCORE_RELEASE_URL: &str =
+    "https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-RELEASE.zip";
+/// SHA-256 of [`OPENCORE_RELEASE_URL`]; any other archive is refused.
+pub const OPENCORE_RELEASE_SHA256: &str =
+    "2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b";
+/// File name of the cached release archive.
+pub const OPENCORE_RELEASE_FILE: &str = "OpenCore-1.0.8-RELEASE.zip";
+/// Size of the generated boot disk.
+pub const OPENCORE_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Name of the OpenCorePkg license file written into the image and the cache.
+pub const OPENCORE_LICENSE_FILE: &str = "LICENSE-OpenCorePkg.txt";
+
+/// OpenCorePkg's license (BSD-3-Clause, `LICENSE.txt` of the 1.0.8 source tree). The release
+/// archive does not include it, so Orchard writes it next to the binaries it extracts.
+pub const OPENCORE_LICENSE: &str = "\
+OpenCorePkg (https://github.com/acidanthera/OpenCorePkg), BSD 3-Clause License
+
+Copyright (c) 2016-2017, The HermitCrabs Lab
+Copyright (c) 2016-2020, Download-Fritz
+Copyright (c) 2017-2020, savvas
+Copyright (c) 2016-2020, vit9696
+
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS \"AS IS\" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+";
+
+const SAMPLE_PLIST: &str = "Docs/Sample.plist";
+const ACPI_TABLE: &str = "SSDT-EC-USBX.aml";
+const DRIVERS: [&str; 4] = [
+    "OpenRuntime.efi",
+    "OpenHfsPlus.efi",
+    "OpenPartitionDxe.efi",
+    "ResetNvramEntry.efi",
+];
+const APPLE_NVRAM_GUID: &str = "7C436110-AB2A-4BBB-A880-FE41995C9F82";
+const CONFIG_PATH: &str = "EFI/OC/config.plist";
+const DOWNLOAD_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Directory caching the OpenCorePkg release archive.
+pub fn opencore_cache_dir() -> PathBuf {
+    wsm_core::default_data_dir()
+        .join("runtime")
+        .join("opencore")
+}
+
+/// Where a generated OpenCore boot disk goes by default.
+pub fn default_opencore_image_path() -> PathBuf {
+    wsm_core::default_data_dir()
+        .join("runtime")
+        .join("firmware")
+        .join("OpenCore.img")
+}
+
+/// Whether QEMU should open `path` as a raw disk (`.img`/`.raw`) rather than qcow2.
+pub fn is_raw_disk_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("img") || e.eq_ignore_ascii_case("raw"))
+}
+
+/// Per-machine values OpenCore exposes to macOS through SMBIOS. Kept across rebuilds of the
+/// same image so macOS keeps seeing the same machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineIdentity {
+    /// `PlatformInfo.Generic.SystemUUID`.
+    pub system_uuid: String,
+    /// `PlatformInfo.Generic.ROM` (6 bytes).
+    pub rom: [u8; 6],
+}
+
+impl MachineIdentity {
+    /// A fresh random identity: version 4 UUID and random ROM bytes.
+    pub fn generate() -> Result<Self> {
+        let mut rom = [0u8; 6];
+        getrandom::fill(&mut rom)
+            .map_err(|e| anyhow::anyhow!("OS random generator failed: {e}"))?;
+        Ok(Self {
+            system_uuid: efi_image::format_uuid(&efi_image::random_uuid_bytes()?),
+            rom,
+        })
+    }
+
+    /// Read the identity from a generated `config.plist`.
+    pub fn from_config_plist(xml: &[u8]) -> Option<Self> {
+        let root = Value::from_reader(Cursor::new(xml)).ok()?;
+        let generic = root
+            .as_dictionary()?
+            .get("PlatformInfo")?
+            .as_dictionary()?
+            .get("Generic")?
+            .as_dictionary()?;
+        let system_uuid = generic.get("SystemUUID")?.as_string()?.to_string();
+        let rom: [u8; 6] = generic.get("ROM")?.as_data()?.try_into().ok()?;
+        let zero = system_uuid.chars().all(|c| c == '0' || c == '-');
+        (system_uuid.len() == 36 && !zero).then_some(Self { system_uuid, rom })
+    }
+
+    /// Read the identity from the `config.plist` of an existing OpenCore raw image.
+    pub fn from_image(path: &Path) -> Option<Self> {
+        if !is_raw_disk_image(path) {
+            return None;
+        }
+        let mut img = std::fs::read(path).ok()?;
+        let xml = efi_image::read_esp_file(&mut img, CONFIG_PATH).ok()?;
+        Self::from_config_plist(&xml)
+    }
+}
+
+/// What [`extract_payload`] takes from the release archive.
+#[derive(Debug, Clone)]
+pub struct OpenCorePayload {
+    /// (path inside the ESP, contents) of every binary to install.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// `Docs/Sample.plist`, the template for `config.plist`.
+    pub sample_plist: Vec<u8>,
+}
+
+/// Pick the X64 bootloader, drivers, ACPI table and config template out of an OpenCorePkg
+/// release archive.
+pub fn extract_payload(zip_bytes: &[u8]) -> Result<OpenCorePayload> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .context("OpenCorePkg release is not a valid zip archive")?;
+    let mut read = |name: &str| -> Result<Vec<u8>> {
+        let mut f = archive
+            .by_name(name)
+            .with_context(|| format!("OpenCorePkg release is missing {name}"))?;
+        let mut data = Vec::new();
+        f.read_to_end(&mut data)
+            .with_context(|| format!("failed to extract {name}"))?;
+        Ok(data)
+    };
+    let mut files = vec![
+        (
+            "EFI/BOOT/BOOTx64.efi".to_string(),
+            read("X64/EFI/BOOT/BOOTx64.efi")?,
+        ),
+        (
+            "EFI/OC/OpenCore.efi".to_string(),
+            read("X64/EFI/OC/OpenCore.efi")?,
+        ),
+    ];
+    // `.contentVisibility` ("Disabled") hides OpenCore's own boot entry. Without it OpenCore,
+    // with no saved default, picks its own disk first and loops back into itself instead of
+    // booting macOS. `.contentFlavour` labels the entry.
+    for marker in [
+        "EFI/BOOT/.contentFlavour",
+        "EFI/BOOT/.contentVisibility",
+        "EFI/OC/.contentFlavour",
+        "EFI/OC/.contentVisibility",
+    ] {
+        files.push((marker.to_string(), read(&format!("X64/{marker}"))?));
+    }
+    for driver in DRIVERS {
+        files.push((
+            format!("EFI/OC/Drivers/{driver}"),
+            read(&format!("X64/EFI/OC/Drivers/{driver}"))?,
+        ));
+    }
+    files.push((
+        format!("EFI/OC/ACPI/{ACPI_TABLE}"),
+        read(&format!("Docs/AcpiSamples/Binaries/{ACPI_TABLE}"))?,
+    ));
+    Ok(OpenCorePayload {
+        files,
+        sample_plist: read(SAMPLE_PLIST)?,
+    })
+}
+
+/// Generate Orchard's OpenCore `config.plist` (XML) from OpenCorePkg's `Docs/Sample.plist`.
+///
+/// The values match a configuration that boots macOS 15 and 26 on Orchard's QEMU machine
+/// (Q35, `Penryn`-class CPUID spoof, no kexts). Sample values not set here are kept.
+pub fn generate_opencore_config_plist(
+    sample_plist: &[u8],
+    identity: &MachineIdentity,
+) -> Result<Vec<u8>> {
+    let mut root = Value::from_reader(Cursor::new(sample_plist))
+        .context("OpenCorePkg Sample.plist is not a valid property list")?;
+    apply_orchard_config(
+        root.as_dictionary_mut()
+            .context("OpenCorePkg Sample.plist root is not a dictionary")?,
+        identity,
+    )?;
+    let mut out = Vec::new();
+    root.to_writer_xml(&mut out)
+        .context("failed to serialize config.plist")?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+fn apply_orchard_config(root: &mut Dictionary, id: &MachineIdentity) -> Result<()> {
+    // ACPI: only the embedded controller + USB power table.
+    {
+        let acpi = dict(root, "ACPI")?;
+        acpi.insert(
+            "Add".into(),
+            Value::Array(vec![entry(&[
+                ("Comment", s("EC and USBX for macOS")),
+                ("Enabled", b(true)),
+                ("Path", s(ACPI_TABLE)),
+            ])]),
+        );
+        acpi.insert("Delete".into(), Value::Array(vec![]));
+        acpi.insert("Patch".into(), Value::Array(vec![]));
+        let q = dict(acpi, "Quirks")?;
+        clear_flags(q);
+        q.insert("ResetLogoStatus".into(), b(true));
+    }
+
+    // Booter
+    {
+        let booter = dict(root, "Booter")?;
+        booter.insert("MmioWhitelist".into(), Value::Array(vec![]));
+        booter.insert("Patch".into(), Value::Array(vec![]));
+        let q = dict(booter, "Quirks")?;
+        clear_flags(q);
+        for k in [
+            "AvoidRuntimeDefrag",
+            "EnableSafeModeSlide",
+            "EnableWriteUnprotector",
+            "ProvideCustomSlide",
+        ] {
+            q.insert(k.into(), b(true));
+        }
+        q.insert("ProvideMaxSlide".into(), i(0));
+        q.insert("ResizeAppleGpuBars".into(), i(-1));
+    }
+
+    // Kernel: no kexts, CPUID spoof for the virtual CPU.
+    {
+        let kernel = dict(root, "Kernel")?;
+        for k in ["Add", "Block", "Force", "Patch"] {
+            kernel.insert(k.into(), Value::Array(vec![]));
+        }
+        let emulate = dict(kernel, "Emulate")?;
+        emulate.insert(
+            "Cpuid1Data".into(),
+            data(&hex16("54060500000000000000000000000000")),
+        );
+        emulate.insert(
+            "Cpuid1Mask".into(),
+            data(&hex16("ffffff00000000000000000000000000")),
+        );
+        emulate.insert("DummyPowerManagement".into(), b(true));
+        let q = dict(kernel, "Quirks")?;
+        clear_flags(q);
+        for k in [
+            "DisableLinkeditJettison",
+            "ForceSecureBootScheme",
+            "ProvideCurrentCpuInfo",
+        ] {
+            q.insert(k.into(), b(true));
+        }
+        q.insert("SetApfsTrimTimeout".into(), i(0));
+        let scheme = dict(kernel, "Scheme")?;
+        scheme.insert("FuzzyMatch".into(), b(true));
+        scheme.insert("KernelArch".into(), s("Auto"));
+        scheme.insert("KernelCache".into(), s("Auto"));
+    }
+
+    // Misc
+    {
+        let misc = dict(root, "Misc")?;
+        let boot = dict(misc, "Boot")?;
+        boot.insert("PickerMode".into(), s("Builtin"));
+        boot.insert("ShowPicker".into(), b(false));
+        boot.insert("Timeout".into(), i(1));
+        boot.insert("HideAuxiliary".into(), b(false));
+        boot.insert("PollAppleHotKeys".into(), b(true));
+        boot.insert("LauncherOption".into(), s("Disabled"));
+        let debug = dict(misc, "Debug")?;
+        debug.insert("Target".into(), i(3));
+        debug.insert("DisplayLevel".into(), i(2_147_483_650));
+        debug.insert("AppleDebug".into(), b(false));
+        let sec = dict(misc, "Security")?;
+        sec.insert("SecureBootModel".into(), s("Disabled"));
+        sec.insert("Vault".into(), s("Optional"));
+        sec.insert("ScanPolicy".into(), i(0));
+        sec.insert("DmgLoading".into(), s("Signed"));
+        sec.insert("AllowSetDefault".into(), b(true));
+        sec.insert("BlacklistAppleUpdate".into(), b(true));
+        sec.insert("ExposeSensitiveData".into(), i(6));
+        sec.insert("HaltLevel".into(), i(2_147_483_648));
+        misc.insert("Tools".into(), Value::Array(vec![]));
+        misc.insert("Entries".into(), Value::Array(vec![]));
+    }
+
+    // NVRAM
+    {
+        let nvram = dict(root, "NVRAM")?;
+        let apple = dict(dict(nvram, "Add")?, APPLE_NVRAM_GUID)?;
+        apple.insert("boot-args".into(), s("keepsyms=1 tlbto_us=0 vti=9"));
+        apple.insert("csr-active-config".into(), data(&[0, 0, 0, 0]));
+        apple.insert("prev-lang:kbd".into(), s("en-US:0"));
+        apple.insert("run-efi-updater".into(), s("No"));
+        // Delete before writing, so changed values replace what an older image stored.
+        let delete = dict(nvram, "Delete")?;
+        let mut names: Vec<Value> = delete
+            .get(APPLE_NVRAM_GUID)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for name in ["boot-args", "csr-active-config"] {
+            if !names.contains(&s(name)) {
+                names.push(s(name));
+            }
+        }
+        delete.insert(APPLE_NVRAM_GUID.into(), Value::Array(names));
+        nvram.insert("WriteFlash".into(), b(true));
+    }
+
+    // PlatformInfo: serial and MLB stay Sample.plist placeholders.
+    {
+        let pi = dict(root, "PlatformInfo")?;
+        pi.insert("Automatic".into(), b(true));
+        pi.insert("UpdateDataHub".into(), b(true));
+        pi.insert("UpdateNVRAM".into(), b(true));
+        pi.insert("UpdateSMBIOS".into(), b(true));
+        pi.insert("UpdateSMBIOSMode".into(), s("Create"));
+        let g = dict(pi, "Generic")?;
+        g.insert("SystemProductName".into(), s("iMac20,1"));
+        g.insert("SpoofVendor".into(), b(true));
+        g.insert("SystemUUID".into(), s(&id.system_uuid));
+        g.insert("ROM".into(), data(&id.rom));
+    }
+
+    // UEFI
+    {
+        let uefi = dict(root, "UEFI")?;
+        uefi.insert("ConnectDrivers".into(), b(true));
+        uefi.insert(
+            "Drivers".into(),
+            Value::Array(
+                DRIVERS
+                    .iter()
+                    .map(|d| {
+                        entry(&[
+                            ("Arguments", s("")),
+                            ("Comment", s("")),
+                            ("Enabled", b(true)),
+                            ("HideVerbose", b(false)),
+                            ("LoadEarly", b(false)),
+                            ("Path", s(d)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        );
+        let apfs = dict(uefi, "APFS")?;
+        apfs.insert("EnableJumpstart".into(), b(true));
+        apfs.insert("HideVerbose".into(), b(true));
+        apfs.insert("MinDate".into(), i(-1));
+        apfs.insert("MinVersion".into(), i(-1));
+        dict(uefi, "Audio")?.insert("AudioSupport".into(), b(false));
+        dict(uefi, "Input")?.insert("KeySupport".into(), b(true));
+        let out = dict(uefi, "Output")?;
+        out.insert("ProvideConsoleGop".into(), b(true));
+        out.insert("TextRenderer".into(), s("BuiltinGraphics"));
+        // Keep the firmware's GOP mode (Sample.plist asks for "Max").
+        out.insert("Resolution".into(), s(""));
+        let po = dict(uefi, "ProtocolOverrides")?;
+        clear_flags(po);
+        po.insert("FirmwareVolume".into(), b(true));
+        let q = dict(uefi, "Quirks")?;
+        clear_flags(q);
+        for v in q.values_mut() {
+            if matches!(v, Value::Integer(_)) {
+                *v = i(0);
+            }
+        }
+        q.insert("EnableVectorAcceleration".into(), b(true));
+        q.insert("RequestBootVarRouting".into(), b(true));
+        q.insert("ResizeGpuBars".into(), i(-1));
+    }
+    Ok(())
+}
+
+/// Child dictionary `key` of `parent`, created when missing.
+fn dict<'a>(parent: &'a mut Dictionary, key: &str) -> Result<&'a mut Dictionary> {
+    if !parent.contains_key(key) {
+        parent.insert(key.into(), Value::Dictionary(Dictionary::new()));
+    }
+    parent
+        .get_mut(key)
+        .and_then(Value::as_dictionary_mut)
+        .with_context(|| format!("config.plist key {key} is not a dictionary"))
+}
+
+/// Set every boolean in `d` to false.
+fn clear_flags(d: &mut Dictionary) {
+    for v in d.values_mut() {
+        if matches!(v, Value::Boolean(_)) {
+            *v = Value::Boolean(false);
+        }
+    }
+}
+
+fn entry(fields: &[(&str, Value)]) -> Value {
+    let mut d = Dictionary::new();
+    for (k, v) in fields {
+        d.insert((*k).into(), v.clone());
+    }
+    Value::Dictionary(d)
+}
+
+fn s(v: &str) -> Value {
+    Value::String(v.into())
+}
+
+fn b(v: bool) -> Value {
+    Value::Boolean(v)
+}
+
+fn i(v: i64) -> Value {
+    Value::Integer(v.into())
+}
+
+fn data(v: &[u8]) -> Value {
+    Value::Data(v.to_vec())
+}
+
+fn hex16(h: &str) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (n, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&h[n * 2..n * 2 + 2], 16).unwrap_or(0);
+    }
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Return the cached OpenCorePkg release archive in `cache_dir`, downloading it first when it
+/// is missing or does not match [`OPENCORE_RELEASE_SHA256`]. A download with any other hash
+/// is refused.
+pub async fn ensure_release_zip(cache_dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(cache_dir)
+        .with_context(|| format!("failed to create {}", cache_dir.display()))?;
+    let zip_path = cache_dir.join(OPENCORE_RELEASE_FILE);
+    if let Ok(cached) = std::fs::read(&zip_path) {
+        if sha256_hex(&cached) == OPENCORE_RELEASE_SHA256 {
+            return Ok(zip_path);
+        }
+        let _ = std::fs::remove_file(&zip_path);
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(600))
+        .build()?;
+    let resp = client
+        .get(OPENCORE_RELEASE_URL)
+        .send()
+        .await
+        .with_context(|| format!("failed to download {OPENCORE_RELEASE_URL}"))?
+        .error_for_status()
+        .with_context(|| format!("failed to download {OPENCORE_RELEASE_URL}"))?;
+    if resp
+        .content_length()
+        .is_some_and(|n| n > DOWNLOAD_MAX_BYTES)
+    {
+        bail!("OpenCorePkg release download is unexpectedly large");
+    }
+    let body = resp
+        .bytes()
+        .await
+        .with_context(|| format!("failed to download {OPENCORE_RELEASE_URL}"))?;
+    let got = sha256_hex(&body);
+    if got != OPENCORE_RELEASE_SHA256 {
+        bail!(
+            "OpenCorePkg {OPENCORE_VERSION} download failed verification: SHA-256 {got}, expected {OPENCORE_RELEASE_SHA256}"
+        );
+    }
+    let partial = cache_dir.join(format!(
+        "{OPENCORE_RELEASE_FILE}.{}.partial",
+        std::process::id()
+    ));
+    std::fs::write(&partial, &body)?;
+    std::fs::rename(&partial, &zip_path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&partial);
+    })?;
+    let _ = std::fs::write(cache_dir.join(OPENCORE_LICENSE_FILE), OPENCORE_LICENSE);
+    Ok(zip_path)
+}
+
+/// Build the OpenCore boot disk from release archive bytes. Returns the image and the
+/// `config.plist` written into it.
+pub fn build_opencore_image(
+    zip_bytes: &[u8],
+    identity: &MachineIdentity,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let payload = extract_payload(zip_bytes)?;
+    let config = generate_opencore_config_plist(&payload.sample_plist, identity)?;
+    let mut files = payload.files;
+    files.push((CONFIG_PATH.to_string(), config.clone()));
+    files.push((
+        OPENCORE_LICENSE_FILE.to_string(),
+        OPENCORE_LICENSE.as_bytes().to_vec(),
+    ));
+    let image = efi_image::build_esp_image(OPENCORE_IMAGE_BYTES, "OPENCORE", &files)?;
+    Ok((image, config))
+}
+
+/// Build the OpenCore boot disk at `output` from the release archive at `zip_path`, keeping the
+/// machine identity of an image already at `output`. The file is replaced atomically.
+pub fn write_opencore_image(zip_path: &Path, output: &Path) -> Result<()> {
+    let zip_bytes = std::fs::read(zip_path)
+        .with_context(|| format!("failed to read {}", zip_path.display()))?;
+    if sha256_hex(&zip_bytes) != OPENCORE_RELEASE_SHA256 {
+        bail!(
+            "{} does not match the pinned OpenCorePkg {OPENCORE_VERSION} release",
+            zip_path.display()
+        );
+    }
+    let identity = match MachineIdentity::from_image(output) {
+        Some(id) => id,
+        None => MachineIdentity::generate()?,
+    };
+    let (image, _) = build_opencore_image(&zip_bytes, &identity)?;
+    let dir = output
+        .parent()
+        .context("OpenCore image path has no parent directory")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let partial = output.with_extension(format!("img.{}.partial", std::process::id()));
+    std::fs::write(&partial, &image)
+        .with_context(|| format!("failed to write {}", partial.display()))?;
+    std::fs::rename(&partial, output)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&partial);
+        })
+        .with_context(|| format!("failed to move the OpenCore image to {}", output.display()))?;
+    Ok(())
+}
+
+/// Result of [`ensure_opencore_image`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCoreImageStatus {
+    /// Image QEMU should boot (store it in `vm.opencore_image`).
+    pub path: PathBuf,
+    /// Whether this call built the image.
+    pub built: bool,
+}
+
+/// Where a (re)built image for the configured `opencore_image` goes: the configured path when
+/// it already names a raw image, otherwise [`default_opencore_image_path`] (a qcow2 path is
+/// never overwritten with a raw image).
+pub fn opencore_image_target(configured: &Path) -> PathBuf {
+    if is_raw_disk_image(configured) {
+        configured.to_path_buf()
+    } else {
+        default_opencore_image_path()
+    }
+}
+
+/// Make sure a bootable OpenCore image exists. Nothing is built while `configured` exists
+/// (unless `rebuild`); otherwise the image is built from the pinned OpenCorePkg release,
+/// downloaded into `cache_dir` on first use.
+pub async fn ensure_opencore_image(
+    configured: &Path,
+    cache_dir: &Path,
+    rebuild: bool,
+) -> Result<OpenCoreImageStatus> {
+    if !rebuild && configured.is_file() {
+        return Ok(OpenCoreImageStatus {
+            path: configured.to_path_buf(),
+            built: false,
+        });
+    }
+    let target = opencore_image_target(configured);
+    if !rebuild && target.is_file() {
+        return Ok(OpenCoreImageStatus {
+            path: target,
+            built: false,
+        });
+    }
+    let zip_path = ensure_release_zip(cache_dir).await?;
+    let out = target.clone();
+    tokio::task::spawn_blocking(move || write_opencore_image(&zip_path, &out)).await??;
+    Ok(OpenCoreImageStatus {
+        path: target,
+        built: true,
+    })
+}
+
+/// Generate the `config.plist` Orchard would put into a new image (identity taken from the
+/// existing raw image at `existing_image` when there is one). Downloads the release on first use.
+pub async fn render_config_plist(existing_image: &Path, cache_dir: &Path) -> Result<Vec<u8>> {
+    let zip_path = ensure_release_zip(cache_dir).await?;
+    let zip_bytes = std::fs::read(&zip_path)?;
+    let payload = extract_payload(&zip_bytes)?;
+    let identity = match MachineIdentity::from_image(existing_image) {
+        Some(id) => id,
+        None => MachineIdentity::generate()?,
+    };
+    generate_opencore_config_plist(&payload.sample_plist, &identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    const FAKE_SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>NVRAM</key>
+  <key>Booter</key>
+  <dict>
+    <key>Quirks</key>
     <dict>
-        <key>Add</key>
-        <dict>
-            <key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
-            <dict>
-                <key>boot-args</key>
-                <string>{boot_args}</string>
-                <key>prev-lang:kbd</key>
-                <string>en-US:0</string>
-            </dict>
-        </dict>
+      <key>SetupVirtualMap</key><true/>
+      <key>FixupAppleEfiImages</key><true/>
+      <key>ProvideMaxSlide</key><integer>0</integer>
     </dict>
-    <key>PlatformInfo</key>
+  </dict>
+  <key>Kernel</key>
+  <dict>
+    <key>Add</key><array><dict><key>BundlePath</key><string>Lilu.kext</string></dict></array>
+    <key>Quirks</key><dict><key>XhciPortLimit</key><true/><key>SetApfsTrimTimeout</key><integer>-1</integer></dict>
+  </dict>
+  <key>Misc</key>
+  <dict>
+    <key>Security</key><dict><key>Vault</key><string>Secure</string></dict>
+  </dict>
+  <key>NVRAM</key>
+  <dict>
+    <key>Add</key>
     <dict>
-        <key>Automatic</key>
-        <true/>
-        <key>Generic</key>
-        <dict>
-            <key>SystemProductName</key>
-            <string>MacPro7,1</string>
-            <key>ProcessorType</key>
-            <integer>3842</integer>
-        </dict>
+      <key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
+      <dict><key>boot-args</key><string>-v keepsyms=1</string></dict>
     </dict>
-    <key>Misc</key>
+  </dict>
+  <key>PlatformInfo</key>
+  <dict>
+    <key>Generic</key>
     <dict>
-        <key>Boot</key>
-        <dict>
-            <key>ShowPicker</key>
-            <false/>
-            <key>Timeout</key>
-            <integer>0</integer>
-        </dict>
+      <key>MLB</key><string>M0000000000000001</string>
+      <key>SystemSerialNumber</key><string>W00000000001</string>
     </dict>
-    <key>WSMMetadata</key>
-    <dict>
-        <key>VMName</key>
-        <string>{vm_name}</string>
-        <key>VCPUs</key>
-        <integer>{vcpus}</integer>
-        <key>MemoryMB</key>
-        <integer>{memory_mb}</integer>
-    </dict>
+  </dict>
+  <key>UEFI</key>
+  <dict>
+    <key>Quirks</key><dict><key>TscSyncTimeout</key><integer>5</integer><key>EnableVmx</key><true/></dict>
+  </dict>
 </dict>
 </plist>
-"#,
-        vm_name = config.vm.name,
-        vcpus = config.vm.vcpus,
-        memory_mb = config.vm.memory_mb,
-    )
+"#;
+
+    fn fake_release_zip() -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut add = |name: &str, data: &[u8]| {
+            w.start_file(name, opts).unwrap();
+            w.write_all(data).unwrap();
+        };
+        add("X64/EFI/BOOT/BOOTx64.efi", b"bootx64");
+        add("X64/EFI/OC/OpenCore.efi", b"opencore");
+        for dir in ["BOOT", "OC"] {
+            add(&format!("X64/EFI/{dir}/.contentFlavour"), b"OpenCore");
+            add(&format!("X64/EFI/{dir}/.contentVisibility"), b"Disabled");
+        }
+        for d in DRIVERS {
+            add(&format!("X64/EFI/OC/Drivers/{d}"), d.as_bytes());
+        }
+        add("X64/EFI/OC/Drivers/OpenCanopy.efi", b"unused");
+        add("Docs/AcpiSamples/Binaries/SSDT-EC-USBX.aml", b"ssdt");
+        add(SAMPLE_PLIST, FAKE_SAMPLE.as_bytes());
+        w.finish().unwrap().into_inner()
+    }
+
+    fn get<'a>(v: &'a Value, path: &[&str]) -> &'a Value {
+        path.iter().fold(v, |v, k| {
+            v.as_dictionary()
+                .and_then(|d| d.get(k))
+                .unwrap_or_else(|| panic!("missing {k}"))
+        })
+    }
+
+    #[test]
+    fn config_sets_orchard_values() {
+        let id = MachineIdentity::generate().unwrap();
+        let xml = generate_opencore_config_plist(FAKE_SAMPLE.as_bytes(), &id).unwrap();
+        let v = Value::from_reader(Cursor::new(&xml)).unwrap();
+
+        let bq = ["Booter", "Quirks"];
+        assert_eq!(get(&v, &[bq[0], bq[1], "SetupVirtualMap"]), &b(false));
+        assert_eq!(get(&v, &[bq[0], bq[1], "FixupAppleEfiImages"]), &b(false));
+        assert_eq!(get(&v, &[bq[0], bq[1], "AvoidRuntimeDefrag"]), &b(true));
+        assert_eq!(get(&v, &[bq[0], bq[1], "ResizeAppleGpuBars"]), &i(-1));
+        assert_eq!(get(&v, &["Kernel", "Add"]), &Value::Array(vec![]));
+        assert_eq!(get(&v, &["Kernel", "Quirks", "XhciPortLimit"]), &b(false));
+        assert_eq!(
+            get(&v, &["Kernel", "Quirks", "ProvideCurrentCpuInfo"]),
+            &b(true)
+        );
+        assert_eq!(get(&v, &["Kernel", "Quirks", "SetApfsTrimTimeout"]), &i(0));
+        assert_eq!(
+            get(&v, &["Kernel", "Emulate", "Cpuid1Data"]),
+            &data(&[0x54, 0x06, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            get(&v, &["Kernel", "Emulate", "Cpuid1Mask"]),
+            &data(&[0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(get(&v, &["Misc", "Security", "Vault"]), &s("Optional"));
+        assert_eq!(
+            get(&v, &["Misc", "Security", "SecureBootModel"]),
+            &s("Disabled")
+        );
+        assert_eq!(get(&v, &["Misc", "Security", "ScanPolicy"]), &i(0));
+        assert_eq!(get(&v, &["Misc", "Boot", "ShowPicker"]), &b(false));
+        assert_eq!(
+            get(&v, &["Misc", "Debug", "DisplayLevel"]),
+            &i(2_147_483_650)
+        );
+        let nv = ["NVRAM", "Add", APPLE_NVRAM_GUID];
+        assert_eq!(
+            get(&v, &[nv[0], nv[1], nv[2], "boot-args"]),
+            &s("keepsyms=1 tlbto_us=0 vti=9")
+        );
+        assert_eq!(
+            get(&v, &[nv[0], nv[1], nv[2], "csr-active-config"]),
+            &data(&[0, 0, 0, 0])
+        );
+        let deleted = get(&v, &["NVRAM", "Delete", APPLE_NVRAM_GUID])
+            .as_array()
+            .unwrap();
+        assert!(deleted.contains(&s("boot-args")) && deleted.contains(&s("csr-active-config")));
+        let g = ["PlatformInfo", "Generic"];
+        assert_eq!(get(&v, &[g[0], g[1], "SystemProductName"]), &s("iMac20,1"));
+        assert_eq!(
+            get(&v, &[g[0], g[1], "SystemSerialNumber"]),
+            &s("W00000000001")
+        );
+        assert_eq!(get(&v, &[g[0], g[1], "MLB"]), &s("M0000000000000001"));
+        assert_eq!(MachineIdentity::from_config_plist(&xml), Some(id));
+        let drivers = get(&v, &["UEFI", "Drivers"]).as_array().unwrap();
+        let paths: Vec<&str> = drivers
+            .iter()
+            .map(|d| {
+                d.as_dictionary()
+                    .unwrap()
+                    .get("Path")
+                    .unwrap()
+                    .as_string()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(paths, DRIVERS);
+        assert_eq!(get(&v, &["UEFI", "Quirks", "TscSyncTimeout"]), &i(0));
+        assert_eq!(get(&v, &["UEFI", "Quirks", "EnableVmx"]), &b(false));
+        assert_eq!(get(&v, &["UEFI", "Quirks", "ResizeGpuBars"]), &i(-1));
+        assert_eq!(
+            get(&v, &["UEFI", "ProtocolOverrides", "FirmwareVolume"]),
+            &b(true)
+        );
+        let acpi = get(&v, &["ACPI", "Add"]).as_array().unwrap();
+        assert_eq!(acpi.len(), 1);
+        assert_eq!(
+            acpi[0].as_dictionary().unwrap().get("Path"),
+            Some(&s(ACPI_TABLE))
+        );
+    }
+
+    #[test]
+    fn builds_image_from_release_zip() {
+        let zip = fake_release_zip();
+        let id = MachineIdentity::generate().unwrap();
+        let (mut img, config) = build_opencore_image(&zip, &id).unwrap();
+        assert_eq!(img.len() as u64, OPENCORE_IMAGE_BYTES);
+        let read = |img: &mut Vec<u8>, p: &str| efi_image::read_esp_file(img, p).unwrap();
+        assert_eq!(read(&mut img, "EFI/BOOT/BOOTx64.efi"), b"bootx64");
+        // Hides OpenCore's own entry, so it boots macOS instead of itself.
+        assert_eq!(read(&mut img, "EFI/BOOT/.contentVisibility"), b"Disabled");
+        assert_eq!(read(&mut img, "EFI/OC/.contentVisibility"), b"Disabled");
+        assert_eq!(read(&mut img, "EFI/OC/OpenCore.efi"), b"opencore");
+        for d in DRIVERS {
+            assert_eq!(read(&mut img, &format!("EFI/OC/Drivers/{d}")), d.as_bytes());
+        }
+        assert!(efi_image::read_esp_file(&mut img, "EFI/OC/Drivers/OpenCanopy.efi").is_err());
+        assert_eq!(read(&mut img, "EFI/OC/ACPI/SSDT-EC-USBX.aml"), b"ssdt");
+        assert_eq!(read(&mut img, CONFIG_PATH), config);
+        assert_eq!(
+            read(&mut img, OPENCORE_LICENSE_FILE),
+            OPENCORE_LICENSE.as_bytes()
+        );
+    }
+
+    #[test]
+    fn rejects_archive_missing_files() {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        w.start_file(
+            "Docs/Sample.plist",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.write_all(FAKE_SAMPLE.as_bytes()).unwrap();
+        let zip = w.finish().unwrap().into_inner();
+        let err = extract_payload(&zip).unwrap_err().to_string();
+        assert!(err.contains("BOOTx64.efi"), "{err}");
+    }
+
+    #[test]
+    fn rebuild_keeps_identity_and_refuses_unpinned_zip() {
+        let dir = std::env::temp_dir().join(format!("wsm-oc-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join(OPENCORE_RELEASE_FILE);
+        std::fs::write(&zip_path, fake_release_zip()).unwrap();
+        let out = dir.join("OpenCore.img");
+        let err = write_opencore_image(&zip_path, &out)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not match"), "{err}");
+        assert!(!out.exists());
+
+        // An image built earlier keeps its SMBIOS identity across a rebuild.
+        let id = MachineIdentity::generate().unwrap();
+        let (img, _) = build_opencore_image(&fake_release_zip(), &id).unwrap();
+        std::fs::write(&out, img).unwrap();
+        assert_eq!(MachineIdentity::from_image(&out), Some(id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picks_raw_target_for_rebuilds() {
+        assert!(is_raw_disk_image(Path::new("x/OpenCore.img")));
+        assert!(is_raw_disk_image(Path::new("x/OpenCore.RAW")));
+        assert!(!is_raw_disk_image(Path::new("x/OpenCore.qcow2")));
+        let custom = PathBuf::from("inst").join("OpenCore.img");
+        assert_eq!(opencore_image_target(&custom), custom);
+        assert_eq!(
+            opencore_image_target(Path::new("fw/OpenCore.qcow2")),
+            default_opencore_image_path()
+        );
+    }
+
+    /// Development check against the real release: set `WSM_OC_ZIP` to the downloaded
+    /// OpenCorePkg zip and `WSM_OC_OUT` to an output directory, then run with `--ignored`.
+    /// Writes `OpenCore.img` and `config.plist` there for `ocvalidate` and `7z l`.
+    #[test]
+    #[ignore = "needs the real OpenCorePkg release zip (WSM_OC_ZIP, WSM_OC_OUT)"]
+    fn build_from_real_release() {
+        let zip = PathBuf::from(std::env::var("WSM_OC_ZIP").unwrap());
+        let out_dir = PathBuf::from(std::env::var("WSM_OC_OUT").unwrap());
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let out = out_dir.join("OpenCore.img");
+        write_opencore_image(&zip, &out).unwrap();
+        let mut img = std::fs::read(&out).unwrap();
+        let config = efi_image::read_esp_file(&mut img, CONFIG_PATH).unwrap();
+        std::fs::write(out_dir.join("config.plist"), config).unwrap();
+    }
 }

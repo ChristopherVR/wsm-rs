@@ -6,7 +6,9 @@
 irm https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.ps1 | iex
 ```
 
-The installer puts Orchard, QEMU and UEFI firmware in `%LOCALAPPDATA%\wsm-rs\bin` and adds that folder to your `PATH`.
+The installer puts `wsm` and `wsmd` in `%LOCALAPPDATA%\wsm-rs\bin` and adds that folder to your `PATH`. If QEMU is missing, it installs the official QEMU for Windows build with `winget` (Windows asks for permission once). Orchard does not include QEMU.
+
+macOS itself runs through QEMU inside WSL 2 with KVM, or through the separately installed `reims-vgpu` runtime (GPU acceleration). Stock QEMU on Windows Hypervisor Platform does not boot macOS. Without `reims-vgpu`, set up WSL 2 once: `wsl --install`, then `sudo apt install qemu-system-x86` inside WSL. The installer tells you when this is missing.
 
 **Linux (x86_64)**: run:
 
@@ -32,8 +34,8 @@ To install this exact release instead of the latest one, pass the version:
 
 1. Check that your machine is ready: `wsm doctor`
 2. Save the Apple SMC key from a Mac you own. Orchard does not include it, and macOS will not boot without it. [Where to find it and where to put it](https://github.com/ChristopherVR/wsm-rs/blob/main/docs/apple-smc-key.md).
-3. Download macOS from Apple and configure the VM: `wsm setup --macos sequoia --download`
-4. Start macOS and open an app on your desktop: `wsm start`, then `wsm run safari`
+3. Download macOS from Apple and install it: `wsm install-os` (add `--macos sequoia` for another release). This also builds the OpenCore boot image from the official OpenCorePkg release.
+4. Open a macOS app on your desktop: `wsm run safari`
 
 Plain `wsm` opens a macOS shell. The [README](https://github.com/ChristopherVR/wsm-rs#readme) has the full guide and demo videos.
 
@@ -43,16 +45,14 @@ Most people only need the install command above. The files below are for manual 
 
 | File | What it is |
 |---|---|
-| `orchard-windows-x64.zip` | **Windows, everything included** (recommended). `wsm.exe`, `wsmd.exe`, QEMU and UEFI firmware. Unzip it anywhere and run `wsm.exe`. |
-| `orchard-windows-x64-no-qemu.zip` | Windows, only `wsm.exe` and `wsmd.exe`, for use with a QEMU you installed yourself. |
+| `orchard-windows-x64.zip` | Windows x64: `wsm.exe` and `wsmd.exe`. Needs QEMU for Windows installed to its default folder (`winget install SoftwareFreedomConservancy.QEMU`). |
 | `orchard-linux-x64.tar.gz` | Linux x86_64: `wsm` and `wsmd`. Needs glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora 36+) and QEMU and OVMF from your distribution. |
 | `install.ps1`, `install.sh` | The installers that the commands above run. |
 | `SHA256SUMS.txt` | Checksums of every file. |
-| `source-qemu-for-windows.tar.xz` | Source code of the QEMU included in the Windows zip (GPL-2.0). You don't need it to use Orchard. |
 
 ## Requirements
 
-- Windows 10 21H2+ or 11 with Windows Hypervisor Platform turned on, or Linux with KVM (`/dev/kvm`).
+- Windows 10 21H2+ or 11 with WSL 2 and KVM (or the `reims-vgpu` runtime with Windows Hypervisor Platform), or Linux with KVM (`/dev/kvm`).
 - 8 GB of RAM at minimum (16 GB recommended). Virtualization must be turned on in the BIOS.
 - macOS 12 Monterey through 26 Tahoe. macOS 27 and later need Apple silicon and cannot run in Orchard.
 
@@ -66,4 +66,4 @@ Compare the result with `SHA256SUMS.txt`. The installers do this check automatic
 
 ## Licenses
 
-Orchard is MIT or Apache-2.0. The Windows zip includes QEMU (GPL-2.0), and its source is attached as `source-qemu-for-windows.tar.xz` (see [THIRD_PARTY_NOTICES.md](https://github.com/ChristopherVR/wsm-rs/blob/main/THIRD_PARTY_NOTICES.md)). Orchard does not include macOS: `wsm setup` downloads it from Apple, and you are responsible for complying with Apple's license terms. Orchard is not affiliated with Apple.
+Orchard is MIT or Apache-2.0, and its downloads contain only Orchard's own code. QEMU, the UEFI firmware and OpenCore are installed from their publishers, not redistributed (see [THIRD_PARTY_NOTICES.md](https://github.com/ChristopherVR/wsm-rs/blob/main/THIRD_PARTY_NOTICES.md)). Orchard does not include macOS: `wsm install-os` downloads it from Apple, and you are responsible for complying with Apple's license terms. Orchard is not affiliated with Apple.

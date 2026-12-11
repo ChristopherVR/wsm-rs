@@ -269,7 +269,7 @@ impl VmLifecycleManager {
                 guard.state = VmState::Error;
                 guard.last_exit = Some("QEMU binary not found".into());
                 bail!(
-                    "QEMU binary '{}' not found. Install QEMU or use the all-in-one bundle.",
+                    "QEMU binary '{}' not found. Install QEMU (Windows: winget install SoftwareFreedomConservancy.QEMU; Linux: your distribution's qemu-system-x86 package) and run `wsm doctor`.",
                     spec.binary.display()
                 );
             }

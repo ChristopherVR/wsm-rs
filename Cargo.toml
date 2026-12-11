@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -42,6 +42,8 @@ crc32fast = "1.4"
 sha2 = "0.10"
 num-bigint = "0.4"
 plist = "1.7"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 
 # System & CLI
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }

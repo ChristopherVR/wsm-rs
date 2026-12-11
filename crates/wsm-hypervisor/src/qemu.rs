@@ -213,7 +213,19 @@ pub fn build_macos_qemu_command_with_display(
         args.extend(["-object".into(), "iothread,id=iothread-disk0".into()]);
     }
 
-    // OpenCore EFI boot disk (explicit slot 0x2 in reims-vgpu mode avoids pcie-root-port at 0x1)
+    // OpenCore EFI boot disk (explicit slot 0x2 in reims-vgpu mode avoids pcie-root-port at 0x1).
+    // Images built by `wsm setup` are raw GPT disks (`OpenCore.img`); older installs keep qcow2.
+    let opencore_format = if config
+        .vm
+        .opencore_image
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("img") || e.eq_ignore_ascii_case("raw"))
+    {
+        "raw"
+    } else {
+        "qcow2"
+    };
     args.extend([
         "-device".into(),
         if use_reims_vgpu {
@@ -223,7 +235,7 @@ pub fn build_macos_qemu_command_with_display(
         },
         "-drive".into(),
         format!(
-            "id=OpenCoreBoot,if=none,format=qcow2,file={}",
+            "id=OpenCoreBoot,if=none,format={opencore_format},file={}",
             fmt_path(&config.vm.opencore_image)
         ),
         "-device".into(),
@@ -240,11 +252,14 @@ pub fn build_macos_qemu_command_with_display(
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("img"));
-        let (format, device) = if is_raw { ("raw", "ide-hd") } else { ("dmg", "ide-cd") };
+        // An IDE hard disk cannot be read-only in QEMU ("Block node is read-only"), so the raw
+        // image gets a throwaway write layer instead (`snapshot=on`): the file is never changed.
+        let (format, device, protect) =
+            if is_raw { ("raw", "ide-hd", "snapshot=on") } else { ("dmg", "ide-cd", "readonly=on") };
         args.extend([
             "-drive".into(),
             format!(
-                "id=MacRecovery,if=none,format={format},readonly=on,file={}",
+                "id=MacRecovery,if=none,format={format},{protect},file={}",
                 fmt_path(&media)
             ),
             "-device".into(),
@@ -613,5 +628,17 @@ mod tests {
         assert!(!cmd.contains("MacRecovery"), "{cmd}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencore_drive_format_follows_extension() {
+        let mut cfg = WsmConfig::default();
+        cfg.vm.reims_rom = None;
+        cfg.vm.opencore_image = PathBuf::from("OpenCore.img");
+        let cmd = build_macos_qemu_command(&cfg, HostOs::Linux, HypervisorKind::Kvm).to_command_line();
+        assert!(cmd.contains("id=OpenCoreBoot,if=none,format=raw,"), "{cmd}");
+        cfg.vm.opencore_image = PathBuf::from("OpenCore.qcow2");
+        let cmd = build_macos_qemu_command(&cfg, HostOs::Linux, HypervisorKind::Kvm).to_command_line();
+        assert!(cmd.contains("id=OpenCoreBoot,if=none,format=qcow2,"), "{cmd}");
     }
 }

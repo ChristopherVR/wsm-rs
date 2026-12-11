@@ -1,0 +1,45 @@
+title: Orchard documentation
+description: Orchard (wsm-rs) is a macOS subsystem for Windows and Linux.
+remote_theme: just-the-docs/just-the-docs@v0.10.1
+plugins:
+  - jekyll-remote-theme
+  - jekyll-relative-links
+  - jekyll-seo-tag
+relative_links:
+  enabled: true
+  collections: false
+url: https://christophervr.github.io
+baseurl: /wsm-rs
+color_scheme: dark
+search_enabled: true
+heading_anchors: true
+back_to_top: true
+aux_links:
+  "Orchard on GitHub": https://github.com/ChristopherVR/wsm-rs
+  "Download": https://github.com/ChristopherVR/wsm-rs/releases/latest
+aux_links_new_tab: true
+gh_edit_link: true
+gh_edit_link_text: "Edit this page on GitHub"
+gh_edit_repository: https://github.com/ChristopherVR/wsm-rs
+gh_edit_branch: main
+gh_edit_source: docs
+gh_edit_view_mode: edit
+footer_content: >-
+  Orchard is an independent open source project. It is not affiliated with, endorsed by or
+  sponsored by Apple Inc. or Microsoft Corporation. macOS, Safari, Xcode and Finder are
+  trademarks of Apple Inc.; Windows and WSL are trademarks of Microsoft Corporation.
+exclude:
+  - media/*.mp4
+callouts:
+  note:
+    title: Note
+    color: blue
+  important:
+    title: Important
+    color: purple
+  warning:
+    title: Warning
+    color: red
+  tip:
+    title: Tip
+    color: green

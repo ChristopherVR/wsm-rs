@@ -1894,6 +1894,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     static WINDOW_SHOWN_FLAG: AtomicBool = AtomicBool::new(false);
     static NEEDS_REPAINT: AtomicBool = AtomicBool::new(false);
     static NEEDS_FOCUS: AtomicBool = AtomicBool::new(false);
+    // A focus request is on its way to macOS. The first click into a window that was just
+    // activated waits for it: otherwise the click reaches macOS while another app's window is
+    // still in front at that spot, and lands there instead.
+    static FOCUS_PENDING: AtomicBool = AtomicBool::new(false);
     // Set by wnd_proc on WM_KILLFOCUS (a sent message, so it never reaches the PeekMessage
     // switch); the main loop then drops its local button/AltGr/drag state to match the
     // released inputs from `flush_held_inputs`.
@@ -1907,6 +1911,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     WINDOW_SHOWN_FLAG.store(false, Ordering::SeqCst);
     NEEDS_REPAINT.store(false, Ordering::SeqCst);
     NEEDS_FOCUS.store(false, Ordering::SeqCst);
+    FOCUS_PENDING.store(false, Ordering::SeqCst);
     FOCUS_LOST.store(false, Ordering::SeqCst);
     PROG_RESIZE_W.store(0, Ordering::SeqCst);
     PROG_RESIZE_H.store(0, Ordering::SeqCst);
@@ -2869,6 +2874,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         Focus,
     }
     let (agent_tx, agent_rx) = unbounded::<AgentAction>();
+    // Only a top-level seamless window with an agent sends focus requests worth waiting for.
+    let focus_waits = opts.seamless_app.is_some() && agent.is_some() && !is_child_viewer;
     if let (Some(app_name), Some(ag)) = (opts.seamless_app.clone(), agent.clone()) {
         let fb_act = Arc::clone(&fb);
         let frame_tx_act = frame_tx.clone();
@@ -2889,6 +2896,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 }
                 if want_focus && !is_child_viewer {
                     let _ = ag.focus_app(&app_name);
+                    // macOS raises the app's windows just after activation returns.
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                if want_focus {
+                    FOCUS_PENDING.store(false, Ordering::SeqCst);
                 }
                 if let Some((rw, rh)) = latest_resize {
                     if !is_child_viewer {
@@ -3082,6 +3094,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         Done,
     }
     let mut drag_out = DragOut::Idle;
+    let mut was_foreground = false;
     let mut drag_out_gen: u64 = 0;
     let (drag_out_tx, drag_out_rx) = unbounded::<(u64, Vec<String>)>();
 
@@ -3090,7 +3103,16 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             break;
         }
 
+        // WM_ACTIVATE is not enough: a window that is already its thread's active window (one
+        // created by a background `wsm` without the right to take the foreground) gets none
+        // when a click brings it forward. Watch the foreground window itself.
+        let is_foreground = unsafe { GetForegroundWindow() } == hwnd;
+        if is_foreground && !was_foreground {
+            NEEDS_FOCUS.store(true, Ordering::Relaxed);
+        }
+        was_foreground = is_foreground;
         if NEEDS_FOCUS.swap(false, Ordering::Relaxed) {
+            FOCUS_PENDING.store(focus_waits, Ordering::SeqCst);
             let _ = agent_tx.send(AgentAction::Focus);
         }
 
@@ -3290,6 +3312,31 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                         let _ = ShowWindow(hwnd, cmd);
                                         continue;
                                     }
+                                }
+                            }
+
+                            let is_button_down = matches!(
+                                msg.message,
+                                WM_LBUTTONDOWN
+                                    | WM_LBUTTONDBLCLK
+                                    | WM_RBUTTONDOWN
+                                    | WM_RBUTTONDBLCLK
+                                    | WM_MBUTTONDOWN
+                                    | WM_MBUTTONDBLCLK
+                            );
+                            if is_button_down && focus_waits {
+                                // The click that activated this window: bring its app to the
+                                // front in macOS first.
+                                if NEEDS_FOCUS.swap(false, Ordering::Relaxed) || !was_foreground {
+                                    FOCUS_PENDING.store(true, Ordering::SeqCst);
+                                    let _ = agent_tx.send(AgentAction::Focus);
+                                }
+                                was_foreground = true;
+                                let waited = Instant::now();
+                                while FOCUS_PENDING.load(Ordering::SeqCst)
+                                    && waited.elapsed() < Duration::from_millis(500)
+                                {
+                                    std::thread::sleep(Duration::from_millis(5));
                                 }
                             }
 

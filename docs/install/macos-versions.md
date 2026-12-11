@@ -1,0 +1,69 @@
+---
+title: macOS versions and the Apple SMC key
+parent: Install
+nav_order: 4
+---
+
+# macOS versions and the Apple SMC key
+
+## Supported macOS versions
+
+Orchard's virtual machine is an Intel (x86_64) Mac. It runs the macOS releases that still support Intel Macs:
+
+| `--macos` value | Also accepted | Release |
+|---|---|---|
+| `tahoe` | `26` | macOS 26 Tahoe (default) |
+| `sequoia` | `15` | macOS 15 Sequoia |
+| `sonoma` | `14` | macOS 14 Sonoma |
+| `ventura` | `13` | macOS 13 Ventura |
+| `monterey` | `12` | macOS 12 Monterey |
+
+Pass the value to `wsm install-os` (or `wsm --install`) or to `wsm setup`, for example:
+
+```text
+wsm install-os --macos sequoia
+```
+
+Values are case-insensitive. When you leave out `--macos`, both commands use `tahoe`. Any other value is rejected with the list above.
+
+`wsm list --online` (`wsm -l -o`) prints the same five releases and marks Tahoe as the default.
+
+Every release is downloaded from Apple's public recovery servers (`osrecovery.apple.com`) and checked against Apple's signed chunklist before use. The recovery image then downloads the full macOS installer from Apple during installation.
+
+### Which version should I pick?
+
+- **macOS 26 Tahoe** if you need Xcode 26 or the newest Safari.
+- An older release if a tool you depend on needs it, or if you want to test against an older Safari and WebKit.
+
+The demo recordings in the README were made with macOS 15 on Windows. An installed macOS 15 has also been verified booting through Orchard's generated OpenCore image on KVM. Orchard's own status table lists 12 through 26 as supported on both Windows and Linux hosts; not every combination has been tested end to end.
+
+### Upgrading macOS later
+
+Use Software Update inside macOS as usual. `wsm upgrade-macos` lists the full macOS installers Apple offers, and `wsm upgrade-macos --version <version> --fetch` downloads one (about 17.5 GB) into macOS.
+
+## macOS 27 and later
+
+**macOS 27 and later cannot run in Orchard.** Apple made them Apple silicon (arm64) only, and an arm64 Mac cannot be virtualized on a Windows or Linux PC. macOS 26 Tahoe is the newest release Orchard can boot.
+
+`wsm` refuses these releases up front instead of failing partway through a download: `--macos 27` (or any version from 27 up, or its name) for `wsm install-os` and `wsm setup`, and `--version 27.x` for `wsm upgrade-macos`, stop with a message that points you to `--macos tahoe`.
+
+## The Apple SMC key
+
+While macOS boots, it checks that the Mac's System Management Controller (SMC) returns a specific 64-character key. Real Macs hold it in two SMC keys, `OSK0` and `OSK1`. QEMU's virtual SMC has to return the same text, or macOS stops early in boot.
+
+The key is Apple's text, so **Orchard does not include it, and this documentation does not either.** You read it once from a Mac you own and store it locally:
+
+| Host | File |
+|---|---|
+| Windows | `%APPDATA%\wsm-rs\wsm\config\apple-smc-key.txt` |
+| Linux | `~/.config/wsm/apple-smc-key.txt` (or `$XDG_CONFIG_HOME/wsm/`) |
+
+Or set the `WSM_APPLE_SMC_KEY` environment variable, which is convenient for CI and Docker.
+
+`wsm` checks the key against a SHA-256 checksum (which does not reveal the key), so `wsm doctor` reports `READY`, `MISSING` (with the path it looked in) or `INVALID` before you try to boot. `wsm setup` warns if the key is missing but still downloads macOS; the first boot needs it. `wsm` never prints the key: `wsm vm-cmd` shows `osk=<apple-smc-key>` in its place.
+
+[The Apple SMC key](../apple-smc-key.md) explains how to read the key from an Intel Mac and the forms you can paste it in.
+
+## Licensing
+
+Orchard does not include macOS. `wsm` downloads it from Apple on your behalf. Apple's macOS license agreement permits running macOS only on Apple-branded hardware, and supplying the key from your own Mac does not change that. You are responsible for complying with the license terms that apply to you. See [Legal](../legal.md).
