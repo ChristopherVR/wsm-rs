@@ -1,3 +1,9 @@
+---
+title: "The Apple SMC key"
+parent: Install
+nav_order: 5
+---
+
 # The Apple SMC Key
 
 macOS checks, while it boots, that the computer's System Management Controller (SMC) returns a 64-character key. Real Macs store it in two SMC keys, `OSK0` and `OSK1` (32 characters each). QEMU's virtual SMC (`isa-applesmc`) has to return the same text, or macOS stops early in boot.

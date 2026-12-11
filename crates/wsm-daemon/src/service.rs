@@ -395,6 +395,22 @@ impl WsmDaemon {
                     message: e.to_string(),
                 },
             },
+            DaemonRequest::Shutdown => match self.vm.stop(false).await {
+                Ok(()) => {
+                    // Exit after the reply has been written.
+                    tokio::spawn(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        info!("wsmd shutting down on request");
+                        std::process::exit(0);
+                    });
+                    DaemonResponse::Ok {
+                        message: "VM stopped; wsmd exiting".into(),
+                    }
+                }
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            },
             DaemonRequest::PauseVm => match self.vm.pause().await {
                 Ok(()) => DaemonResponse::Ok {
                     message: "VM paused".into(),
@@ -499,7 +515,7 @@ impl WsmDaemon {
                         if !self.config.vm.disk_image.exists() {
                             return DaemonResponse::Error {
                                 message: format!(
-                                    "macOS disk image not found at '{}'. Run `wsm setup --macos sequoia --download` first (or `wsm daemon --simulator` for UI preview).",
+                                    "macOS disk image not found at '{}'. Run `wsm install-os` first (or `wsm daemon --simulator` for UI preview).",
                                     self.config.vm.disk_image.display()
                                 ),
                             };

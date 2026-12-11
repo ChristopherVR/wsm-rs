@@ -10,7 +10,10 @@ description = "Cross-platform Windows/Linux host OS integration: .app/.dmg/.pkg/
 
 [dependencies]
 anyhow.workspace = true
+crc32fast.workspace = true
 directories.workspace = true
+fatfs.workspace = true
+flate2.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 num-bigint.workspace = true
@@ -25,6 +28,7 @@ tokio.workspace = true
 tracing.workspace = true
 wsm-core.workspace = true
 wsm-proto.workspace = true
+zip.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

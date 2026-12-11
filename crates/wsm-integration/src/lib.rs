@@ -6,13 +6,14 @@
 //! - Native Start Menu (Windows) & XDG `.desktop` (Linux) app shortcut generator
 //! - Loop-free bidirectional clipboard bridge (SHA-256 deduplicated + path rewriting)
 //! - Low-latency PCM audio ring buffer (WASAPI / PipeWire ready)
-//! - OpenCore `config.plist` generator for macOS QEMU virtualization
+//! - OpenCore boot image builder (pinned OpenCorePkg release, GPT + FAT32 ESP, `config.plist`)
 
 pub mod agent;
 pub mod apple_bundle;
 pub mod apple_recovery;
 pub mod audio;
 pub mod clipboard;
+pub mod efi_image;
 pub mod linux_launchers;
 pub mod opencore;
 pub mod path_bridge;
@@ -28,7 +29,9 @@ pub use apple_recovery::{
 };
 pub use audio::{AudioBridgeStats, AudioRingBridge};
 pub use clipboard::ClipboardBridge;
-pub use opencore::generate_opencore_config_plist;
+pub use opencore::{
+    MachineIdentity, OpenCoreImageStatus, ensure_opencore_image, generate_opencore_config_plist,
+};
 pub use path_bridge::PathTranslator;
 pub use shortcuts::{ShortcutSyncReport, sync_app_shortcuts};
 

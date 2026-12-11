@@ -15,6 +15,7 @@
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-lightgrey.svg)](#license)
 
 <p>
+<a href="https://christophervr.github.io/wsm-rs/"><b>Documentation</b></a> ·
 <a href="#quick-start"><b>Install</b></a> ·
 <a href="#see-it-in-action"><b>Demos</b></a> ·
 <a href="#project-status"><b>Status</b></a> ·
@@ -30,7 +31,7 @@
 > **Active Early Development:** Orchard (`wsm-rs`) is still in active development and should be considered experimental. You may encounter bugs, missing features, or compatibility issues across different Windows, Linux, and macOS versions.
 
 > [!IMPORTANT]
-> **Not affiliated with Apple.** Orchard does not include macOS. `wsm setup --download` fetches macOS directly from Apple's public recovery servers on your behalf. Apple's macOS license agreement only permits running macOS on Apple-branded hardware; you are responsible for complying with the license terms that apply to you. Apple, macOS, Safari, Xcode, Metal, and Finder are trademarks of Apple Inc.
+> **Not affiliated with Apple.** Orchard does not include macOS. `wsm install-os` fetches macOS directly from Apple's public recovery servers on your behalf. Apple's macOS license agreement only permits running macOS on Apple-branded hardware; you are responsible for complying with the license terms that apply to you. Apple, macOS, Safari, Xcode, Metal, and Finder are trademarks of Apple Inc.
 
 ---
 
@@ -58,6 +59,18 @@ Inspired by WSL/WSLg and [mxhm11cr/WSM](https://github.com/mxhm11cr/WSM), **Orch
 ## See It in Action
 
 Recorded on Windows 11 with the macOS 15 VM running under WHPX. The previews play at 1.5x speed; click one for the full-length video.
+
+### macOS apps in the Start Menu, as their own Windows windows
+
+`wsm apps --sync-shortcuts` adds every macOS app to the Start Menu with its real icon. Opening one shows just that app as a normal Windows window (no macOS desktop around it) that moves, stacks and Alt+Tabs like any other; `wsm run` does the same from the command line.
+
+[![Start Menu shortcuts and app windows](docs/media/start-menu-shortcuts.gif)](docs/media/start-menu-shortcuts.mp4)
+
+### Drag and drop between Windows and macOS
+
+Drop a file from Explorer onto a macOS app and it opens there; drag a file out of Finder and it lands in Explorer.
+
+[![Drag and drop](docs/media/drag-and-drop.gif)](docs/media/drag-and-drop.mp4)
 
 ### WSL-style CLI
 
@@ -110,7 +123,8 @@ What works today, and what does not yet, so you know what to expect:
 
 | Area | Windows host | Linux host |
 |---|---|---|
-| Background macOS VM (QEMU + WHPX / KVM), start / stop / pause / resume | Working | Working |
+| Background macOS VM, start / stop / pause / resume | Working: QEMU in WSL 2 with KVM, or the `reims-vgpu` runtime on WHPX. Stock QEMU on WHPX does not boot macOS | Working (QEMU + KVM) |
+| Fresh install (`wsm install-os`): recovery download, disk, OpenCore boot image built from the official OpenCorePkg release | Working (macOS 15 verified booting from the generated image) | Working |
 | Seamless per-app macOS windows (`wsm run`, `wsm safari`) | Working (Win32 + DirectComposition, rounded corners) | Working (Wayland and X11 via winit). Rounded corners on Wayland, and on X11 when a compositing manager runs; menus and context menus are their own surfaces and can extend past the window at any output scale (Wayland: integer scales via buffer scale, fractional scales via `wp_viewporter`; compositors without those protocols clip them to the window); dropping files in and dragging files out of macOS work on Wayland and X11 (X11 drag-out offers `text/uri-list` over XDND; no drag preview image on either) |
 | Full desktop viewer (`wsm view`) | Working | Working |
 | Inline macOS shell (`wsm shell`, plain `wsm`) | Working (raw mode, resize, Ctrl+C) | Working (raw mode, resize, Ctrl+C) |
@@ -136,10 +150,14 @@ What works today, and what does not yet, so you know what to expect:
 
 ### Windows Requirements
 - **OS**: 64-bit Windows 10 (21H2 or newer) or Windows 11
-- **Virtualization**: Intel VT-x / AMD-V enabled in BIOS + **Windows Hypervisor Platform (WHPX)** enabled
+- **Virtualization**: Intel VT-x / AMD-V enabled in BIOS
 - **Memory**: 8 GB RAM minimum (16 GB+ recommended for Xcode / multi-app workflows)
 - **Graphics**: Vulkan-capable GPU with current drivers (`vulkan-1.dll`)
-- **Runtime**: QEMU x86_64 (included by the installer and in `orchard-windows-x64.zip`, or `reims-vgpu` for Metal 3 GPU acceleration)
+- **macOS runtime**, one of:
+  - **WSL 2 with QEMU and KVM** (free): `wsl --install`, then `sudo apt install qemu-system-x86` inside WSL. Orchard runs QEMU in the default WSL distribution.
+  - the third-party **`reims-vgpu`** runtime (its own QEMU on Windows Hypervisor Platform, with Metal 3 GPU acceleration), installed separately.
+  - Stock QEMU on Windows Hypervisor Platform does not boot macOS, so it is not an option on its own.
+- **QEMU for Windows** (installed by the installer with `winget`): still needed for `qemu-img` and the UEFI firmware. Orchard does not include QEMU.
 
 ### Linux Requirements
 - **OS**: 64-bit Linux kernel with **KVM** (`/dev/kvm`) and optional `vhost-vsock` (`/dev/vhost-vsock`)
@@ -161,11 +179,20 @@ What works today, and what does not yet, so you know what to expect:
 irm https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.ps1 | iex
 ```
 
-Installs `wsm`, `wsmd`, QEMU and the UEFI firmware into `%LOCALAPPDATA%\wsm-rs\bin` and adds that folder to your user `PATH`. If you already have QEMU and want only `wsm` and `wsmd`, add `-NoQemu`:
+Installs `wsm` and `wsmd` into `%LOCALAPPDATA%\wsm-rs\bin` and adds that folder to your user `PATH`. If QEMU is not installed yet, it installs the official [QEMU for Windows](https://qemu.weilnetz.de/w64/) build with `winget` (Windows asks for permission once); its UEFI firmware comes with it. Orchard itself does not include QEMU. To skip the QEMU step, add `-NoQemu`:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.ps1))) -NoQemu
 ```
+
+macOS itself runs through QEMU inside WSL 2 with KVM, or through the optional `reims-vgpu` runtime. Stock QEMU on Windows Hypervisor Platform does not boot macOS. Without `reims-vgpu`, set up WSL 2 once:
+
+```powershell
+wsl --install
+wsl -e sudo apt install qemu-system-x86
+```
+
+Orchard enables `kvm.ignore_msrs` and `/dev/kvm` access in WSL itself. The installer prints this guidance when neither runtime is present.
 
 #### Linux (Bash)
 
@@ -188,8 +215,7 @@ Every [release](https://github.com/ChristopherVR/wsm-rs/releases/latest) has one
 
 | File | Contents |
 |---|---|
-| `orchard-windows-x64.zip` | Windows, everything included: `wsm.exe`, `wsmd.exe`, QEMU and UEFI firmware. Unzip anywhere and run `wsm.exe`. |
-| `orchard-windows-x64-no-qemu.zip` | Windows, `wsm.exe` and `wsmd.exe` only |
+| `orchard-windows-x64.zip` | Windows x64: `wsm.exe` and `wsmd.exe`. Needs [QEMU for Windows](https://qemu.weilnetz.de/w64/) installed to its default folder (`winget install SoftwareFreedomConservancy.QEMU`). |
 | `orchard-linux-x64.tar.gz` | Linux x86_64, `wsm` and `wsmd` |
 
 #### Install from Source with Cargo (Windows or Linux)
@@ -225,11 +251,14 @@ Verifies Windows Hypervisor Platform (`WHPX`) or Linux `KVM`, Vulkan GPU loader 
 
 macOS only boots when the virtual SMC returns Apple's 64-character SMC key. Orchard does not ship it: read it once from a Mac you own and save it in `apple-smc-key.txt` next to `wsm.toml` (or set `WSM_APPLE_SMC_KEY`). [docs/apple-smc-key.md](docs/apple-smc-key.md) shows where to find it and where to put it; `wsm doctor` confirms it is right.
 
-Orchard includes a built-in pure-Rust Apple Recovery downloader (`osrecovery.apple.com`) and OpenCore/OVMF configurator:
+Orchard includes a built-in Apple Recovery downloader (`osrecovery.apple.com`). The OpenCore boot loader is downloaded from the official [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) release and its boot image is built on your machine:
 
 ```bash
-# Download official macOS Sequoia recovery and configure the VM automatically
-wsm setup --macos sequoia --download
+# Download macOS Tahoe from Apple, create the virtual disk, build the OpenCore boot image and install
+wsm install-os
+
+# Or pick a release and disk size
+wsm install-os --macos sequoia --disk-gb 120
 
 # Optional: configure hands-free automatic login so macOS boots straight to ready
 wsm autologin --user <your-macos-user> --password <your-password>
@@ -385,7 +414,8 @@ Supported tool groups:
 
 ```text
 wsm doctor                                       Diagnose WHPX/KVM, Vulkan, reims-vgpu Metal 3, and QEMU readiness
-wsm setup [--macos sequoia|sonoma|ventura|tahoe] One-step managed runtime setup & Apple Recovery download
+wsm install-os [--macos tahoe|sequoia|...]       First install: download macOS from Apple, create the disk, build OpenCore, boot the installer
+wsm setup [--download] [--rebuild-opencore]      Write wsm.toml, download the recovery image only, or rebuild the OpenCore image
 wsm start | stop | pause | resume                Manage the background macOS runtime via wsmd
 wsm status [--json]                              VM state, resources, agent and integration settings (`wsm --status`)
 wsm list | shutdown | export | import            WSL-style instance management (`-l -v`, `--shutdown`, `--export`, `--import`)
@@ -428,7 +458,7 @@ docker compose up --build
 ```
 
 - **Linux hosts & CI runners**: Passes `/dev/kvm`, `/dev/dri` (Vulkan GPU), and `/tmp/.X11-unix` / Wayland sockets into the container via [docker-compose.yml](docker-compose.yml).
-- **Windows hosts**: Use native `wsm.exe` / `wsmd.exe` with WHPX for the lowest-latency Win32/DWM seamless desktop experience.
+- **Windows hosts**: Use native `wsm.exe` / `wsmd.exe` for the lowest-latency Win32/DWM seamless desktop experience (macOS runs in WSL 2 QEMU with KVM, or on `reims-vgpu`).
 
 ---
 
@@ -490,7 +520,7 @@ Real `.dmg` files are inspected on the host; app launches and frames run on the 
 ## Releases and CI
 
 - **CI ([.github/workflows/ci.yml](.github/workflows/ci.yml))** runs on every push and pull request, on `windows-latest` and `ubuntu-latest`: style checks, `cargo test --workspace`, `cargo clippy --workspace --all-targets` (`-D clippy::correctness`), release builds, `wsm doctor` and `wsm gpu bench`.
-- **Release ([.github/workflows/release.yml](.github/workflows/release.yml))** runs when a `v*` tag is pushed. It builds the downloads listed under [Manual download](#manual-download), `install.ps1` / `install.sh`, `SHA256SUMS.txt`, the QEMU source for the Windows zip, and the GHCR Docker image. The release notes come from this version's section in [CHANGELOG.md](CHANGELOG.md) followed by the install guide in [.github/release-notes.md](.github/release-notes.md).
+- **Release ([.github/workflows/release.yml](.github/workflows/release.yml))** runs when a `v*` tag is pushed. It builds the downloads listed under [Manual download](#manual-download), `install.ps1` / `install.sh`, `SHA256SUMS.txt`, and the GHCR Docker image. The release notes come from this version's section in [CHANGELOG.md](CHANGELOG.md) followed by the install guide in [.github/release-notes.md](.github/release-notes.md).
 
 To publish a release, add a section for the version to `CHANGELOG.md`, bump `version` in `Cargo.toml`, then:
 
@@ -505,4 +535,4 @@ git push origin v0.1.2
 
 Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
-Orchard is inspired by [mxhm11cr/WSM](https://github.com/mxhm11cr/WSM) (Apache-2.0). The all-in-one release bundles redistribute QEMU (GPL-2.0) and OVMF / EDK2 (BSD-2-Clause-Patent); their license texts ship inside each bundle under `runtime/licenses/`. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Orchard is inspired by [mxhm11cr/WSM](https://github.com/mxhm11cr/WSM) (Apache-2.0). Release downloads contain only Orchard's own code. QEMU, the UEFI firmware and OpenCore are installed from their publishers (your distribution, the QEMU for Windows build, and the OpenCorePkg release) and are not redistributed by Orchard. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

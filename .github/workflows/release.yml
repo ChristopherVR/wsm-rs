@@ -29,14 +29,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Install QEMU x86_64 for bundling
-        shell: pwsh
-        # Pinned to a build of an official QEMU release (2026.8.11 = QEMU 11.1.0): the newest
-        # Chocolatey packages are development snapshots whose exact source is not published,
-        # and every release must ship the corresponding QEMU source (GPL-2.0).
-        run: choco install qemu --version 2026.8.11 --no-progress -y
-
-      - name: Build all-in-one Windows release bundle
+      # Orchard does not redistribute QEMU: the installer installs the official QEMU for
+      # Windows build with winget. The archive holds only Orchard's own binaries.
+      - name: Build Windows release archive
         shell: pwsh
         timeout-minutes: 40
         run: .\scripts\build-bundle.ps1
@@ -47,16 +42,6 @@ jobs:
         shell: pwsh
         run: Copy-Item scripts/install.ps1 dist/install.ps1
 
-      # GPL-2.0 3(a): ship the QEMU source matching the bundled binaries.
-      - name: Fetch corresponding QEMU source
-        shell: pwsh
-        run: |
-          $line = Get-Content dist/orchard-windows-x64/runtime/licenses/QEMU-VERSION.txt -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($line -notmatch 'version (\d+)\.(\d+)\.(\d+)') { throw "cannot parse QEMU version from: $line" }
-          $ver = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
-          if ([int]$Matches[3] -ge 90) { throw "bundled QEMU $ver is a development snapshot with no published source; pin a release build" }
-          Invoke-WebRequest "https://download.qemu.org/qemu-$ver.tar.xz" -OutFile dist/source-qemu-for-windows.tar.xz
-
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -64,9 +49,7 @@ jobs:
           if-no-files-found: error
           path: |
             dist/orchard-windows-x64.zip
-            dist/orchard-windows-x64-no-qemu.zip
             dist/install.ps1
-            dist/source-qemu-for-windows.tar.xz
 
   build-linux-bundle:
     name: Build Linux release

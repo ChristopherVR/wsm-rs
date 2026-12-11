@@ -4,8 +4,10 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-/// Top-level WSM-RS configuration persisted as `wsm.toml`.
+/// Top-level WSM-RS configuration persisted as `wsm.toml`. A section left out of the file
+/// (including `[[shared_folders]]`) takes its default value.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WsmConfig {
     pub vm: VmConfig,
     pub gpu: GpuConfig,
@@ -277,10 +279,30 @@ impl DaemonConfig {
     }
 }
 
-/// OVMF firmware installed by the Linux distribution, as (code, variable-store template).
-/// Debian/Ubuntu `ovmf`, Fedora `edk2-ovmf` and Arch `edk2-ovmf` paths, newest layouts first.
-/// Code and variable store must come from the same pair (4 MB and 2 MB layouts differ).
+/// UEFI firmware installed with QEMU, as (code, variable-store template).
+/// Windows: the firmware that ships with the official QEMU for Windows build
+/// (`<QEMU dir>\share\edk2-x86_64-code.fd` and `edk2-i386-vars.fd`).
+/// Linux: Debian/Ubuntu `ovmf`, Fedora `edk2-ovmf` and Arch `edk2-ovmf` paths, newest layouts
+/// first. Code and variable store must come from the same pair (4 MB and 2 MB layouts differ).
 pub fn system_ovmf() -> Option<(PathBuf, PathBuf)> {
+    if cfg!(target_os = "windows") {
+        let mut qemu_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            qemu_dirs.push(PathBuf::from(pf).join("qemu"));
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            qemu_dirs.extend(
+                std::env::split_paths(&path).filter(|d| d.join("qemu-system-x86_64.exe").is_file()),
+            );
+        }
+        return qemu_dirs
+            .into_iter()
+            .map(|d| {
+                let share = d.join("share");
+                (share.join("edk2-x86_64-code.fd"), share.join("edk2-i386-vars.fd"))
+            })
+            .find(|(c, v)| c.is_file() && v.is_file());
+    }
     if !cfg!(target_os = "linux") {
         return None;
     }
@@ -290,6 +312,9 @@ pub fn system_ovmf() -> Option<(PathBuf, PathBuf)> {
         ("/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"),
         ("/usr/share/edk2/x64/OVMF_CODE.4m.fd", "/usr/share/edk2/x64/OVMF_VARS.4m.fd"),
         ("/usr/share/edk2-ovmf/x64/OVMF_CODE.fd", "/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"),
+        // openSUSE `qemu-ovmf-x86_64`
+        ("/usr/share/qemu/ovmf-x86_64-4m-code.bin", "/usr/share/qemu/ovmf-x86_64-4m-vars.bin"),
+        ("/usr/share/qemu/ovmf-x86_64-code.bin", "/usr/share/qemu/ovmf-x86_64-vars.bin"),
     ];
     PAIRS
         .iter()
@@ -297,9 +322,9 @@ pub fn system_ovmf() -> Option<(PathBuf, PathBuf)> {
         .find(|(c, v)| c.is_file() && v.is_file())
 }
 
-/// Make sure the VM's writable UEFI variable store exists. When `ovmf_code` is the
-/// distribution's firmware (Linux), the store is a private copy of the matching template,
-/// since the system file is read-only.
+/// Make sure the VM's writable UEFI variable store exists. When `ovmf_code` is the firmware
+/// installed with QEMU (see [`system_ovmf`]), the store is a private copy of the matching
+/// template: the installed file is shared and may be read-only.
 pub fn ensure_ovmf_vars(vm: &VmConfig) -> std::io::Result<()> {
     if vm.ovmf_vars.is_file() {
         return Ok(());
@@ -398,8 +423,9 @@ impl Default for WsmConfig {
                     if bundled.is_file() {
                         return bundled;
                     }
-                    // Linux: the distribution's OVMF package (its variable store is copied into
-                    // `ovmf_vars` on first start by `ensure_ovmf_vars`).
+                    // The firmware installed with QEMU (official Windows build or the Linux
+                    // distribution's OVMF); its variable store is copied into `ovmf_vars` on
+                    // first start by `ensure_ovmf_vars`.
                     system_ovmf().map(|(code, _)| code).unwrap_or(bundled)
                 }),
                 ovmf_vars: reims_ovmf_vars.unwrap_or_else(|| fw_dir.join("OVMF_VARS.fd")),
@@ -494,6 +520,15 @@ pub fn default_data_dir() -> PathBuf {
 #[cfg(test)]
 mod interop_default_tests {
     use super::*;
+
+    #[test]
+    fn sections_left_out_take_defaults() {
+        let full = toml::to_string(&WsmConfig::default()).unwrap();
+        // Keep only the `[vm]` table.
+        let vm_only = full.split("\n[").next().unwrap();
+        let cfg: WsmConfig = toml::from_str(vm_only).unwrap();
+        assert_eq!(cfg.daemon.control_addr, WsmConfig::default().daemon.control_addr);
+    }
 
     #[test]
     fn interop_is_on_by_default_and_can_be_turned_off() {

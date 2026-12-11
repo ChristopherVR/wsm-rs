@@ -139,7 +139,7 @@ pub fn cmd_resources(
     println!("  Memory:             {} MB", config.vm.memory_mb);
     println!("  Display Resolution: {}", config.vm.display_resolution);
     println!("  UI Scale:           {}", config.compositor.ui_scale);
-    println!("Restart the macOS runtime (`wsm stop && wsm start`) to apply VM hardware changes.");
+    println!("Run `wsm --shutdown` to apply the changes; the next command starts macOS with them.");
     Ok(())
 }
 
@@ -972,7 +972,7 @@ pub fn cmd_agent_install(config: &WsmConfig) -> Result<()> {
     let agent = AgentClient::new(addr);
     if !agent.ping() {
         bail!(
-            "orchard-agent is not reachable at {addr}. For a first install, see README \"Installing orchard-agent\"."
+            "orchard-agent is not reachable at {addr}. For a first install, run `wsm agent bootstrap` (see https://christophervr.github.io/wsm-rs/install/install/)."
         );
     }
     let before = agent.version().ok();

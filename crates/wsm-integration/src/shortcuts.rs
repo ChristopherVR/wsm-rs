@@ -111,7 +111,7 @@ fn default_shortcuts_dir() -> PathBuf {
                 .join("Windows")
                 .join("Start Menu")
                 .join("Programs")
-                .join("WSM macOS Apps");
+                .join("Orchard macOS Apps");
         }
     } else if let Some(base) = directories::BaseDirs::new() {
         return base.data_local_dir().join("applications");
