@@ -9,7 +9,7 @@ has_children: true
 Installing Orchard has two parts:
 
 1. **Install the host tools.** `wsm` (the command line) and `wsmd` (the background daemon) go onto your Windows or Linux machine. One command does this on either host. Orchard does not include QEMU: the Windows installer installs the official QEMU for Windows build, and on Linux you use your distribution's packages. On Windows, macOS runs in QEMU inside WSL 2 with KVM, or in the optional `reims-vgpu` runtime.
-2. **Set up macOS.** Orchard does not include macOS. You supply the Apple SMC key from a Mac you own, then `wsm install-os` downloads macOS recovery from Apple, creates the virtual disk, builds the OpenCore boot image and starts the installer.
+2. **Set up macOS.** Orchard does not include macOS. You supply the Apple SMC key (from an Intel Mac, or from public sources if you have no Mac), then `wsm install-os` downloads macOS recovery from Apple, creates the virtual disk, builds the OpenCore boot image and starts the installer.
 
 | Page | What it covers |
 |---|---|

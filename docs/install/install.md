@@ -18,7 +18,7 @@ This page takes you from a clean Windows or Linux machine to a macOS app open on
 - 8 GB of RAM at minimum. 16 GB or more is recommended, especially for Xcode or several apps at once. Orchard gives macOS 8192 MiB by default.
 - A Vulkan-capable GPU with current drivers.
 - Free disk space for the macOS disk image. `wsm install-os` creates an 80 GiB sparse disk by default (minimum 64 GiB), which only takes host space as macOS fills it.
-- **The Apple SMC key, read from a Mac you own.** Orchard does not include it and macOS will not boot without it. See [The Apple SMC key](../apple-smc-key.md).
+- **The Apple SMC key**, from an Intel Mac or, without a Mac, from the public sources the key page lists. Orchard does not include it and macOS will not boot without it. See [The Apple SMC key](../apple-smc-key.md).
 
 ### Windows
 
@@ -114,6 +114,8 @@ wsm --version
 
 ## Step 2: Check that your machine is ready
 
+[![wsm doctor checking a Windows host](../media/doctor.gif)](../media/doctor.mp4)
+
 ```text
 wsm doctor
 ```
@@ -122,7 +124,7 @@ wsm doctor
 
 ## Step 3: Save the Apple SMC key
 
-Read the 64-character key from a Mac you own and save it on one line in `apple-smc-key.txt` next to `wsm.toml`:
+Get the 64-character key (see [The Apple SMC key](../apple-smc-key.md), including [No Mac?](../apple-smc-key.md#no-mac)) and save it on one line in `apple-smc-key.txt` next to `wsm.toml`:
 
 | Host | File |
 |---|---|

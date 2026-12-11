@@ -57,6 +57,8 @@ wsm brew install node
 
 ## Terminals
 
+[![A macOS shell in a Windows terminal](../media/macos-shell.gif)](../media/macos-shell.mp4)
+
 | You want | Run |
 |---|---|
 | A macOS zsh shell inside your current Windows or Linux terminal | `wsm` or `wsm shell` |

@@ -96,6 +96,12 @@ The source stays on Windows; macOS compiles it and the app opens as a native win
 
 [![Install a dmg](docs/media/install-dmg.gif)](docs/media/install-dmg.mp4)
 
+### Test a Windows dev server in real Safari with WebDriver
+
+`wsm safari http://localhost:3000 --webdriver` opens your local site in Safari and exposes `safaridriver` at `http://127.0.0.1:4444`, so Selenium or WebdriverIO tests run from Windows.
+
+[![Safari WebDriver](docs/media/safari-webdriver.gif)](docs/media/safari-webdriver.mp4)
+
 ### Let an AI agent drive real Safari
 
 `wsm mcp` is an MCP server with the playwright-mcp tool set, backed by Safari in macOS ([example](examples/mcp-safari)).
@@ -146,7 +152,7 @@ What works today, and what does not yet, so you know what to expect:
 ## Requirements
 
 ### Both Hosts
-- **Apple SMC key** from a Mac you own, saved locally (see [docs/apple-smc-key.md](docs/apple-smc-key.md))
+- **Apple SMC key**, saved locally (read from any Intel Mac, or see the guide for other sources) (see [docs/apple-smc-key.md](docs/apple-smc-key.md))
 
 ### Windows Requirements
 - **OS**: 64-bit Windows 10 (21H2 or newer) or Windows 11
@@ -249,7 +255,7 @@ Verifies Windows Hypervisor Platform (`WHPX`) or Linux `KVM`, Vulkan GPU loader 
 
 ### 3. Set Up macOS (One-Step Managed Setup)
 
-macOS only boots when the virtual SMC returns Apple's 64-character SMC key. Orchard does not ship it: read it once from a Mac you own and save it in `apple-smc-key.txt` next to `wsm.toml` (or set `WSM_APPLE_SMC_KEY`). [docs/apple-smc-key.md](docs/apple-smc-key.md) shows where to find it and where to put it; `wsm doctor` confirms it is right.
+macOS only boots when the virtual SMC returns Apple's 64-character SMC key. Orchard does not ship it: get it once (from any Intel Mac, or from the public sources the guide lists if you have no Mac) and save it in `apple-smc-key.txt` next to `wsm.toml` (or set `WSM_APPLE_SMC_KEY`). [docs/apple-smc-key.md](docs/apple-smc-key.md) shows where to find it and where to put it; `wsm doctor` confirms it is right.
 
 Orchard includes a built-in Apple Recovery downloader (`osrecovery.apple.com`). The OpenCore boot loader is downloaded from the official [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) release and its boot image is built on your machine:
 

@@ -28,8 +28,6 @@ footer_content: >-
   Orchard is an independent open source project. It is not affiliated with, endorsed by or
   sponsored by Apple Inc. or Microsoft Corporation. macOS, Safari, Xcode and Finder are
   trademarks of Apple Inc.; Windows and WSL are trademarks of Microsoft Corporation.
-exclude:
-  - media/*.mp4
 callouts:
   note:
     title: Note

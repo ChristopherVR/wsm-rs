@@ -8,7 +8,7 @@ nav_order: 5
 
 macOS checks, while it boots, that the computer's System Management Controller (SMC) returns a 64-character key. Real Macs store it in two SMC keys, `OSK0` and `OSK1` (32 characters each). QEMU's virtual SMC (`isa-applesmc`) has to return the same text, or macOS stops early in boot.
 
-The key is Apple's text, so **Orchard does not include it**. You supply it once, read from a Mac you own. `wsm` keeps it on your machine only: it is never committed, uploaded, or printed (`wsm vm-cmd` shows `osk=<apple-smc-key>`).
+The key is Apple's text, so **Orchard does not include it**. You supply it once: read it from an Intel Mac, or, if you have no Mac, from the public sources under [No Mac?](#no-mac). `wsm` keeps it on your machine only: it is never committed, uploaded, or printed (`wsm vm-cmd` shows `osk=<apple-smc-key>`).
 
 ## Where to put it
 
@@ -50,6 +50,18 @@ The steps below are for Intel-based Macs, whose SMC exposes `OSK0` and `OSK1`.
    Copy that file to the path in the table above on your Windows or Linux host, then run `wsm doctor`.
 
 If your SMC tool prints the value differently, paste whatever form it gives as long as it is the 64 characters or their 128 hex digits.
+
+## No Mac?
+
+The key is not unique to your computer: every Intel Mac returns the same 64 characters. So it does not have to come from a Mac you own, and you have a few options:
+
+- **Borrow an Intel Mac for five minutes.** A friend's, a colleague's, or a work machine. Run the steps above on it and copy `apple-smc-key.txt` to your host. The key reveals nothing about that Mac or its owner.
+- **Read it from public write-ups.** The key has been public since 2006. Amit Singh, author of *Mac OS X Internals*, explained how macOS checks it and published a small program that reads it, in his article "TPM DRM In Mac OS X: A Myth" on osxbook.com. The text is the English sentence those write-ups describe.
+- **Take it from an open-source macOS VM project you already use.** Projects that boot macOS in QEMU, such as [OSX-KVM](https://github.com/kholia/OSX-KVM), [Docker-OSX](https://github.com/sickcodes/Docker-OSX) and [quickemu](https://github.com/quickemu-project/quickemu), pass it to QEMU as `-device isa-applesmc,osk="..."`. Look for `osk=` in their boot scripts and copy only the text between the quotes.
+
+Whichever way you get it, paste it into `apple-smc-key.txt` and run `wsm doctor`. It must say `READY`; `INVALID` means the text is not the real key (a missing character, an extra quote or a line break are the usual causes). Because `wsm` compares a checksum, you cannot boot with a wrong or modified key by mistake.
+
+Orchard does not ship or link to a copy of the key itself, so that the project does not redistribute Apple's text. Getting it from any of the sources above is your decision; see [Licensing](#licensing).
 
 ## Licensing
 

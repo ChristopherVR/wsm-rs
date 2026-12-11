@@ -33,7 +33,7 @@ To install this exact release instead of the latest one, pass the version:
 ## Set up macOS
 
 1. Check that your machine is ready: `wsm doctor`
-2. Save the Apple SMC key from a Mac you own. Orchard does not include it, and macOS will not boot without it. [Where to find it and where to put it](https://github.com/ChristopherVR/wsm-rs/blob/main/docs/apple-smc-key.md).
+2. Save the Apple SMC key (from any Intel Mac, or from the public sources the guide lists if you have no Mac). Orchard does not include it, and macOS will not boot without it. [Where to find it and where to put it](https://github.com/ChristopherVR/wsm-rs/blob/main/docs/apple-smc-key.md).
 3. Download macOS from Apple and install it: `wsm install-os` (add `--macos sequoia` for another release). This also builds the OpenCore boot image from the official OpenCorePkg release.
 4. Open a macOS app on your desktop: `wsm run safari`
 

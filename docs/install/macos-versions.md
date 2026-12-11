@@ -51,7 +51,7 @@ Use Software Update inside macOS as usual. `wsm upgrade-macos` lists the full ma
 
 While macOS boots, it checks that the Mac's System Management Controller (SMC) returns a specific 64-character key. Real Macs hold it in two SMC keys, `OSK0` and `OSK1`. QEMU's virtual SMC has to return the same text, or macOS stops early in boot.
 
-The key is Apple's text, so **Orchard does not include it, and this documentation does not either.** You read it once from a Mac you own and store it locally:
+The key is Apple's text, so **Orchard does not include it, and this documentation does not either.** You get it once (from an Intel Mac, or from public sources if you have no Mac; see [No Mac?](../apple-smc-key.md#no-mac)) and store it locally:
 
 | Host | File |
 |---|---|

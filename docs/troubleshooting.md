@@ -11,6 +11,8 @@ Start with the two built-in checks, then find your symptom below. Orchard is in 
 
 ### `wsm doctor`
 
+![wsm doctor output on a working Windows host](media/doctor.png)
+
 ```bash
 wsm doctor
 ```

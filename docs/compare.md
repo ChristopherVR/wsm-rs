@@ -9,6 +9,8 @@ Orchard is modeled on WSL: `wsm` accepts the same command shapes as `wsl`, an Or
 
 ## Command mapping
 
+[![WSL-style commands in Orchard](media/wsl-style-cli.gif)](media/wsl-style-cli.mp4)
+
 `wsm` rewrites WSL-style arguments into its own subcommands, so either form works. The right-hand column shows the subcommand each form runs.
 
 | WSL | Orchard | Runs | Notes |
