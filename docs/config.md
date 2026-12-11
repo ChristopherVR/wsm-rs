@@ -59,6 +59,8 @@ The exceptions are settings the `wsm` command reads itself each time it runs: `[
 
 ## Change resources with `wsm resources`
 
+![wsm resources](media/resources.png)
+
 `wsm resources` shows or changes the most common settings without editing the file:
 
 ```bash

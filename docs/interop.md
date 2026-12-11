@@ -74,6 +74,8 @@ The translation is the same one `wsm path` uses; see [Working across file system
 
 ### Interactive shell
 
+[![An interactive macOS shell in a Windows terminal](media/macos-shell.gif)](media/macos-shell.mp4)
+
 Plain `wsm` (or `wsm shell`) opens an interactive zsh inside macOS in your current terminal, with a real PTY: full-screen tools work, Ctrl+C interrupts the running command, and the terminal size follows the window. Press Ctrl+C twice quickly to leave the shell.
 
 ```bash
@@ -88,6 +90,8 @@ wsm shell --gui           # open Terminal.app as a seamless window instead
 Every command above starts or resumes the VM if needed and waits for `orchard-agent` to answer. While a command or shell is running, `wsm` sends a heartbeat to `wsmd` every 15 seconds so idle auto-pause never freezes it. If macOS is waiting at the login screen, sign in with `wsm login`.
 
 ## Run host programs from macOS
+
+[![Run macOS commands from Windows and Windows programs from macOS](media/interop.gif)](media/interop.mp4)
 
 Inside macOS, `wsmhost` runs a program on the Windows or Linux host and relays its output and exit code. It is installed with `orchard-agent` into `~/.orchard/bin`, which is added to `PATH` in `~/.zshenv`.
 

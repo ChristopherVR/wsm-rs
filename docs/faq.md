@@ -103,7 +103,7 @@ From Apple. `wsm install-os` downloads macOS from Apple's recovery servers, veri
 
 ### Why do I need an Apple SMC key?
 
-While it boots, macOS checks that the computer's System Management Controller returns a 64-character key. QEMU's virtual SMC has to return the same text, or macOS stops early in boot. The key is Apple's text, so Orchard does not include it. You read it once from a Mac you own and save it in `apple-smc-key.txt` next to `wsm.toml` (or set `WSM_APPLE_SMC_KEY`). `wsm doctor` reports whether it is `READY`, `MISSING` or `INVALID`. See [The Apple SMC key](apple-smc-key.md).
+While it boots, macOS checks that the computer's System Management Controller returns a 64-character key. QEMU's virtual SMC has to return the same text, or macOS stops early in boot. The key is Apple's text, so Orchard does not include it. You get it once (from an Intel Mac, or from public sources if you have no Mac; see [No Mac?](apple-smc-key.md#no-mac)) and save it in `apple-smc-key.txt` next to `wsm.toml` (or set `WSM_APPLE_SMC_KEY`). `wsm doctor` reports whether it is `READY`, `MISSING` or `INVALID`. See [The Apple SMC key](apple-smc-key.md).
 
 ### Is running macOS this way allowed?
 

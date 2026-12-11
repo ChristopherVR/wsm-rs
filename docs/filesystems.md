@@ -18,6 +18,8 @@ Unlike WSL, the guest disk is not exposed to the host as a network share. Files 
 
 ## Host drives in macOS
 
+[![Host files in macOS and back, with wsm path](media/host-files.gif)](media/host-files.mp4)
+
 `wsmd` (the host daemon) serves your host drives over a small WebDAV server, and `orchard-agent` inside macOS mounts that share at `/Volumes/Host`. It is the equivalent of WSL's `/mnt/c`.
 
 | Host | Appears in macOS as |
@@ -134,6 +136,8 @@ How the translation works:
 
 ## Copy installers into macOS with `wsm install`
 
+[![Install a dmg from the host](media/install-dmg.gif)](media/install-dmg.mp4)
+
 `wsm install <file>` transfers a package from the host and installs it inside macOS in one step:
 
 ```bash
@@ -146,6 +150,8 @@ wsm install ./tool.pkg --inspect-only   # check the file on the host, do not ins
 Supported formats: `.dmg`, `.pkg`, `.mpkg`, `.zip`, `.xip`, `.tar` (also `.tar.gz`, `.tgz`, `.tar.xz`, `.tar.bz2`) and `.app` bundles. The file is staged in the host data folder under `drops/to-macos`, downloaded by macOS from `wsmd`'s drops server, and the staged copy is deleted afterwards. A host-side `.app` folder is packed with `tar` for the trip. Apps are copied to `/Applications` with the quarantine attribute removed. Installing `.pkg` files runs `sudo -n installer`, so it needs passwordless `sudo` for your macOS user. See [Run macOS GUI apps](gui-apps.md) for more.
 
 ## Drag and drop
+
+[![Drag and drop between the host and macOS](media/drag-and-drop.gif)](media/drag-and-drop.mp4)
 
 Drag and drop works in both directions between host windows and macOS app windows, on Windows and on Linux (Wayland and X11).
 

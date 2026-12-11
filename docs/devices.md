@@ -24,6 +24,8 @@ wsm vm-cmd
 
 ## List devices
 
+![wsm devices list](media/devices.png)
+
 ```bash
 wsm devices list
 ```

@@ -43,7 +43,7 @@ For those releases, the maintainers also make a written offer, valid for at leas
 **Orchard ships no Apple software.**
 
 - **macOS** is downloaded from Apple by you. `wsm install-os` fetches it directly from Apple's public recovery servers on your behalf and verifies it.
-- **The Apple SMC key** that macOS checks while booting is Apple's text, so Orchard does not include it. You read it from a Mac you own and store it on your own machine; `wsm` never commits, uploads or prints it. See [The Apple SMC key](apple-smc-key.md).
+- **The Apple SMC key** that macOS checks while booting is Apple's text, so Orchard does not include it. You get it yourself (from an Intel Mac, or from the public sources listed on the key page) and store it on your own machine; `wsm` never commits, uploads or prints it. See [The Apple SMC key](apple-smc-key.md).
 - **Xcode** is downloaded by you from Apple with your Apple ID; the iOS Simulator runtime is fetched from Apple through Xcode (`wsm ios setup`).
 
 Apple's macOS license agreement only permits running macOS on Apple-branded hardware. Supplying the SMC key from your own Mac does not change that. **You are responsible for complying with the license terms that apply to you**, including Apple's terms for macOS, Xcode and any other Apple software you install.

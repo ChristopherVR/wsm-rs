@@ -18,6 +18,8 @@ The `macOS` instance is listed once its `wsm.toml` or disk exists. See [Advanced
 
 ## List instances
 
+![wsm -l -v, wsm --list --online and wsm --status](media/basic-commands.png)
+
 ```bash
 wsm -l              # same as: wsm list / wsm --list
 wsm -l -v           # name, state, vCPUs, RAM and disk path; * marks the default

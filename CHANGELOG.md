@@ -3,6 +3,16 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+- Screenshots and short recordings on most documentation pages: `wsm doctor`, host files and `wsm path`, interop, localhost forwarding, everyday commands, resources, GPU, devices, disk space, and a Safari WebDriver walkthrough (also in the README).
+- The Apple SMC key page explains how to get the key without a Mac.
+
+### Changed
+- SMC key error messages link to the online guide.
+- Recordings linked from the documentation site now open there instead of returning 404.
+
 ## [0.1.3] - 2026-12-11
 
 ### Added

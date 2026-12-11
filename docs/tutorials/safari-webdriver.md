@@ -44,6 +44,8 @@ safaridriver did not become ready. In macOS enable Safari > Settings > Developer
 
 ## Start WebDriver
 
+[![Open a Windows dev server in Safari and run a Selenium test against it](../media/safari-webdriver.gif)](../media/safari-webdriver.mp4)
+
 ```bash
 wsm safari http://localhost:3000 --webdriver
 ```

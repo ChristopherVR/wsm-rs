@@ -30,14 +30,14 @@ pub enum SmcKeyError {
          macOS needs the 64-character key from a Mac's SMC (keys OSK0 + OSK1) to boot, and \
          Orchard does not ship it.\n\
          Put it on one line in {path}\n\
-         (or set {env}). How to read it from a Mac you own: docs/apple-smc-key.md",
+         (or set {env}). Where to get it, with or without a Mac: https://christophervr.github.io/wsm-rs/apple-smc-key/",
         path = .0.display(),
         env = SMC_KEY_ENV
     )]
     Missing(PathBuf),
     #[error(
         "the Apple SMC key in {source_name} is not the key macOS expects ({reason}). \
-         See docs/apple-smc-key.md"
+         See https://christophervr.github.io/wsm-rs/apple-smc-key/"
     )]
     Invalid { source_name: String, reason: String },
 }
@@ -105,7 +105,7 @@ pub fn validate(candidate: &str, source_name: &str) -> Result<String, SmcKeyErro
 pub fn smc_key_status() -> String {
     match load_apple_smc_key() {
         Ok(_) => "READY".into(),
-        Err(SmcKeyError::Missing(p)) => format!("MISSING (put it in {}; see docs/apple-smc-key.md)", p.display()),
+        Err(SmcKeyError::Missing(p)) => format!("MISSING (put it in {}; see https://christophervr.github.io/wsm-rs/apple-smc-key/)", p.display()),
         Err(e @ SmcKeyError::Invalid { .. }) => format!("INVALID ({e})"),
     }
 }
@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn missing_message_points_to_the_guide() {
         let msg = SmcKeyError::Missing(PathBuf::from("/cfg/apple-smc-key.txt")).to_string();
-        assert!(msg.contains("docs/apple-smc-key.md"));
+        assert!(msg.contains("christophervr.github.io/wsm-rs/apple-smc-key/"));
         assert!(msg.contains(SMC_KEY_ENV));
     }
 }

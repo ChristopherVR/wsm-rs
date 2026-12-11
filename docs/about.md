@@ -13,6 +13,8 @@ The idea is the one WSL brought to Linux: instead of a separate machine in a ful
 
 ## What you can do with Orchard
 
+[![macOS apps as Windows windows, from the Start Menu](media/start-menu-shortcuts.gif)](media/start-menu-shortcuts.mp4)
+
 - **Run macOS apps as native windows.** `wsm run safari` opens just that app in its own window that moves, resizes and Alt+Tabs like any other window. `wsm view` shows the full macOS desktop when you want it.
 - **Use a macOS shell from your terminal.** Plain `wsm` opens zsh inside macOS. `wsm ls -la` runs one macOS command and passes its output and exit code back.
 - **Reach your host files from macOS.** Host drives are mounted in macOS at `/Volumes/Host` (for example `/Volumes/Host/C/...` on Windows), and `wsm path` translates paths in both directions, like `wslpath`. See [Working across file systems](filesystems.md).
@@ -36,7 +38,7 @@ Orchard has four main parts:
 
 When you open a macOS app, the agent tells `wsmd` where that app's windows are, and `wsmd` shows each one as its own host window: Win32 with DirectComposition on Windows, Wayland or X11 on Linux. Keyboard, mouse, clipboard and drag and drop go back into macOS.
 
-The VM runs an Intel (x86_64) Mac. macOS boots only when the virtual System Management Controller (SMC) returns Apple's SMC key, which Orchard does not ship: you read it from a Mac you own. See [The Apple SMC key](apple-smc-key.md).
+The VM runs an Intel (x86_64) Mac. macOS boots only when the virtual System Management Controller (SMC) returns Apple's SMC key, which Orchard does not ship: you get it once, from an Intel Mac or, without a Mac, from public sources. See [The Apple SMC key](apple-smc-key.md).
 
 When nothing is using macOS (no app windows, viewer, shell, running command or WebDriver session), `wsmd` pauses the VM after 300 seconds by default (`idle_pause_secs` in `wsm.toml`) so it stops using host CPU. Any `wsm` command that needs macOS resumes it. Paused memory stays allocated, because macOS has no VirtIO balloon driver; see the [FAQ](faq.md#how-much-memory-does-orchard-use).
 

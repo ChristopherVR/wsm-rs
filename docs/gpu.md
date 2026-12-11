@@ -45,6 +45,8 @@ On Windows, if `reims-vgpu` is not installed, Orchard runs QEMU inside WSL 2 wit
 
 ## Check your setup
 
+![wsm gpu info](media/gpu-info.png)
+
 ```bash
 wsm doctor     # hypervisor, Vulkan loader, reims-vgpu status, QEMU
 wsm gpu info   # Vulkan loader only

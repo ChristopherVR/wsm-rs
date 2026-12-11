@@ -24,6 +24,8 @@ wsm -l -v
 
 ## How big the disk is
 
+![Space inside macOS and the size of the disk image on the host](media/disk-space.png)
+
 `wsm --install` (`wsm install-os`) creates the disk as a sparse `qcow2` file:
 
 ```bash

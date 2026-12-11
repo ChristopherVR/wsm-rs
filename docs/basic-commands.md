@@ -20,6 +20,8 @@ Commands are shown as you type them in PowerShell, Command Prompt or a Linux she
 
 ## Run macOS programs from the host
 
+[![Everyday wsm commands](media/basic-commands.gif)](media/basic-commands.mp4)
+
 ### `wsm` (no arguments)
 
 ```text

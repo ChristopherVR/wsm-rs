@@ -39,6 +39,8 @@ There is no `wsm.toml` switch for this direction. The agent skips it only when i
 
 ## Reach macOS servers from the host
 
+[![Localhost forwarding in both directions](media/localhost-forwarding.gif)](media/localhost-forwarding.mp4)
+
 With `localhost_forwarding` on (the default), `wsmd` checks every 5 seconds which TCP ports are listening inside macOS and forwards each one to the same port on host `127.0.0.1`, through QEMU. Start a server in macOS and open it on the host:
 
 ```bash
