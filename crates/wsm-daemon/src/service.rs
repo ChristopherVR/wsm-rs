@@ -1136,6 +1136,14 @@ mod tests {
     fn port_held_on_a_wildcard_address_is_busy() {
         // A host server on 0.0.0.0 without exclusive use: binding 127.0.0.1 alone can still
         // succeed on Windows, so the probe has to catch the wildcard listener.
+        // On a Windows desktop a wildcard listener raises a Windows Firewall prompt for every
+        // rebuilt test binary, so outside CI it runs only when asked for.
+        if cfg!(windows)
+            && std::env::var_os("CI").is_none()
+            && std::env::var_os("WSM_TEST_WILDCARD").is_none()
+        {
+            return;
+        }
         let server = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
         let port = server.local_addr().unwrap().port();
         assert!(!host_port_free(port));

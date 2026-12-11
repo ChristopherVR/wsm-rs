@@ -16,7 +16,7 @@ into its GitHub release notes.
 
 ### Changed
 - `wsmd` applies these macOS settings once per macOS session, and `wsm agent install` and `wsm trim` apply them right away.
-- `orchard-agent` 2.1.0 (still protocol 2): `ping` and `version` report when the agent started, and its long-running loops release memory on every pass.
+- `orchard-agent` 2.1.3 (still protocol 2): `ping` and `version` report when the agent started, and its long-running loops release memory on every pass.
 - `wsm install-os`, `wsm setup` and `wsm upgrade-macos` still refuse macOS 27 and later, but now say that it cannot be installed directly and point to `wsm macos27`.
 - The xHCI controller has 8 USB 2 and 8 USB 3 ports (was 4 and 4 without `reims-vgpu`, 7 and 7 with it), so a phone fits next to keyboard, tablet, Bluetooth and webcam.
 - USB devices on the QEMU command line get a stable id (`usb-05ac-12a8`) so they can be detached while macOS runs; duplicate and invalid IDs in `wsm.toml` are left out instead of stopping QEMU.
@@ -25,6 +25,8 @@ into its GitHub release notes.
 - With `reims-vgpu`, the VNC display follows `[daemon] vnc_addr` instead of always using port 5900.
 
 ### Fixed
+- `wsm run <App> <file or folder>` opens the file or folder in that app. A folder used to open in Finder instead.
+- `wsm run <App> <file or folder>` shows the window the app opened for that file or folder. If the app brings an existing window forward instead, that window is shown. When the app was already running, Orchard used to show the app's largest window instead (for example VS Code's Welcome page).
 - Host drives (WebDAV): MOVE and COPY with `Overwrite: T` no longer delete the existing destination first. It is renamed aside, the new item is moved or copied into place, and only then is the old one deleted; if the rename fails (a file open in another Windows program, access denied) or a copy fails part way (disk full), the old item is put back.
 - Host drives: COPY and moves between drives copy into a temporary name first, so a failed copy never leaves a partial file or folder under the destination name.
 - Host drives: saving a file from macOS (PUT) writes the new content to a temporary file next to it and replaces the original only once the upload is complete. An interrupted save keeps the original. On Windows the replace uses `ReplaceFileW`, which keeps the file's attributes, ACL and creation time; a file another program holds open is updated in place once the upload is complete.

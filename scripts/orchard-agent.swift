@@ -25,7 +25,7 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--pty-exec" 
 // `ORCHARD_AGENT_PORT` overrides the listen port (used for side-by-side testing) and
 // `ORCHARD_AGENT_NO_PORT_MIRROR=1` disables host localhost port mirroring.
 
-let agentVersion = "2.1.0"
+let agentVersion = "2.1.3"
 let agentProtocol = 2
 let defaultAgentPort: UInt16 = 47901
 /// When this agent process started (Unix seconds). Reported by `ping` and `version` so the
@@ -457,14 +457,21 @@ func clampWindowOnScreenIfNeeded(_ app: String, _ win: WinInfo) -> WinInfo {
 
 func launchApp(_ app: String, url: String?) -> (WinInfo?, String?) {
     let target = resolveAppTarget(app)
+    // `open -a <app> <file>` hands the file to that app. `open <path>.app <file>` would open
+    // the file with its default handler instead (Finder for a folder).
+    let hasURL = !(url ?? "").isEmpty
     var args: [String] = []
-    if target.hasSuffix(".app") {
+    if target.hasSuffix(".app") && !hasURL {
         args.append(target)
     } else {
         args.append(contentsOf: ["-a", target])
     }
+    // Windows the app already has: opening a file or folder in a running app adds a window,
+    // and that new window (not the app's biggest old one) is the one to show.
+    var before: Set<UInt32>? = nil
     if let u = url, !u.isEmpty {
         args.append(u)
+        before = Set(listWindowsForApp(app).map { $0.id })
     }
     let (rc, out) = runProc("/usr/bin/open", args)
     if rc != 0 {
@@ -472,6 +479,21 @@ func launchApp(_ app: String, url: String?) -> (WinInfo?, String?) {
         return (nil, detail.isEmpty ? "macOS application '\(app)' not found" : detail)
     }
     activateAppInProcess(app)
+
+    if let known = before, !known.isEmpty {
+        for _ in 0..<60 {
+            let fresh = listWindowsForApp(app).filter { !known.contains($0.id) && !isAuxChildTitle($0.title) }
+            if let w = fresh.max(by: { ($0.w * $0.h) < ($1.w * $1.h) }) {
+                return (clampWindowOnScreenIfNeeded(app, w), nil)
+            }
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+        // The app brought an existing window forward (the file or folder was already open, or
+        // it opened in a tab): window lists run front to back, so take the app's frontmost.
+        if let w = listWindowsForApp(app).first(where: { !isAuxChildTitle($0.title) }) {
+            return (clampWindowOnScreenIfNeeded(app, w), nil)
+        }
+    }
 
     // Fast poll first (600ms) so we avoid spawning osascript when `/usr/bin/open` already created a window
     for _ in 0..<8 {
