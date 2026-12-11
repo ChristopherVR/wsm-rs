@@ -223,6 +223,28 @@ impl WsmDaemon {
         })
     }
 
+    /// Stop the VM. A plain stop first asks macOS to shut itself down through orchard-agent:
+    /// a signed-in macOS ignores the ACPI power button QEMU sends (a live macOS 15.8 sat at its
+    /// desktop for the whole 90 s and QEMU was then killed, which risks the writeback-cached
+    /// disk). It uses passwordless sudo, which `wsm install-os` sets up for `orchard`; without
+    /// it the power button is all that is left.
+    async fn stop_vm(&self, force: bool) -> Result<()> {
+        if !force && !self.simulator_mode && self.vm.status().state == VmState::Running {
+            let asked = self
+                .agent_call(|a| {
+                    a.exec_shell(
+                        "sudo -n /sbin/shutdown -h +0 >/dev/null 2>&1 && echo asked",
+                        std::time::Duration::from_secs(10),
+                    )
+                })
+                .await;
+            if matches!(&asked, Ok(r) if r.stdout.contains("asked")) {
+                info!("asked macOS to shut down");
+            }
+        }
+        self.vm.stop(force).await
+    }
+
     /// Run a blocking `orchard-agent` call off the async runtime.
     async fn agent_call<T, F>(&self, f: F) -> Result<T>
     where
@@ -420,7 +442,7 @@ impl WsmDaemon {
                     message: e.to_string(),
                 },
             },
-            DaemonRequest::StopVm { force } => match self.vm.stop(force).await {
+            DaemonRequest::StopVm { force } => match self.stop_vm(force).await {
                 Ok(()) => DaemonResponse::Ok {
                     message: "VM stopped".into(),
                 },
@@ -428,7 +450,7 @@ impl WsmDaemon {
                     message: e.to_string(),
                 },
             },
-            DaemonRequest::Shutdown => match self.vm.stop(false).await {
+            DaemonRequest::Shutdown => match self.stop_vm(false).await {
                 Ok(()) => {
                     // Exit after the reply has been written.
                     tokio::spawn(async {
@@ -891,7 +913,7 @@ impl WsmDaemon {
             return;
         }
         if state == VmState::Running {
-            let _ = self.vm.stop(false).await;
+            let _ = self.stop_vm(false).await;
         }
         if let Err(e) = self.vm.start().await {
             warn!(error = %e, "restart after GPU fault failed");
