@@ -6,6 +6,7 @@ into its GitHub release notes.
 ## [Unreleased]
 
 ### Added
+- `wsm run <App> <file or folder>` accepts Windows and Linux paths (`wsm run "Visual Studio Code" D:\src\app`): existing host files and folders are passed to the app as their `/Volumes/Host/...` path, like `wsl` does.
 - Windows taskbar identity for macOS app windows: each window carries its app's AppUserModelID plus relaunch properties (`wsm run "<App>"`, the app's name, and its cached `.ico`), so pinning a running Mac window pins that app instead of `wsm.exe`. Start Menu shortcuts carry the same AppUserModelID, so an app's shortcut and its windows share one taskbar button.
 - Real GPU check: the Vulkan probe creates an instance and lists every physical GPU with its name, vendor, type, Vulkan version, driver version and `shaderInt64`. `reims-vgpu` needs Vulkan 1.3 and `shaderInt64` on a real GPU; `wsm gpu info` and `wsm doctor` show the devices, the result with its reason, and the graphics macOS will start with.
 - `[gpu] backend` now works: `auto` (default), `reims` or `basic`. The older values `vulkan` and `software` still parse.

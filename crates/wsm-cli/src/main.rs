@@ -548,6 +548,22 @@ fn translate_host_dir(config: &WsmConfig, dir: &str) -> String {
     PathTranslator::new(caps.os, config.shared_folders.clone()).host_to_guest(&dir)
 }
 
+/// An argument for a macOS app: an existing host file or folder becomes its macOS path,
+/// anything else (URLs, macOS paths, options) is passed through.
+fn host_arg_to_guest(config: &WsmConfig, arg: &str) -> String {
+    if arg.contains("://") || arg.starts_with('-') || arg.starts_with("/Volumes/") {
+        return arg.to_string();
+    }
+    let path = std::path::Path::new(arg);
+    if !path.exists() {
+        return arg.to_string();
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let caps = detect_host_capabilities();
+    PathTranslator::new(caps.os, config.shared_folders.clone())
+        .host_to_guest(&absolute.to_string_lossy())
+}
+
 /// The `--instance` (`-d`) this invocation targets, for messages.
 static INSTANCE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -1208,6 +1224,9 @@ async fn run() -> Result<()> {
                 target
             };
 
+            // Host files and folders (`D:\src\app`, `./notes.txt`) become their macOS paths under
+            // /Volumes/Host, like `wsl` does; URLs and macOS paths pass through unchanged.
+            let args: Vec<String> = args.into_iter().map(|a| host_arg_to_guest(&config, &a)).collect();
             let first_arg = args.first().map(|s| s.as_str());
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
             if ensure_guest_display_ready(&config).await {
@@ -2955,6 +2974,21 @@ mod tests {
             super::translate_host_dir(&cfg, r"\\?\C:\build\App.app"),
             "/Volumes/Host/C/build/App.app"
         );
+    }
+
+    #[test]
+    fn run_arguments_map_host_files_to_macos_paths() {
+        let cfg = wsm_core::WsmConfig::default();
+        // URLs, options, macOS paths and names that are not host files pass through.
+        for keep in ["https://webkit.org", "--new-window", "/Volumes/Host/C/x", "no-such-file-xyz"] {
+            assert_eq!(super::host_arg_to_guest(&cfg, keep), keep);
+        }
+        let dir = std::env::current_dir().unwrap();
+        let guest = super::host_arg_to_guest(&cfg, &dir.to_string_lossy());
+        assert!(guest.starts_with("/Volumes/Host/"), "{guest}");
+        assert!(!guest.contains('\\'), "{guest}");
+        // A relative path is taken from the current folder.
+        assert_eq!(super::host_arg_to_guest(&cfg, "."), guest);
     }
 
     #[test]
