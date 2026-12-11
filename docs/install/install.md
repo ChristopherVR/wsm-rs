@@ -137,25 +137,40 @@ You can set the `WSM_APPLE_SMC_KEY` environment variable instead. [The Apple SMC
 
 ## Step 4: Install macOS
 
-Orchard downloads a macOS recovery image from Apple's recovery servers and boots it, then you install macOS onto the virtual disk the same way you would on a Mac.
+Orchard downloads a macOS recovery image from Apple's recovery servers, boots it, and installs macOS onto the virtual disk without you clicking anything.
 
 ```text
 wsm install-os --macos tahoe
 ```
 
-`wsm --install` is the WSL-style spelling of the same command. `wsm install-os`:
+`wsm --install` is the WSL-style spelling of the same command. First it shows the link to Apple's macOS software licence agreement and asks you to type `yes`: the unattended install runs Apple's installer with `--agreetolicense`, which accepts that agreement for you. Pass `--accept-macos-license` to accept it without the question (for scripts). Your answer is recorded in `runtime/license-acceptance.json`. Then `wsm install-os`:
 
 1. Builds the OpenCore boot image if there is none yet (see [The OpenCore boot image](#the-opencore-boot-image) below).
 2. Downloads `BaseSystem.dmg` for the chosen release from Apple and checks it against Apple's signed chunklist (a cached copy is checked again and replaced if it fails).
-3. Converts it to a bootable image with `qemu-img`.
-4. Creates the sparse virtual disk (`--disk-gb`, default 80, never less than 64).
-5. Starts the VM and opens the macOS display window. Pass `--headless` to stay in the terminal and open the window later with `wsm view`.
+3. Converts it to a bootable image with `qemu-img` and creates the sparse virtual disk (`--disk-gb`, default 80, never less than 64).
+4. Boots macOS Recovery with a small read-only USB stick holding Orchard's setup scripts, opens Terminal by typing into the VM's keyboard, erases the 80 GiB disk as APFS `Macintosh HD` and runs Apple's installer (`startosinstall`). The installer downloads the rest of macOS from Apple and restarts several times.
+5. When macOS has installed, it starts the disk's own Recovery once more and sets macOS up offline: the account `orchard` with a random password, automatic login, no password for `sudo`, every Setup Assistant screen marked as seen, and orchard-agent with its token.
+6. Starts macOS and waits until orchard-agent answers from the signed-in desktop.
 
-In the macOS Recovery window:
+It prints the stage, percent and elapsed time as it goes, for example `[Installing macOS] 61% (installing, disk 14.2 GiB) - 42m10s`. The whole install takes about 1 to 2 hours, mostly Apple's download. Leave the VM's keyboard alone while Orchard types into Recovery (`wsm view` shows the screen). `wsm status` shows the progress from another terminal, and everything is logged to `logs/provision.log` in the data folder.
+
+If a stage fails, `wsm install-os` stops with the reason, saves the screen as `logs/failure-screen.png` and keeps its progress in `runtime/setup-state.json`. Run `wsm install-os` again to continue from that stage (it does not erase an installed disk again).
+
+The account's password is in `runtime/macos-account.json` (readable only by you). `wsm login`, `wsm autologin` and `wsm trim` can use it.
+
+When the macOS Recovery for your release has no command-line installer, Orchard opens Apple's installer in a window instead: click **Continue**, **Agree**, choose **Macintosh HD** (already erased) and **Continue**. Orchard takes over again when macOS has installed.
+
+### Guided install (`--manual`)
+
+`wsm install-os --manual` keeps the older, guided install: it starts Recovery and opens its window, and you erase the disk, install macOS and create your account yourself:
 
 1. Open **Disk Utility**, select the `QEMU HARDDISK` disk and erase it as **APFS**.
 2. Quit Disk Utility and choose **Reinstall macOS** (or **Install macOS**). The installer downloads the rest of macOS from Apple and restarts several times.
 3. Finish the macOS setup assistant and create your user account. Remember the password: `wsm login`, `wsm autologin` and `wsm trim` can use it later.
+
+### `wsm repair`
+
+`wsm repair` redoes only the first-boot setup on a disk that already holds macOS: it restarts macOS into the disk's Recovery and writes the `orchard` account (same password), automatic login, the Setup Assistant settings and orchard-agent again, then waits for the agent. Use it when macOS stops at Setup Assistant or the login window, or the agent is broken. Save your work in macOS first: the VM restarts.
 
 `--macos` accepts `tahoe` (26), `sequoia` (15), `sonoma` (14), `ventura` (13) and `monterey` (12), by name or number. The default is `tahoe`. See [macOS versions and the Apple SMC key](macos-versions.md).
 
@@ -176,6 +191,8 @@ The data folder is `%LOCALAPPDATA%\wsm-rs\wsm\data` on Windows and `~/.local/sha
 ## Step 5: Install the in-guest agent
 
 `orchard-agent` is a small helper inside macOS. It runs commands for `wsm`, reports app windows so they can appear on your desktop, and mounts your host drives at `/Volumes/Host`. Most `wsm` features need it.
+
+The unattended `wsm install-os` already installed it: it downloads the prebuilt x86_64 agent of your `wsm` version from the GitHub release and checks it against the release's `SHA256SUMS.txt`. Skip to step 6 when `wsm agent status` answers. A development build has no release, so `wsm install-os` finishes without the agent and says so; then (and after `wsm install-os --manual`) install it as follows. Allow the folder access macOS asks for the first time an app uses your host drives.
 
 1. In macOS, open Terminal and install the Xcode Command Line Tools, which the agent needs to compile:
 

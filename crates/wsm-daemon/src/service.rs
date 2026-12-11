@@ -921,7 +921,14 @@ impl WsmDaemon {
                     let viewer_active = now.saturating_sub(last_viewer_hb) < 45;
                     let host_idle =
                         !viewer_active && now.saturating_sub(last_act) >= idle_pause_secs;
-                    if st == VmState::Running && host_idle {
+                    // `wsm install-os` / `wsm repair` drive the VM themselves: never pause it
+                    // behind them (the setup state file says when one is running).
+                    let setup_running = wsm_core::setup_state::setup_in_progress(
+                        &wsm_core::default_data_dir(),
+                    );
+                    if setup_running {
+                        paused_at = None;
+                    } else if st == VmState::Running && host_idle {
                         if !watchdog.guest_is_idle().await {
                             // macOS is busy (open windows, shells, commands, WebDriver):
                             // count that as activity so the idle timer restarts.
@@ -1136,6 +1143,14 @@ mod tests {
     fn port_held_on_a_wildcard_address_is_busy() {
         // A host server on 0.0.0.0 without exclusive use: binding 127.0.0.1 alone can still
         // succeed on Windows, so the probe has to catch the wildcard listener.
+        // On a Windows desktop a wildcard listener raises a Windows Firewall prompt for every
+        // rebuilt test binary, so outside CI it runs only when asked for.
+        if cfg!(windows)
+            && std::env::var_os("CI").is_none()
+            && std::env::var_os("WSM_TEST_WILDCARD").is_none()
+        {
+            return;
+        }
         let server = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
         let port = server.local_addr().unwrap().port();
         assert!(!host_port_free(port));

@@ -41,6 +41,19 @@ jobs:
           fi
           exit $bad
 
+  # The prebuilt orchard-agent that `wsm install-os` puts on a fresh macOS (no compiler there):
+  # make sure the Swift source still builds for x86_64.
+  orchard-agent:
+    name: orchard-agent (macOS x86_64)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build for x86_64
+        run: |
+          xcrun swiftc -O -target x86_64-apple-macos12 -o orchard-agent scripts/orchard-agent.swift
+          lipo -archs orchard-agent | grep -qx x86_64
+
   build-and-test:
     name: Build, Test & Benchmark (${{ matrix.os }})
     strategy:

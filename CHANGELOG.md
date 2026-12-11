@@ -6,6 +6,11 @@ into its GitHub release notes.
 ## [Unreleased]
 
 ### Added
+- Unattended `wsm install-os`: after you accept Apple's macOS licence (prompt, or `--accept-macos-license`), it boots Recovery, types into Terminal through QEMU's keyboard and reads each command's result from the screen colour, erases the disk as APFS `Macintosh HD`, runs Apple's `startosinstall`, then sets macOS up offline from the disk's Recovery: the `orchard` account with a random password (kept in `runtime/macos-account.json`), automatic login, passwordless `sudo`, Setup Assistant skipped, and orchard-agent with its token. It waits until the agent answers from the desktop, with one cold restart when macOS does not answer within 5 minutes, one restart for a stuck screen, and Setup Assistant skipped again through the agent. The setup scripts reach Recovery on a read-only USB stick; without it the short steps are typed.
+- Resumable install: progress (stage, percent, elapsed time) is kept in `runtime/setup-state.json` and logged to `logs/provision.log`; a failure saves the screen as `logs/failure-screen.png`, and running `wsm install-os` again continues from the failed stage. `wsm status` shows the progress.
+- `wsm install-os --manual` keeps the guided install (you click through Disk Utility, the installer and Setup Assistant).
+- `wsm repair` redoes only the first-boot setup (account, automatic login, Setup Assistant, orchard-agent) on an installed disk.
+- Releases include a prebuilt x86_64 `orchard-agent-macos-x86_64`, listed in `SHA256SUMS.txt`; `wsm install-os` checks its hash before putting it on macOS. `WSM_AGENT_BINARY` points at a local build instead.
 - Windows taskbar identity for macOS app windows: each window carries its app's AppUserModelID plus relaunch properties (`wsm run "<App>"`, the app's name, and its cached `.ico`), so pinning a running Mac window pins that app instead of `wsm.exe`. Start Menu shortcuts carry the same AppUserModelID, so an app's shortcut and its windows share one taskbar button.
 - Real GPU check: the Vulkan probe creates an instance and lists every physical GPU with its name, vendor, type, Vulkan version, driver version and `shaderInt64`. `reims-vgpu` needs Vulkan 1.3 and `shaderInt64` on a real GPU; `wsm gpu info` and `wsm doctor` show the devices, the result with its reason, and the graphics macOS will start with.
 - `[gpu] backend` now works: `auto` (default), `reims` or `basic`. The older values `vulkan` and `software` still parse.
@@ -15,6 +20,8 @@ into its GitHub release notes.
 - `wsm view --desktop` shows the whole macOS desktop, Dock and desktop icons included, and hides them again when the window closes.
 
 ### Changed
+- `wsm stop --force` pauses macOS and lets QEMU quit (closing the disk image cleanly), and kills QEMU only when it has not exited after 30 seconds.
+- `wsmd` does not auto-pause macOS while `wsm install-os` is running.
 - `wsmd` applies these macOS settings once per macOS session, and `wsm agent install` and `wsm trim` apply them right away.
 - `orchard-agent` 2.1.0 (still protocol 2): `ping` and `version` report when the agent started, and its long-running loops release memory on every pass.
 - `wsm install-os`, `wsm setup` and `wsm upgrade-macos` still refuse macOS 27 and later, but now say that it cannot be installed directly and point to `wsm macos27`.

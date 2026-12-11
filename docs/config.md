@@ -297,6 +297,20 @@ sync_time_zone = true
 |---|---|
 | `WSM_RUNTIME_DIR` | Look for firmware in `$WSM_RUNTIME_DIR/firmware` first. |
 | `WSM_APPLE_SMC_KEY` | The Apple SMC key, instead of `apple-smc-key.txt`. See [Apple SMC key](apple-smc-key.md). |
+| `WSM_AGENT_BINARY` | Path of an x86_64 `orchard-agent` binary for `wsm install-os` and `wsm repair` to put on macOS, instead of the release asset (for development builds). |
+
+## Files `wsm install-os` keeps
+
+All in the data folder:
+
+| File | Contents |
+|---|---|
+| `runtime/setup-state.json` | The unattended install's stage, percent, retry counters and last error. `wsm install-os` continues from it; `wsm status` shows it. |
+| `runtime/license-acceptance.json` | When and how you accepted Apple's macOS licence (prompt or `--accept-macos-license`), for which release and `wsm` version. |
+| `runtime/macos-account.json` | The `orchard` account's user name and random password, readable only by you. |
+| `runtime/setup/orchard-setup.img` | The read-only USB stick with the setup scripts; it exists only while the install runs and is deleted after the first-boot setup. |
+| `logs/provision.log` | Every stage, typed command and result. `logs/failure-screen.png` is the screen when a stage failed. |
+| `cache/orchard-agent/<version>/` | The prebuilt orchard-agent downloaded from the release, after its SHA-256 matched `SHA256SUMS.txt`. |
 
 ## Related pages
 

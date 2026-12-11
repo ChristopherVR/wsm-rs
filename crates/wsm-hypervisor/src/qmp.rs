@@ -117,6 +117,60 @@ impl BlockingQmp {
         }
     }
 
+    /// Send one `input-send-event` batch.
+    pub fn input_events(&mut self, events: Vec<Value>) -> Result<(), QmpError> {
+        self.execute("input-send-event", Some(crate::keys::events_args(events)))?;
+        Ok(())
+    }
+
+    /// Release every modifier key, in case one was left held down.
+    pub fn release_modifiers(&mut self) -> Result<(), QmpError> {
+        let ups = crate::keys::MODIFIERS
+            .iter()
+            .map(|k| crate::keys::key_event(k, false))
+            .collect();
+        self.input_events(ups)
+    }
+
+    /// Press a chord (such as `["shift", "meta_l", "t"]`) for `hold`, then release it.
+    pub fn key_chord(&mut self, keys: &[&str], hold: Duration) -> Result<(), QmpError> {
+        let (down, up) = crate::keys::chord_events(keys);
+        self.input_events(down)?;
+        std::thread::sleep(hold);
+        self.input_events(up)
+    }
+
+    /// Type `text` key by key at `pace` (see [`crate::keys`]). Characters without a US-layout
+    /// key are refused before anything is typed.
+    pub fn type_text(&mut self, text: &str, pace: crate::keys::TypingPace) -> Result<(), QmpError> {
+        let strokes = crate::keys::text_keystrokes(text).map_err(|c| {
+            QmpError::RemoteError(format!("cannot type {c:?} on the virtual keyboard"))
+        })?;
+        self.release_modifiers()?;
+        std::thread::sleep(pace.gap);
+        for (down, up) in strokes {
+            self.input_events(down)?;
+            std::thread::sleep(pace.hold);
+            self.input_events(up)?;
+            std::thread::sleep(pace.gap);
+        }
+        Ok(())
+    }
+
+    /// Move the tablet pointer to (`fx`, `fy`), fractions of the screen.
+    pub fn pointer_move(&mut self, fx: f64, fy: f64) -> Result<(), QmpError> {
+        self.input_events(crate::keys::pointer_abs_events(fx, fy))
+    }
+
+    /// Left click at (`fx`, `fy`), fractions of the screen.
+    pub fn click(&mut self, fx: f64, fy: f64) -> Result<(), QmpError> {
+        self.pointer_move(fx, fy)?;
+        std::thread::sleep(Duration::from_millis(60));
+        self.input_events(vec![crate::keys::button_event(true)])?;
+        std::thread::sleep(Duration::from_millis(80));
+        self.input_events(vec![crate::keys::button_event(false)])
+    }
+
     fn read_json_line(&mut self) -> Result<Value, QmpError> {
         let mut line = String::new();
         let n = self.reader.read_line(&mut line)?;
@@ -418,6 +472,50 @@ mod tests {
         assert_eq!(ret["status"], "running");
         drop(c);
         assert_eq!(server.join().unwrap(), ["qmp_capabilities", "query-status"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `type_text` releases modifiers, then sends explicit down and up batches per character.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn types_text_as_explicit_key_events() {
+        let dir = std::env::temp_dir().join(format!("wsm-qmp-type-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("t.sock");
+        let _ = std::fs::remove_file(&path);
+        let accept = listen_unix(&path);
+        let server = std::thread::spawn(move || {
+            let (r, mut w) = accept();
+            let mut r = BufReader::new(r);
+            w.write_all(b"{\"QMP\":{}}\n").unwrap();
+            let mut line = String::new();
+            let mut seen = Vec::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                seen.push(serde_json::from_str::<Value>(&line).unwrap());
+                w.write_all(b"{\"return\":{}}\n").unwrap();
+                line.clear();
+            }
+            seen
+        });
+        let mut c = BlockingQmp::connect(&QmpEndpoint::Unix(path.clone())).unwrap();
+        let fast = crate::keys::TypingPace {
+            hold: Duration::from_millis(1),
+            gap: Duration::from_millis(1),
+        };
+        c.type_text("aB", fast).unwrap();
+        assert!(c.type_text("\u{e9}", fast).is_err());
+        drop(c);
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0]["execute"], "qmp_capabilities");
+        let events: Vec<&Value> = seen[1..].iter().map(|v| &v["arguments"]["events"]).collect();
+        assert_eq!(events[0].as_array().unwrap().len(), crate::keys::MODIFIERS.len());
+        assert_eq!(events[1][0]["data"]["key"]["data"], "a");
+        assert_eq!(events[1][0]["data"]["down"], true);
+        assert_eq!(events[2][0]["data"]["down"], false);
+        assert_eq!(events[3][0]["data"]["key"]["data"], "shift");
+        assert_eq!(events[3][1]["data"]["key"]["data"], "b");
+        assert_eq!(events[4][1]["data"]["key"]["data"], "shift");
+        assert_eq!(events.len(), 5, "nothing typed for the refused text");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

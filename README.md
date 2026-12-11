@@ -262,14 +262,17 @@ macOS only boots when the virtual SMC returns Apple's 64-character SMC key. Orch
 Orchard includes a built-in Apple Recovery downloader (`osrecovery.apple.com`). The OpenCore boot loader is downloaded from the official [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) release and its boot image is built on your machine:
 
 ```bash
-# Download macOS Tahoe from Apple, create the virtual disk, build the OpenCore boot image and install
+# Download macOS Tahoe from Apple and install it unattended: erases the virtual disk, runs
+# Apple's installer, creates the `orchard` account (automatic login) and orchard-agent.
+# It asks you to accept Apple's macOS licence first; takes about 1 to 2 hours.
 wsm install-os
 
-# Or pick a release and disk size
+# Or pick a release and disk size; --accept-macos-license for scripts, --manual to click through it yourself
 wsm install-os --macos sequoia --disk-gb 120
 
-# Optional: configure hands-free automatic login so macOS boots straight to ready
-wsm autologin --user <your-macos-user> --password <your-password>
+# Watch it from another terminal, or redo only the account and agent setup later
+wsm status
+wsm repair
 
 # Optional: disable background macOS bloat daemons and Spotlight indexing for lower idle CPU
 wsm trim
