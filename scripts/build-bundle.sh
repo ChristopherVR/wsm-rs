@@ -27,6 +27,21 @@ mkdir -p "$STAGE"
 install -m 0755 target/release/wsm "$STAGE/wsm"
 install -m 0755 target/release/wsmd "$STAGE/wsmd"
 cp README.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$STAGE/"
+cat > "$STAGE/INSTALL.txt" <<'TXT'
+Orchard - macOS Subsystem for Windows and Linux
+
+Install:  ./wsm self install
+  Copies wsm and wsmd to ~/.local/bin and tells you which QEMU/OVMF packages your
+  distribution needs.
+
+Then:
+  wsm doctor
+  wsm install-os
+  wsm run safari
+
+Guide: https://christophervr.github.io/wsm-rs/install/install/
+Uninstall: wsm self uninstall
+TXT
 
 echo "[2/2] Creating dist/$NAME.tar.gz..."
 tar -czf "$DIST_DIR/$NAME.tar.gz" -C "$DIST_DIR" "$NAME"

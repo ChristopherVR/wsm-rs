@@ -23,6 +23,24 @@ jobs:
           fi
           echo "OK: zero em-dashes found."
 
+      - name: Reject Claude Code session links in commits and the PR description
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags --depth=200 origin "$BASE_SHA" "$HEAD_SHA"
+          bad=0
+          if git log --format='%H%n%B' "$BASE_SHA..$HEAD_SHA" | grep -nE 'claude\.ai/code/session|^Claude-Session:'; then
+            echo "ERROR: a commit message contains a Claude Code session link (AGENTS.md section 6)."; bad=1
+          fi
+          if printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" | grep -nE 'claude\.ai/code/session|Claude-Session:'; then
+            echo "ERROR: the pull request title or description contains a Claude Code session link."; bad=1
+          fi
+          exit $bad
+
   build-and-test:
     name: Build, Test & Benchmark (${{ matrix.os }})
     strategy:

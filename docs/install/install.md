@@ -81,6 +81,8 @@ To skip the QEMU step (for example, because you install QEMU yourself), pass `-N
 
 Other installer parameters: `-Version <tag>` installs a specific release instead of the latest, and `-InstallDir <path>` installs somewhere else.
 
+**Without the script:** download `orchard-windows-x64.zip` from the [latest release](https://github.com/ChristopherVR/wsm-rs/releases/latest), extract it, and double-click `wsm.exe` (or run `.\wsm.exe self install`). It does steps 2 to 5 above with the files you downloaded. See [Manual installation](manual.md).
+
 ### Linux
 
 Run:

@@ -143,6 +143,37 @@ jobs:
           body_path: release-notes.md
           files: artifacts/*
 
+  # winget (package ChristopherVR.Orchard): manifests are generated from the published zip
+  # and kept as a workflow artifact. With a WINGET_TOKEN secret (a classic GitHub token with
+  # public_repo scope), wingetcreate also opens the pull request to microsoft/winget-pkgs.
+  winget:
+    name: winget manifests
+    needs: [publish-release]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write manifests
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+        run: |
+          .\scripts\new-winget-manifests.ps1 -Version $env:TAG -OutRoot winget-out
+          winget validate --manifest (Get-ChildItem -Recurse -Directory winget-out | Where-Object { Test-Path (Join-Path $_.FullName "ChristopherVR.Orchard.yaml") }).FullName
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifests
+          path: winget-out
+      - name: Submit to microsoft/winget-pkgs
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if (-not $env:WINGET_TOKEN) { Write-Host "No WINGET_TOKEN secret: skipping submission. The manifests are in the winget-manifests artifact."; exit 0 }
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          $dir = (Get-ChildItem -Recurse -Directory winget-out | Where-Object { Test-Path (Join-Path $_.FullName "ChristopherVR.Orchard.yaml") }).FullName
+          .\wingetcreate.exe submit --token $env:WINGET_TOKEN $dir
+
   docker-image:
     name: Build & Push Linux KVM Docker Image
     needs: [build-linux-bundle]

@@ -65,6 +65,13 @@ wsm shell [--cd <DIR>] [--gui] [--win-frame]
 
 Opens the inline macOS zsh shell (the same as plain `wsm`). `--gui` opens the macOS Terminal app as its own window instead, and `--win-frame` gives that window a standard Windows title bar.
 
+## Install wsm itself
+
+| Command | What it does |
+|---|---|
+| `wsm self install [--dir <folder>] [--no-qemu]` | Copy this `wsm` (and `wsmd`) to `%LOCALAPPDATA%\wsm-rs\bin` or `~/.local/bin`, add it to `PATH`, and on Windows install QEMU with winget if missing. Double-clicking `wsm.exe` does the same. |
+| `wsm self uninstall [--dir <folder>]` | Remove `wsm` and the `PATH` entry. macOS instances and settings are kept. |
+
 ## Install and set up macOS
 
 | Command | What it does |

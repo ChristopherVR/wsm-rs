@@ -8,6 +8,7 @@ mod ole_drag;
 mod parity;
 #[cfg(any(target_os = "linux", test))]
 mod rfb;
+mod selfinstall;
 mod shell;
 mod viewer;
 #[cfg(target_os = "linux")]
@@ -51,6 +52,25 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum SelfCommands {
+    /// Copy this wsm (and wsmd) to the per-user install folder, add it to PATH, and install
+    /// QEMU for Windows with winget when it is missing. Double-clicking wsm.exe does the same.
+    Install {
+        /// Install folder (default: %LOCALAPPDATA%\wsm-rs\bin on Windows, ~/.local/bin on Linux).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Do not install QEMU.
+        #[arg(long)]
+        no_qemu: bool,
+    },
+    /// Remove wsm from the install folder and PATH. macOS instances and settings are kept.
+    Uninstall {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -349,6 +369,12 @@ enum Commands {
     SetDefault { name: String },
     /// Update orchard-agent inside macOS to the version that ships with this `wsm`.
     Update,
+    /// Install or uninstall this `wsm` itself (like `rustup self`): `wsm self install`.
+    #[command(name = "self")]
+    SelfCmd {
+        #[command(subcommand)]
+        action: SelfCommands,
+    },
     /// Manage orchard-agent, the helper that runs inside macOS.
     Agent {
         #[command(subcommand)]
@@ -650,6 +676,10 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
+    // Double-clicking wsm.exe in Explorer installs it (there is no terminal to type into).
+    if std::env::args_os().len() == 1 && selfinstall::launched_from_explorer() {
+        return selfinstall::double_click_install();
+    }
     // Logs go to stderr: stdout carries command output and, for `wsm mcp`, the JSON-RPC stream.
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("warn".parse()?))
@@ -1269,6 +1299,10 @@ async fn run() -> Result<()> {
                 Ok(())
             }
             AgentCommands::Bootstrap => parity::cmd_agent_bootstrap(&config),
+        },
+        Commands::SelfCmd { action } => match action {
+            SelfCommands::Install { dir, no_qemu } => selfinstall::install(dir, no_qemu),
+            SelfCommands::Uninstall { dir } => selfinstall::uninstall(dir),
         },
         Commands::Update => {
             if !ensure_guest_ready(&config).await {

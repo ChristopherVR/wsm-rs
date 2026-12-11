@@ -8,6 +8,8 @@ irm https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.
 
 The installer puts `wsm` and `wsmd` in `%LOCALAPPDATA%\wsm-rs\bin` and adds that folder to your `PATH`. If QEMU is missing, it installs the official QEMU for Windows build with `winget` (Windows asks for permission once). Orchard does not include QEMU.
 
+Or, without the script: download `orchard-windows-x64.zip` below, extract it, and **double-click `wsm.exe`** (or run `.\wsm.exe self install`). It installs from the files you downloaded.
+
 macOS itself runs through QEMU inside WSL 2 with KVM, or through the separately installed `reims-vgpu` runtime (GPU acceleration). Stock QEMU on Windows Hypervisor Platform does not boot macOS. Without `reims-vgpu`, set up WSL 2 once: `wsl --install`, then `sudo apt install qemu-system-x86` inside WSL. The installer tells you when this is missing.
 
 **Linux (x86_64)**: run:
@@ -45,7 +47,7 @@ Most people only need the install command above. The files below are for manual 
 
 | File | What it is |
 |---|---|
-| `orchard-windows-x64.zip` | Windows x64: `wsm.exe` and `wsmd.exe`. Needs QEMU for Windows installed to its default folder (`winget install SoftwareFreedomConservancy.QEMU`). |
+| `orchard-windows-x64.zip` | Windows x64: `wsm.exe`, `wsmd.exe` and `install.ps1`. Extract and double-click `wsm.exe` to install. Needs QEMU for Windows installed to its default folder (`winget install SoftwareFreedomConservancy.QEMU`). |
 | `orchard-linux-x64.tar.gz` | Linux x86_64: `wsm` and `wsmd`. Needs glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora 36+) and QEMU and OVMF from your distribution. |
 | `install.ps1`, `install.sh` | The installers that the commands above run. |
 | `SHA256SUMS.txt` | Checksums of every file. |

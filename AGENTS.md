@@ -38,3 +38,8 @@ Docker plays a specific, well-defined role in a hardware-virtualized macOS subsy
 
 - Always verify changes with `cargo test --workspace` and `cargo build --workspace --release`.
 - Benchmark graphics and compositing changes using `wsm gpu bench` and real macOS `.dmg`/`.app` packages.
+
+## 6. Commits and Pull Requests
+
+- Never include Claude Code session links (`claude.ai/code/session_...`) or `Claude-Session:` trailers in commit messages, tags, pull request titles or descriptions, or release notes. CI rejects pull requests that contain them.
+- Commit with the GitHub noreply address, never a personal email.

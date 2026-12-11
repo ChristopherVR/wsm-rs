@@ -200,6 +200,8 @@ wsl -e sudo apt install qemu-system-x86
 
 Orchard enables `kvm.ignore_msrs` and `/dev/kvm` access in WSL itself. The installer prints this guidance when neither runtime is present.
 
+No script needed: download `orchard-windows-x64.zip` from the [latest release](https://github.com/ChristopherVR/wsm-rs/releases/latest), extract it and **double-click `wsm.exe`** (or run `.\wsm.exe self install`). It does the same steps with the files you downloaded. `install.ps1` is in the zip too.
+
 #### Linux (Bash)
 
 ```bash
@@ -221,8 +223,8 @@ Every [release](https://github.com/ChristopherVR/wsm-rs/releases/latest) has one
 
 | File | Contents |
 |---|---|
-| `orchard-windows-x64.zip` | Windows x64: `wsm.exe` and `wsmd.exe`. Needs [QEMU for Windows](https://qemu.weilnetz.de/w64/) installed to its default folder (`winget install SoftwareFreedomConservancy.QEMU`). |
-| `orchard-linux-x64.tar.gz` | Linux x86_64, `wsm` and `wsmd` |
+| `orchard-windows-x64.zip` | Windows x64: `wsm.exe`, `wsmd.exe` and `install.ps1`. Double-click `wsm.exe` to install. Needs [QEMU for Windows](https://qemu.weilnetz.de/w64/) installed to its default folder (`winget install SoftwareFreedomConservancy.QEMU`). |
+| `orchard-linux-x64.tar.gz` | Linux x86_64, `wsm` and `wsmd`. Install with `./wsm self install`. |
 
 #### Install from Source with Cargo (Windows or Linux)
 

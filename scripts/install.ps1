@@ -3,6 +3,8 @@
 #   irm https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.ps1 | iex
 #   .\install.ps1 -Version v0.1.2         # a specific release
 #   .\install.ps1 -NoQemu                 # do not install QEMU; bring your own
+# Inside the extracted Windows zip, .\install.ps1 installs the wsm.exe next to it (no download).
+# That is the same as running: .\wsm.exe self install
 
 param(
     [string]$Repo = "ChristopherVR/wsm-rs",
@@ -18,6 +20,18 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Run from the extracted release zip: install the files next to this script instead of
+# downloading them again. `wsm self install` does the copying, PATH and QEMU steps.
+$localWsm = if ($PSScriptRoot) { Join-Path $PSScriptRoot "wsm.exe" } else { $null }
+if ($localWsm -and (Test-Path $localWsm) -and $Version -eq "latest" -and -not $BaseUrl) {
+    $selfArgs = @("self", "install", "--dir", $InstallDir)
+    if ($NoQemu) { $selfArgs += "--no-qemu" }
+    & $localWsm @selfArgs
+    if ($LASTEXITCODE -ne 0) { throw "wsm self install failed (exit code $LASTEXITCODE)" }
+    $env:Path = "$InstallDir;$env:Path"
+    return
+}
 
 $baseUrl = if ($BaseUrl) {
     $BaseUrl.TrimEnd("/")

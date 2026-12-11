@@ -30,7 +30,7 @@ Open the [latest release](https://github.com/ChristopherVR/wsm-rs/releases/lates
 
 | File | What it is |
 |---|---|
-| `orchard-windows-x64.zip` | Windows x64: `wsm.exe`, `wsmd.exe`, the README and license files. QEMU is installed separately (Step 5). |
+| `orchard-windows-x64.zip` | Windows x64: `wsm.exe`, `wsmd.exe`, `install.ps1`, `INSTALL.txt`, the README and license files. QEMU is installed separately (Step 5). |
 | `orchard-linux-x64.tar.gz` | Linux x86_64: `wsm` and `wsmd`. Needs glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora 36+) and QEMU and OVMF from your distribution. |
 | `install.ps1`, `install.sh` | The installer scripts that the one-line commands run. |
 | `SHA256SUMS.txt` | SHA-256 checksums of every file in the release. |
@@ -63,19 +63,24 @@ Each archive unpacks into a single folder named after it.
 
 ### Windows
 
-1. Extract the zip anywhere, for example into `%LOCALAPPDATA%\wsm-rs\` (the installer uses `%LOCALAPPDATA%\wsm-rs\bin`). It holds one folder, `orchard-windows-x64`, with `wsm.exe`, `wsmd.exe`, the README and the license files.
-2. Add the folder that contains `wsm.exe` to your user `PATH`: **Settings > System > About > Advanced system settings > Environment Variables**, edit `Path` under your user variables, add the folder, and open a new terminal.
+Extract the zip. It holds one folder, `orchard-windows-x64`, with `wsm.exe`, `wsmd.exe`, `install.ps1`, `INSTALL.txt`, the README and the license files. Then install it in any of these ways; they all do the same thing:
 
-You can also run `wsm.exe` straight from the extracted folder without changing `PATH`.
+- **Double-click `wsm.exe`.** A console window shows the install steps and waits for Enter when it is done.
+- In PowerShell, in the extracted folder: `.\wsm.exe self install`
+- In PowerShell, in the extracted folder: `.\install.ps1` (it finds `wsm.exe` next to it and does not download anything)
+
+They copy `wsm.exe` and `wsmd.exe` to `%LOCALAPPDATA%\wsm-rs\bin`, add that folder to your user `PATH`, and install QEMU for Windows with winget when no QEMU is found (skip that with `--no-qemu`, or `-NoQemu` for the script). Use `--dir <folder>` to install somewhere else. `wsm self uninstall` reverses it and keeps your macOS instances.
+
+You can also run `wsm.exe` straight from the extracted folder without installing it.
 
 ### Linux
 
 ```bash
 tar -xzf orchard-linux-x64.tar.gz
-install -m 0755 orchard-linux-x64/wsm orchard-linux-x64/wsmd ~/.local/bin/
+./orchard-linux-x64/wsm self install
 ```
 
-If `~/.local/bin` is not on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile and open a new shell.
+`wsm self install` copies `wsm` and `wsmd` to `~/.local/bin` (or `--dir <folder>`) and prints the QEMU and OVMF packages your distribution needs. If `~/.local/bin` is not on your `PATH`, it prints the `export PATH=...` line to add to your shell profile.
 
 Check the result with `wsm --version`.
 
