@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.7] - 2026-12-11
 
 ### Changed
 - Releases are automatic: after CI passes on a push to `main` that changes something users download or run (code, embedded scripts, installers, packaging, the Docker image, licenses), the version is bumped, the changelog dated, and the release tagged and published. Docs and other changes that do not ship never start one. `[skip release]`, `[release minor]` and `[release major]` in the last commit message control it.
