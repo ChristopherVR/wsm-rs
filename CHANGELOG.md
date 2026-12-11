@@ -3,7 +3,9 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.6] - 2026-12-12
+
+**Upgrading from 0.1.5:** run `wsm --shutdown` once so the new `wsmd` (which now shuts macOS down through the agent) replaces the old one.
 
 ### Added
 - Showcase demo (`docs/media/showcase-apps`): VS Code for macOS, a SwiftUI app, Safari and Calculator side by side as Windows windows, in the README and the GUI apps page.
