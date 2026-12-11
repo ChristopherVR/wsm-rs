@@ -49,6 +49,7 @@ Most people only need the install command above. The files below are for manual 
 |---|---|
 | `orchard-windows-x64.zip` | Windows x64: `wsm.exe`, `wsmd.exe` and `install.ps1`. Extract and double-click `wsm.exe` to install. Needs QEMU for Windows installed to its default folder (`winget install SoftwareFreedomConservancy.QEMU`). |
 | `orchard-linux-x64.tar.gz` | Linux x86_64: `wsm` and `wsmd`. Needs glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora 36+) and QEMU and OVMF from your distribution. |
+| `orchard-agent-macos-x86_64` | The helper that runs inside macOS. `wsm install-os` downloads it and checks its hash; you never need it by hand. |
 | `install.ps1`, `install.sh` | The installers that the commands above run. |
 | `SHA256SUMS.txt` | Checksums of every file. |
 
@@ -56,7 +57,7 @@ Most people only need the install command above. The files below are for manual 
 
 - Windows 10 21H2+ or 11 with WSL 2 and KVM (or the `reims-vgpu` runtime with Windows Hypervisor Platform), or Linux with KVM (`/dev/kvm`).
 - 8 GB of RAM at minimum (16 GB recommended). Virtualization must be turned on in the BIOS.
-- macOS 12 Monterey through 26 Tahoe. macOS 27 and later need Apple silicon and cannot run in Orchard.
+- macOS 12 Monterey through 26 Tahoe. macOS 27 cannot be installed directly; `wsm macos27` can convert a macOS 26 install as an experimental, noncommercial option (see the docs).
 
 ## Verify a download
 

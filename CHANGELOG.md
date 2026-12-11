@@ -3,9 +3,29 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.5] - 2026-12-11
+
+**Upgrading from 0.1.4:** run `wsm --shutdown` once so the new `wsmd` replaces the old one (the control plane now requires a signed request), then `wsm agent install` so macOS gets `orchard-agent` 2.1.3.
 
 ### Added
+- iPhone and iPad passthrough for Xcode and Finder: while macOS runs, `wsmd` attaches Apple devices in normal mode (`05ac:1290` to `05ac:12af`) automatically. QEMU matches them by vendor and product ID, so it follows a phone through "Trust This Computer", unlock prompts and mode switches. Identical models are told apart by USB port. Attach attempts are bounded per device (reset by replugging) and start over when QEMU restarts. New `[devices]` keys: `auto_attach_ios` (default on), `auto_attach_ios_recovery` (default off) and `keep_on_host`; `wsm devices enable ios` / `disable ios`.
+- `wsm devices attach` and `detach` change the running VM right away over QMP (`device_add` / `device_del`) and still save the setting for the next start. `attach --no-save` attaches for this session only; `detach` keeps the device on the host until it is unplugged, and `detach --keep-on-host` never attaches it automatically again. Both reject malformed IDs.
+- `wsm devices list` shows the USB devices QEMU can see while macOS runs, which are attached, and what is missing on the host.
+- WSL2 backend: `wsmd` forwards shared iPhones, iPads and configured USB devices into WSL with `usbipd attach --wsl --auto-attach`, explains the one-time `usbipd bind`, gives devices back to Windows when macOS stops, and keeps their `/dev/bus/usb` nodes open to QEMU inside WSL.
+- Linux: udev rule `99-orchard-usb.rules` (in the Linux download and printed by `wsm devices udev-rule`) so QEMU can open Apple devices.
+- `wsm doctor` checks USB passthrough prerequisites: UsbDk (Windows), usbipd-win (WSL2 backend), the Apple Mobile Device Service, the Linux udev rule, a host `usbmuxd` holding the phone, and access to plugged-in Apple devices. Attach errors say what to check on each host.
+- Docker: documented `/dev/bus/usb` and `device_cgroup_rules: ["c 189:* rmw"]` for phones in the container.
+- Mouse wheel and touchpad scroll like on Windows and Linux: Orchard turns off macOS natural scrolling once. New `[input] natural_scrolling` setting (default `false`).
+- macOS follows the host's time zone (Windows zones are mapped to IANA names), when macOS starts and whenever the host's zone changes. New `[guest] sync_time_zone` setting (default `true`). Needs passwordless `sudo` in macOS, or `wsm trim --password` once.
+- Seamless windows no longer go black or locked after a while: the macOS screensaver is off and asks for no password, and `orchard-agent` keeps the display awake with a power assertion (plus `pmset displaysleep 0` and no screen lock with administrator rights).
+- Setup Assistant's screens (the `DidSee*` keys for macOS 14 to 26) are marked as seen once per macOS build, so the screens it shows after a macOS update do not cover your apps.
+- iOS Simulator devices booted from Xcode, the Simulator menu or `simctl` are tuned automatically, not only those started with `wsm ios boot`.
+- `wsm run Xcode` runs Xcode's first-launch setup again when it is needed (for example after Xcode updates) and warns when macOS has less than 8192 MiB of memory.
+- Unattended `wsm install-os`: after you accept Apple's macOS licence (prompt, or `--accept-macos-license`), it boots Recovery, types into Terminal through QEMU's keyboard and reads each command's result from the screen colour, erases the disk as APFS `Macintosh HD`, runs Apple's `startosinstall`, then sets macOS up offline from the disk's Recovery: the `orchard` account with a random password (kept in `runtime/macos-account.json`), automatic login, passwordless `sudo`, Setup Assistant skipped, and orchard-agent with its token. It waits until the agent answers from the desktop, with one cold restart when macOS does not answer within 5 minutes, one restart for a stuck screen, and Setup Assistant skipped again through the agent. The setup scripts reach Recovery on a read-only USB stick; without it the short steps are typed.
+- Resumable install: progress (stage, percent, elapsed time) is kept in `runtime/setup-state.json` and logged to `logs/provision.log`; a failure saves the screen as `logs/failure-screen.png`, and running `wsm install-os` again continues from the failed stage. `wsm status` shows the progress.
+- `wsm install-os --manual` keeps the guided install (you click through Disk Utility, the installer and Setup Assistant).
+- `wsm repair` redoes only the first-boot setup (account, automatic login, Setup Assistant, orchard-agent) on an installed disk.
+- Releases include a prebuilt x86_64 `orchard-agent-macos-x86_64`, listed in `SHA256SUMS.txt`; `wsm install-os` checks its hash before putting it on macOS. `WSM_AGENT_BINARY` points at a local build instead.
 - Windows taskbar identity for macOS app windows: each window carries its app's AppUserModelID plus relaunch properties (`wsm run "<App>"`, the app's name, and its cached `.ico`), so pinning a running Mac window pins that app instead of `wsm.exe`. Start Menu shortcuts carry the same AppUserModelID, so an app's shortcut and its windows share one taskbar button.
 - Real GPU check: the Vulkan probe creates an instance and lists every physical GPU with its name, vendor, type, Vulkan version, driver version and `shaderInt64`. `reims-vgpu` needs Vulkan 1.3 and `shaderInt64` on a real GPU; `wsm gpu info` and `wsm doctor` show the devices, the result with its reason, and the graphics macOS will start with.
 - `[gpu] backend` now works: `auto` (default), `reims` or `basic`. The older values `vulkan` and `software` still parse.
