@@ -16,7 +16,7 @@
     <bugTrackerUrl>https://github.com/ChristopherVR/wsm-rs/issues</bugTrackerUrl>
     <tags>orchard wsm macos safari webdriver virtualization qemu subsystem wsl cli</tags>
     <summary>macOS Subsystem for Windows and Linux. Run macOS apps as windows on your desktop.</summary>
-    <description>Orchard (the wsm command) runs macOS in a hidden virtual machine and shows macOS apps such as Safari, Xcode and Terminal as ordinary windows on Windows. It is driven like WSL: wsm --install, wsm --shutdown, wsm -l -v, host drives under /Volumes/Host, interop, localhost forwarding, and Safari WebDriver testing at http://127.0.0.1:4444.
+    <description>Orchard (the wsm command) runs macOS in a hidden virtual machine and shows macOS apps such as Safari, Xcode and Terminal as ordinary windows on Windows. It is driven like WSL: wsm --install, wsm --shutdown, wsm -l -v, host drives under /Volumes/Host, interop, localhost forwarding, and Safari WebDriver testing on local port 4444.
 
 This package installs the wsm and wsmd commands. QEMU for Windows is installed as a dependency (the qemu package). Orchard does not include macOS: after installing, run wsm doctor to check this PC, then wsm --install to download and set up macOS from Apple's servers.
 
@@ -24,7 +24,7 @@ Orchard is dual licensed under MIT OR Apache-2.0. Upgrading or uninstalling runs
     <releaseNotes>https://github.com/ChristopherVR/wsm-rs/releases/tag/{{TAG}}</releaseNotes>
     <copyright>Copyright (c) 2026 The Orchard (wsm-rs) Contributors</copyright>
     <dependencies>
-      <dependency id="qemu" />
+      <dependency id="qemu" version="2023.1.1" />
     </dependencies>
   </metadata>
   <files>

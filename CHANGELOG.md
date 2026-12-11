@@ -3,6 +3,11 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Changed
+- Chocolatey package: the description no longer contains a local URL, and the `qemu` dependency asks for version 2023.1.1 or later (QEMU 7.2+), as Chocolatey's package review recommends. A push that Chocolatey refuses with 403 while an earlier version is still in moderation is reported as a warning instead of failing the release.
+
 ## [0.1.6] - 2026-12-12
 
 **Upgrading from 0.1.5:** run `wsm --shutdown` once so the new `wsmd` (which now shuts macOS down through the agent) replaces the old one.

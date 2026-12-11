@@ -302,8 +302,17 @@ jobs:
           if (-not $env:CHOCO_API_KEY) { Write-Host "No CHOCO_API_KEY secret: skipping the push. The package is in the chocolatey-package artifact."; exit 0 }
           if ($env:TAG -like "*-*") { Write-Host "$env:TAG is a prerelease: not pushed to Chocolatey."; exit 0 }
           $nupkg = (Get-ChildItem choco-out\*.nupkg | Select-Object -First 1).FullName
-          choco push $nupkg --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = choco push $nupkg --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Host $out
+          if ($code -ne 0 -and $out -match '403') {
+            # Chocolatey refuses new versions while an earlier version of the package is still in
+            # moderation. The package is kept as the chocolatey-package artifact; re-run this job
+            # once the earlier version is approved.
+            Write-Host "::warning title=Chocolatey push refused (403)::An earlier orchard version is probably still in moderation (https://community.chocolatey.org/packages/orchard). Re-run the Chocolatey job after it is approved."
+            exit 0
+          }
+          if ($code -ne 0) { exit $code }
 
   docker-image:
     name: Build & Push Linux KVM Docker Image
