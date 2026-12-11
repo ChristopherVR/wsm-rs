@@ -13,7 +13,7 @@
 //! follows WSM's `provisioner.cpp` (https://github.com/mxhm11cr/WSM, Copyright 2026 mxhm11cr
 //! and WSM contributors, Apache-2.0); independent implementation.
 
-use super::payload::{PAYLOAD_DIR, STEPS_FILE};
+use super::payload::{PAYLOAD_DIR, STEPS_FILE, STICK_LABEL};
 
 /// Step log inside Recovery (its /tmp is a writable RAM disk).
 pub const STEP_LOG: &str = "/tmp/orchard-step.log";
@@ -66,7 +66,12 @@ fn from_stick(call: &str) -> String {
 pub fn step_command(step: Step, on_stick: bool) -> Option<String> {
     Some(match (step, on_stick) {
         (Step::Probe, _) => "true".into(),
-        (Step::StickPresent, _) => format!("ls /Volumes/*/{STEPS_FILE}"),
+        // macOS 26 Tahoe's Recovery sees the stick but does not mount it (`diskutil mount`
+        // fails for FAT there), while the kernel's msdos file system still mounts it.
+        (Step::StickPresent, _) => format!(
+            "ls /Volumes/*/{STEPS_FILE}||{{ d=$(diskutil list external|grep {STICK_LABEL}|grep -o 'disk[0-9]*s[0-9]*'|head -1);\
+[ -n \"$d\" ]&&mkdir -p /Volumes/{STICK_LABEL}&&mount -t msdos -o rdonly /dev/$d /Volumes/{STICK_LABEL};ls /Volumes/*/{STEPS_FILE};}}"
+        ),
         (Step::PrepDisk { disk_gb }, true) => from_stick(&format!("orchard_prep_disk {disk_gb}")),
         (Step::PrepDisk { disk_gb }, false) => {
             let want = u64::from(disk_gb) * 1_073_741_824;
@@ -132,6 +137,15 @@ mod tests {
         // The reset clears the marker so a previous command's run cannot hide a garbled line.
         assert!(reset_line().contains("unset ORAN;"));
         assert!(reset_line().starts_with('\n'));
+    }
+
+    #[test]
+    fn stick_check_mounts_a_stick_recovery_left_unmounted() {
+        let c = step_command(Step::StickPresent, false).unwrap();
+        assert!(c.starts_with("ls /Volumes/*/orchard-setup.sh||{ "), "{c}");
+        assert!(c.contains("diskutil list external|grep ORCHARD|grep -o 'disk[0-9]*s[0-9]*'"));
+        assert!(c.contains("mount -t msdos -o rdonly /dev/$d /Volumes/ORCHARD;"));
+        assert!(c.ends_with(";ls /Volumes/*/orchard-setup.sh;}"));
     }
 
     #[test]

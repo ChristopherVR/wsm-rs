@@ -159,9 +159,12 @@ pub fn lit_fraction(frame: &Frame) -> f64 {
     if n == 0 { 0.0 } else { lit as f64 / n as f64 }
 }
 
-/// Recovery's Terminal window: its dark slate background (about 38,44,56) over more than 5 %
-/// of the screen. Recovery itself is neutral grey and the installer is light, so nothing is
-/// ever typed into Recovery's own windows (where Return would start an action).
+/// Recovery's Terminal window: its background over more than 5 % of the screen. That is a
+/// dark slate (about 38,44,56) in older Recoveries, and the flat dark grey 30,30,30 of the
+/// dark appearance in macOS 26 Tahoe's Recovery, whose desktop is a darker gradient (15 to 26)
+/// and whose language list uses the same grey over less than 3 %. Recovery's own windows are
+/// lighter (50,50,50 and up), so nothing is ever typed into them (where Return would start an
+/// action).
 pub fn terminal_visible(frame: &Frame) -> bool {
     if !frame.valid() {
         return false;
@@ -169,8 +172,10 @@ pub fn terminal_visible(frame: &Frame) -> bool {
     let (mut n, mut hit) = (0usize, 0usize);
     for [r, g, b] in frame.samples(6) {
         n += 1;
-        let near = |v: u8, t: i32| (v as i32 - t).abs() <= 12;
-        if near(r, 38) && near(g, 44) && near(b, 56) && b as i32 >= r as i32 + 8 {
+        let near = |v: u8, t: i32, d: i32| (v as i32 - t).abs() <= d;
+        let slate = near(r, 38, 12) && near(g, 44, 12) && near(b, 56, 12) && b as i32 >= r as i32 + 8;
+        let tahoe_dark = near(r, 30, 1) && near(g, 30, 1) && near(b, 30, 1);
+        if slate || tahoe_dark {
             hit += 1;
         }
     }
@@ -420,6 +425,29 @@ mod tests {
         assert!(!terminal_visible(&Frame::solid(1024, 768, GREY)));
         assert!(!terminal_visible(&Frame::solid(1024, 768, [0, 0, 0])));
         assert!(!terminal_visible(&Frame::solid(1024, 768, [255, 255, 255])));
+    }
+
+    /// macOS 26 Tahoe's Recovery (measured on a live VM): Terminal is a small flat 30,30,30
+    /// window on a 15..26 gradient; the language picker is a 50,50,50 card whose list also uses
+    /// 30,30,30.
+    #[test]
+    fn finds_tahoe_recoverys_dark_terminal() {
+        let desktop = || {
+            let mut f = Frame::solid(1920, 1080, [15, 15, 15]);
+            for (i, v) in (16..=26u8).enumerate() {
+                let i = i as u32;
+                f.fill(80 * i, 50 * i, 1920 - 160 * i, 1080 - 100 * i, [v, v, v]);
+            }
+            f
+        };
+        let mut term = desktop();
+        term.fill(42, 57, 585, 405, [30, 30, 30]);
+        assert!(terminal_visible(&term));
+        assert!(!terminal_visible(&desktop()));
+        let mut picker = desktop();
+        picker.fill(558, 240, 800, 600, [50, 50, 50]);
+        picker.fill(830, 470, 250, 270, [30, 30, 30]);
+        assert!(!terminal_visible(&picker));
     }
 
     #[test]
