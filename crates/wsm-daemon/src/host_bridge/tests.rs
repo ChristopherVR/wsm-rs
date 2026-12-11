@@ -940,7 +940,7 @@ async fn new_roots_appear_without_restart() {
 }
 
 /// Directory link (symlink on Unix, junction on Windows: no privilege needed).
-fn make_dir_link(link: &Path, target: &Path) -> bool {
+pub(super) fn make_dir_link(link: &Path, target: &Path) -> bool {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, link).is_ok()
@@ -1320,4 +1320,307 @@ fn daemon_ports_are_excluded() {
     for p in [12000, 12002, 12003, 12004, 47905, 47906] {
         assert!(cfg.excluded_ports.contains(&p), "{p}");
     }
+}
+
+fn dir_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// macOS saves a document by writing a temporary file and moving it over the original.
+#[tokio::test]
+async fn finder_safe_save_over_webdav() {
+    let f = Fixture::new().await;
+    let rw = f.dir.join("rw");
+    std::fs::write(rw.join("doc.txt"), b"version 1").unwrap();
+    let r = f
+        .req("PUT", f.dav("/rw/doc.txt.sb-5a1e-Xq"))
+        .body("version 2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let r = f
+        .req("MOVE", f.dav("/rw/doc.txt.sb-5a1e-Xq"))
+        .header("Destination", f.dav("/rw/doc.txt"))
+        .header("Overwrite", "T")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let (code, body) = f.send("GET", f.dav("/rw/doc.txt")).await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, "version 2"));
+    assert_eq!(dir_names(&rw), ["doc.txt"]);
+
+    // Overwrite: F still refuses, and keeps both.
+    std::fs::write(rw.join("other.txt"), b"other").unwrap();
+    let r = f
+        .req("MOVE", f.dav("/rw/other.txt"))
+        .header("Destination", f.dav("/rw/doc.txt"))
+        .header("Overwrite", "F")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(std::fs::read(rw.join("doc.txt")).unwrap(), b"version 2");
+    assert_eq!(std::fs::read(rw.join("other.txt")).unwrap(), b"other");
+    f.finish().await;
+}
+
+/// The client disconnects half way through a PUT: the original file keeps its content and no
+/// temporary file is left behind.
+#[tokio::test]
+async fn aborted_put_keeps_the_original() {
+    let f = Fixture::new().await;
+    let rw = f.dir.join("rw");
+    std::fs::write(rw.join("doc.txt"), b"the original document").unwrap();
+    let addr = f.bridge().webdav_addr();
+    for (framing, partial) in [
+        ("Content-Length: 1000\r\n", "only a few bytes".to_string()),
+        (
+            "Transfer-Encoding: chunked\r\n",
+            "5\r\nhello\r\n5\r\nworld\r\n".to_string(),
+        ),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "PUT /{DAV}/Host/rw/doc.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n{framing}\r\n{partial}"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        // Mid-upload: the data goes to a temporary file, the original is untouched.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let in_temp = |names: &[String]| names.iter().any(|n| n.starts_with(".orchard-tmp-put-"));
+        while !in_temp(&dir_names(&rw)) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let names = dir_names(&rw);
+        assert!(in_temp(&names), "{framing}: {names:?}");
+        assert_eq!(
+            std::fs::read(rw.join("doc.txt")).unwrap(),
+            b"the original document"
+        );
+        drop(s);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while dir_names(&rw) != ["doc.txt"] && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(dir_names(&rw), ["doc.txt"], "{framing}");
+        assert_eq!(
+            std::fs::read(rw.join("doc.txt")).unwrap(),
+            b"the original document",
+            "{framing}"
+        );
+    }
+    f.finish().await;
+}
+
+/// Temporary entries (a PUT in flight, a crash leftover) are never shown to macOS.
+#[tokio::test]
+async fn bridge_temporaries_are_not_listed() {
+    let f = Fixture::new().await;
+    let rw = f.dir.join("rw");
+    std::fs::write(rw.join("a.txt"), b"a").unwrap();
+    std::fs::write(rw.join(".orchard-tmp-put-1-0"), b"half").unwrap();
+    std::fs::create_dir(rw.join(".orchard-tmp-aside-1-1")).unwrap();
+    let r = f
+        .req("PROPFIND", f.dav("/rw/"))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    let body = r.text().await.unwrap();
+    assert!(body.contains("a.txt"), "{body}");
+    assert!(!body.contains("orchard-tmp"), "{body}");
+    f.finish().await;
+}
+
+/// Another Windows program holds a file open without delete sharing, so it cannot be renamed:
+/// MOVE fails and the item it would have replaced is still there.
+#[cfg(windows)]
+#[tokio::test]
+async fn move_blocked_by_an_open_file_keeps_the_destination() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let f = Fixture::new().await;
+    let rw = f.dir.join("rw");
+    let open_excl = |p: &Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(p)
+            .unwrap()
+    };
+    let mv = |from: &'static str, to: &'static str| {
+        f.req("MOVE", f.dav(from))
+            .header("Destination", f.dav(to))
+            .send()
+    };
+
+    // File over file, the source is open.
+    std::fs::write(rw.join("new.txt"), b"new").unwrap();
+    std::fs::write(rw.join("old.txt"), b"precious").unwrap();
+    let h = open_excl(&rw.join("new.txt"));
+    let r = mv("/rw/new.txt", "/rw/old.txt").await.unwrap();
+    assert!(r.status().is_client_error() || r.status().is_server_error());
+    drop(h);
+    assert_eq!(std::fs::read(rw.join("old.txt")).unwrap(), b"precious");
+    assert_eq!(std::fs::read(rw.join("new.txt")).unwrap(), b"new");
+
+    // Folder over folder, a file inside the source is open: the destination was set aside and
+    // is put back.
+    std::fs::create_dir_all(rw.join("newdir")).unwrap();
+    std::fs::write(rw.join("newdir").join("busy.txt"), b"busy").unwrap();
+    std::fs::create_dir_all(rw.join("olddir").join("deep")).unwrap();
+    std::fs::write(rw.join("olddir").join("deep").join("keep.txt"), b"precious").unwrap();
+    let h = open_excl(&rw.join("newdir").join("busy.txt"));
+    let r = mv("/rw/newdir", "/rw/olddir").await.unwrap();
+    assert!(!r.status().is_success(), "{}", r.status());
+    drop(h);
+    assert_eq!(
+        std::fs::read(rw.join("olddir").join("deep").join("keep.txt")).unwrap(),
+        b"precious"
+    );
+    assert!(rw.join("newdir").join("busy.txt").is_file());
+
+    // The destination is the open one: it cannot be replaced, and stays.
+    let h = open_excl(&rw.join("olddir").join("deep").join("keep.txt"));
+    let r = mv("/rw/newdir", "/rw/olddir").await.unwrap();
+    assert!(!r.status().is_success(), "{}", r.status());
+    drop(h);
+    assert_eq!(
+        std::fs::read(rw.join("olddir").join("deep").join("keep.txt")).unwrap(),
+        b"precious"
+    );
+    assert_eq!(dir_names(&rw), ["new.txt", "newdir", "old.txt", "olddir"]);
+
+    // Once nothing holds them, the same MOVEs replace.
+    assert_eq!(
+        mv("/rw/newdir", "/rw/olddir").await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(rw.join("olddir").join("busy.txt").is_file());
+    assert_absent(&rw.join("olddir").join("deep"));
+    assert_eq!(
+        mv("/rw/new.txt", "/rw/old.txt").await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(dir_names(&rw), ["old.txt", "olddir"]);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn range_requests() {
+    let f = Fixture::new().await;
+    let rw = f.dir.join("rw");
+    std::fs::write(rw.join("ten.txt"), b"0123456789").unwrap();
+    std::fs::write(rw.join("empty.txt"), b"").unwrap();
+    let get = |path: &'static str, range: &'static str| {
+        let req = f.req("GET", f.dav(path)).header("Range", range);
+        async move {
+            let r = req.send().await.unwrap();
+            let code = r.status();
+            let cr = r
+                .headers()
+                .get("Content-Range")
+                .map(|v| v.to_str().unwrap().to_string());
+            let cl = r.headers()["Content-Length"].to_str().unwrap().to_string();
+            (code, cr, cl, r.text().await.unwrap())
+        }
+    };
+    let unsat = |size: u64| {
+        (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            Some(format!("bytes */{size}")),
+            "0".to_string(),
+            String::new(),
+        )
+    };
+    let whole = || (StatusCode::OK, None, "10".to_string(), "0123456789".to_string());
+    let part = |cr: &str, body: &str| {
+        (
+            StatusCode::PARTIAL_CONTENT,
+            Some(cr.to_string()),
+            body.len().to_string(),
+            body.to_string(),
+        )
+    };
+    assert_eq!(get("/rw/ten.txt", "bytes=-0").await, unsat(10));
+    assert_eq!(get("/rw/ten.txt", "bytes=5-2").await, whole());
+    assert_eq!(get("/rw/ten.txt", "bytes=10-").await, unsat(10));
+    assert_eq!(get("/rw/ten.txt", "bytes=20-30").await, unsat(10));
+    assert_eq!(get("/rw/ten.txt", "bytes=-3").await, part("bytes 7-9/10", "789"));
+    assert_eq!(
+        get("/rw/ten.txt", "bytes=-50").await,
+        part("bytes 0-9/10", "0123456789")
+    );
+    assert_eq!(get("/rw/ten.txt", "bytes=8-100").await, part("bytes 8-9/10", "89"));
+    assert_eq!(get("/rw/ten.txt", "bytes=99999999999999999999999-").await, whole());
+    assert_eq!(get("/rw/ten.txt", "bytes=0-1,4-5").await, whole());
+    assert_eq!(get("/rw/ten.txt", "bytes=+5-").await, whole());
+    assert_eq!(get("/rw/empty.txt", "bytes=0-0").await, unsat(0));
+    assert_eq!(get("/rw/empty.txt", "bytes=-5").await, unsat(0));
+    assert_eq!(get("/rw/empty.txt", "bytes=0-").await, unsat(0));
+    let (code, body) = f.send("GET", f.dav("/rw/empty.txt")).await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, ""));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn destination_parsing() {
+    let f = Fixture::new().await;
+    let rw = f.dir.join("rw");
+    std::fs::write(rw.join("s.txt"), b"s").unwrap();
+    let port = f.bridge().webdav_addr().port();
+    let copy = |dest: String| {
+        f.req("COPY", f.dav("/rw/s.txt"))
+            .header("Destination", dest)
+            .send()
+    };
+    // Query strings are not part of the name.
+    let r = copy(format!("{}?x=1", f.dav("/rw/q.txt"))).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert!(rw.join("q.txt").is_file());
+    // Percent-encoded names decode exactly once.
+    let r = copy(f.dav("/rw/a%20b%2525.txt")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert!(rw.join("a b%25.txt").is_file());
+    for (dest, want) in [
+        // The secret must be a whole path segment.
+        (
+            format!("http://127.0.0.1:{port}/{DAV}x/Host/rw/t.txt"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!("http://127.0.0.1:{port}/{DAV}Host/rw/t.txt"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!("http://127.0.0.1:{port}/{}/Host/rw/t.txt", &DAV[..63]),
+            StatusCode::FORBIDDEN,
+        ),
+        // Outside /Host.
+        (format!("/{DAV}/Other/t.txt"), StatusCode::BAD_GATEWAY),
+        (format!("/{DAV}/Hostx/t.txt"), StatusCode::BAD_GATEWAY),
+        // Encoded separators and dot segments never select another folder.
+        (format!("/{DAV}/Host/rw/a%2Fb.txt"), StatusCode::BAD_REQUEST),
+        (format!("/{DAV}/Host/rw/a%5Cb.txt"), StatusCode::BAD_REQUEST),
+        (format!("/{DAV}/Host/rw/%2e%2e/ro/t.txt"), StatusCode::BAD_REQUEST),
+        (format!("/{DAV}/Host/rw/%C3%28.txt"), StatusCode::BAD_REQUEST),
+        ("not a uri at all".to_string(), StatusCode::BAD_REQUEST),
+    ] {
+        let r = copy(dest.clone()).await.unwrap();
+        assert_eq!(r.status(), want, "{dest}");
+    }
+    let r = f
+        .req("COPY", f.dav("/rw/s.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST, "missing Destination");
+    assert_eq!(dir_names(&rw), ["a b%25.txt", "q.txt", "s.txt"]);
+    f.finish().await;
 }

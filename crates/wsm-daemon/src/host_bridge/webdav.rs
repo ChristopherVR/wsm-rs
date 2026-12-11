@@ -17,8 +17,9 @@ use wsm_integration::path_bridge::{BridgeRoot, host_path_within};
 use super::litter::{self, LitterEntry};
 use super::{
     Body, BridgeState, decode_segments, empty, encode_segment, file_body, full, io_status,
-    read_body_capped, read_body_limited, status, valid_segment, write_body_to_file,
+    read_body_capped, read_body_limited, status, valid_segment,
 };
+use super::safe_fs::{self, temp_path, write_body_atomic};
 
 const SMALL_BODY_MAX: usize = 64 * 1024;
 const MAX_COPY_DEPTH: usize = 64;
@@ -622,6 +623,7 @@ fn stat_and_list(
                 continue;
             };
             if litter::is_litter_name(&name)
+                || safe_fs::is_temp_name(&name)
                 || !valid_segment(&name)
                 || skip.contains(&name.to_ascii_lowercase().as_str())
             {
@@ -661,10 +663,19 @@ async fn proppatch(
 }
 
 /// Parse a single `Range: bytes=...` spec. `None` = serve the whole file, `Some(Err)` = 416.
+/// Multiple ranges and anything that is not plain digits are ignored (RFC 9110 14.2 lets a
+/// server ignore a Range header; the whole file is always a correct answer).
 fn parse_range(h: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
-    let spec = h.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let spec = h.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
     let (s, e) = spec.split_once('-')?;
     let (s, e) = (s.trim(), e.trim());
+    let digits = |v: &str| v.is_empty() || v.bytes().all(|b| b.is_ascii_digit());
+    if !digits(s) || !digits(e) {
+        return None;
+    }
     if s.is_empty() {
         let n: u64 = e.parse().ok()?;
         if n == 0 || size == 0 {
@@ -842,7 +853,7 @@ async fn put(state: &BridgeState, req: Request<Incoming>, segs: Vec<String>) -> 
         Ok(_) => true,
         Err(_) => false,
     };
-    match write_body_to_file(req.into_body(), &path).await {
+    match write_body_atomic(req.into_body(), &path).await {
         Ok(_) => status(if existed {
             StatusCode::NO_CONTENT
         } else {
@@ -956,43 +967,256 @@ fn is_link(m: &std::fs::Metadata) -> bool {
 /// Root a copy source is confined to: `(host root, canonical host root)`.
 type CopyBounds<'a> = (&'a Path, &'a Path);
 
+/// The filesystem steps of a MOVE or COPY, so tests can make any of them fail.
+pub(super) trait TransferOps: Sync {
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::copy(from, to).map(drop)
+    }
+}
+
+/// The real host filesystem.
+pub(super) struct HostOps;
+
+impl TransferOps for HostOps {}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Mode {
+    Move,
+    /// `shallow`: `Depth: 0` (a directory is copied without its members).
+    Copy { shallow: bool },
+}
+
+/// What a MOVE or COPY did.
+#[derive(Debug, Default)]
+pub(super) struct Transferred {
+    /// The destination existed and was replaced.
+    pub(super) replaced: bool,
+    /// Source members a cross-volume MOVE could not carry over, relative to the source, with
+    /// the reason. They (and the folders holding them) stay at the source.
+    pub(super) left_behind: Vec<(PathBuf, StatusCode)>,
+}
+
+/// Source entries a copy wrote to the destination, for a cross-volume MOVE to remove afterwards.
+#[derive(Default)]
+struct CopyLog {
+    /// `(source path, is a real directory)`, members before their folder.
+    copied: Vec<(PathBuf, bool)>,
+    /// Links leaving the root, which are never copied.
+    skipped: Vec<PathBuf>,
+}
+
 /// Copy a file or directory tree (following symlinks that stay inside `bounds`, skipping
-/// links that leave it and Finder litter). Blocking.
+/// links that leave it). COPY also skips Finder litter and the bridge's temporary entries,
+/// which macOS never sees; a MOVE copies them, like the rename it stands in for would move
+/// them. With a `log`, every copied source entry is recorded. Blocking.
 fn copy_tree(
+    ops: &dyn TransferOps,
     src: &Path,
     dst: &Path,
-    shallow: bool,
+    mode: Mode,
     depth: usize,
     bounds: CopyBounds<'_>,
+    mut log: Option<&mut CopyLog>,
 ) -> io::Result<()> {
     if depth > MAX_COPY_DEPTH {
         return Err(io::Error::other("directory tree too deep"));
     }
-    if is_link(&std::fs::symlink_metadata(src)?) && !resolves_inside(bounds.1, bounds.0, src)? {
+    let link = is_link(&std::fs::symlink_metadata(src)?);
+    if link && !resolves_inside(bounds.1, bounds.0, src)? {
         if depth == 0 {
             return Err(escape_error());
         }
         // A link nested in the tree that leaves the root: never copy its target.
+        if let Some(log) = log {
+            log.skipped.push(src.to_path_buf());
+        }
         return Ok(());
     }
     let m = std::fs::metadata(src)?;
     if !m.is_dir() {
-        std::fs::copy(src, dst)?;
+        ops.copy_file(src, dst)?;
+        if let Some(log) = log {
+            log.copied.push((src.to_path_buf(), false));
+        }
         return Ok(());
     }
     std::fs::create_dir(dst)?;
-    if shallow {
+    if mode == (Mode::Copy { shallow: true }) {
         return Ok(());
     }
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_str().is_some_and(litter::is_litter_name) {
-            continue;
+    {
+        // What a followed link points to stays where it is (a MOVE only moves the link
+        // entry), so nothing below a link is recorded for removal.
+        let mut child_log = if link { None } else { log.as_deref_mut() };
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if mode != Mode::Move
+                && name
+                    .to_str()
+                    .is_some_and(|n| litter::is_litter_name(n) || safe_fs::is_temp_name(n))
+            {
+                continue;
+            }
+            copy_tree(
+                ops,
+                &entry.path(),
+                &dst.join(&name),
+                mode,
+                depth + 1,
+                bounds,
+                child_log.as_deref_mut(),
+            )?;
         }
-        copy_tree(&entry.path(), &dst.join(&name), false, depth + 1, bounds)?;
+    }
+    if let Some(log) = log {
+        log.copied.push((src.to_path_buf(), !link));
     }
     Ok(())
+}
+
+/// Remove a file or a link entry (never what a link points to). Blocking.
+fn remove_entry(path: &Path) -> io::Result<()> {
+    // Windows directory symlinks / junctions need remove_dir.
+    std::fs::remove_file(path).or_else(|e| std::fs::remove_dir(path).map_err(|_| e))
+}
+
+/// Replace the existing `dst` with what `install` puts there: `dst` is first renamed aside to a
+/// temporary name in its folder (atomic, same volume), and deleted only after `install`
+/// succeeded. If `install` fails, the old entry is renamed back. Blocking.
+fn swap_in(
+    ops: &dyn TransferOps,
+    dst: &Path,
+    install: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let aside = temp_path(parent, "aside");
+    ops.rename(dst, &aside)?;
+    if let Err(e) = install() {
+        if let Err(re) = ops.rename(&aside, dst) {
+            tracing::error!(
+                "host bridge: could not put {} back from {}: {re}",
+                dst.display(),
+                aside.display()
+            );
+        }
+        return Err(e);
+    }
+    if let Err(e) = remove_path(&aside) {
+        tracing::warn!(
+            "host bridge: replaced {} but could not delete the old copy {}: {e}",
+            dst.display(),
+            aside.display()
+        );
+    }
+    Ok(())
+}
+
+/// Rename `from` onto `to` (which may exist). A plain file replaces a plain file with one
+/// atomic rename (Finder's safe save: PUT a temporary file, MOVE it over the original);
+/// anything else goes through [`swap_in`]. Blocking.
+fn rename_over(
+    ops: &dyn TransferOps,
+    from: &Path,
+    to: &Path,
+    existing: Option<&std::fs::Metadata>,
+) -> io::Result<()> {
+    match existing {
+        None => ops.rename(from, to),
+        Some(dst) if dst.is_file() && std::fs::symlink_metadata(from)?.is_file() => {
+            ops.rename(from, to)
+        }
+        Some(_) => swap_in(ops, to, || ops.rename(from, to)),
+    }
+}
+
+/// MOVE or COPY `src` to `dst` (whose parent exists). An existing destination is replaced only
+/// once the new entry is complete; whatever fails, it is either still there or replaced, never
+/// lost. Blocking.
+pub(super) fn transfer(
+    ops: &dyn TransferOps,
+    src: &Path,
+    dst: &Path,
+    mode: Mode,
+    overwrite: bool,
+    bounds: CopyBounds<'_>,
+) -> io::Result<Transferred> {
+    let existing = std::fs::symlink_metadata(dst).ok();
+    let replaced = existing.is_some();
+    if replaced && !overwrite {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    if mode == Mode::Move {
+        match rename_over(ops, src, dst, existing.as_ref()) {
+            Ok(()) => {
+                return Ok(Transferred {
+                    replaced,
+                    left_behind: Vec::new(),
+                });
+            }
+            // Different volumes: copy, then remove the source below.
+            Err(e) if is_cross_device(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // Copy into a staging entry next to the destination, so a failed copy never leaves a
+    // partial tree under the destination's name, and the destination is untouched until the
+    // copy is complete.
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let stage = temp_path(parent, "stage");
+    let mut log = CopyLog::default();
+    let logged = (mode == Mode::Move).then_some(&mut log);
+    if let Err(e) = copy_tree(ops, src, &stage, mode, 0, bounds, logged)
+        .and_then(|()| rename_over(ops, &stage, dst, existing.as_ref()))
+    {
+        if std::fs::symlink_metadata(&stage).is_ok()
+            && let Err(re) = remove_path(&stage)
+        {
+            tracing::warn!(
+                "host bridge: could not remove the partial copy {}: {re}",
+                stage.display()
+            );
+        }
+        return Err(e);
+    }
+    let mut left_behind: Vec<(PathBuf, StatusCode)> = log
+        .skipped
+        .iter()
+        .map(|p| (p.clone(), StatusCode::FORBIDDEN))
+        .collect();
+    if mode == Mode::Move {
+        // Remove exactly what was copied. A folder that still holds a member that could not be
+        // copied (or one that appeared meanwhile) is not empty, so it stays.
+        for (path, is_dir) in &log.copied {
+            let removed = if *is_dir {
+                std::fs::remove_dir(path)
+            } else {
+                remove_entry(path)
+            };
+            match removed {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) if *is_dir => {}
+                Err(e) => left_behind.push((path.clone(), super::io_status(&e))),
+            }
+        }
+    }
+    let left_behind = left_behind
+        .into_iter()
+        .filter_map(|(p, code)| Some((p.strip_prefix(src).ok()?.to_path_buf(), code)))
+        .collect();
+    Ok(Transferred {
+        replaced,
+        left_behind,
+    })
 }
 
 fn is_cross_device(e: &io::Error) -> bool {
@@ -1096,8 +1320,10 @@ async fn move_or_copy(
         if existed && !overwrite {
             return status(StatusCode::PRECONDITION_FAILED);
         }
-        if let Err(e) = tokio::fs::write(&path, &data).await {
-            return status(io_status(&e));
+        match tokio::task::spawn_blocking(move || safe_fs::write_bytes_atomic(&path, &data)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return status(io_status(&e)),
+            Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
         }
         if is_move {
             state.litter.remove_tree(&sk);
@@ -1140,7 +1366,8 @@ async fn move_or_copy(
     if let Err(code) = confine(&src_root, &src_path, src_last).await {
         return status(code);
     }
-    // The destination entry is replaced (removed first), so only its parent must stay inside.
+    // The destination entry is replaced (renamed aside, never written through), so only its
+    // parent must stay inside.
     if let Err(code) = confine(&dst_root, &dst_path, Last::Entry).await {
         return status(if code == StatusCode::NOT_FOUND {
             StatusCode::CONFLICT
@@ -1177,40 +1404,49 @@ async fn move_or_copy(
         return status(StatusCode::CONFLICT);
     }
 
-    let result = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+    let mode = if is_move {
+        Mode::Move
+    } else {
+        Mode::Copy { shallow }
+    };
+    let result = tokio::task::spawn_blocking(move || -> io::Result<Transferred> {
         let canon_src_root = std::fs::canonicalize(&src_host_root)?;
         let bounds: CopyBounds<'_> = (&src_host_root, &canon_src_root);
-        let existed = std::fs::symlink_metadata(&dst_path).is_ok();
-        if existed {
-            if !overwrite {
-                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-            }
-            remove_path(&dst_path)?;
-        }
-        if is_move {
-            match std::fs::rename(&src_path, &dst_path) {
-                Ok(()) => {}
-                Err(e) if is_cross_device(&e) => {
-                    copy_tree(&src_path, &dst_path, false, 0, bounds)?;
-                    remove_path(&src_path)?;
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
-            copy_tree(&src_path, &dst_path, shallow, 0, bounds)?;
-        }
-        Ok(existed)
+        transfer(&HostOps, &src_path, &dst_path, mode, overwrite, bounds)
     })
     .await;
     match result {
-        Ok(Ok(existed)) => {
+        Ok(Ok(done)) => {
             let (sk, dk) = (litter::key(&segs), litter::key(&dst_segs));
             if is_move {
                 state.litter.rename_tree(&sk, &dk);
             } else {
                 state.litter.copy_tree(&sk, &dk);
             }
-            created_or_replaced(existed)
+            if done.left_behind.is_empty() {
+                return created_or_replaced(done.replaced);
+            }
+            // RFC 4918 9.9.4: the members that could not be moved, each with its error. They
+            // stay at the source, so nothing is lost.
+            let mut out = String::new();
+            for (rel, code) in &done.left_behind {
+                let mut member = segs.clone();
+                member.extend(
+                    rel.components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+                );
+                out.push_str(&format!(
+                    "<D:response><D:href>{}</D:href><D:status>HTTP/1.1 {} {}</D:status></D:response>",
+                    xml_escape(&href(state, &member, false)),
+                    code.as_u16(),
+                    code.canonical_reason().unwrap_or("")
+                ));
+            }
+            tracing::info!(
+                "host bridge: MOVE left {} member(s) at the source that cannot be moved",
+                done.left_behind.len()
+            );
+            multistatus(out)
         }
         Ok(Err(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
             status(StatusCode::PRECONDITION_FAILED)
@@ -1293,10 +1529,422 @@ mod unit_tests {
     }
 
     #[test]
+    fn range_edge_cases() {
+        // Suffix of zero bytes can never be satisfied.
+        assert_eq!(parse_range("bytes=-0", 100), Some(Err(())));
+        assert_eq!(parse_range("bytes=-0", 0), Some(Err(())));
+        // Last-byte before first-byte is invalid syntax: ignored, the whole file is served.
+        assert_eq!(parse_range("bytes=5-2", 100), None);
+        // First byte at or beyond the end.
+        assert_eq!(parse_range("bytes=100-200", 100), Some(Err(())));
+        assert_eq!(parse_range("bytes=500-", 100), Some(Err(())));
+        // Empty file: nothing is satisfiable, and nothing underflows.
+        assert_eq!(parse_range("bytes=0-0", 0), Some(Err(())));
+        assert_eq!(parse_range("bytes=0-", 0), Some(Err(())));
+        assert_eq!(parse_range("bytes=-5", 0), Some(Err(())));
+        // Suffix ranges, including one longer than the file.
+        assert_eq!(parse_range("bytes=-1", 100), Some(Ok((99, 99))));
+        assert_eq!(parse_range("bytes=-100", 100), Some(Ok((0, 99))));
+        assert_eq!(parse_range("bytes=-1000", 100), Some(Ok((0, 99))));
+        assert_eq!(parse_range("bytes=-1", 1), Some(Ok((0, 0))));
+        assert_eq!(
+            parse_range(&format!("bytes=-{}", u64::MAX), 100),
+            Some(Ok((0, 99)))
+        );
+        // Last byte position past the end is clamped.
+        assert_eq!(parse_range("bytes=99-", 100), Some(Ok((99, 99))));
+        assert_eq!(parse_range(&format!("bytes=0-{}", u64::MAX), 10), Some(Ok((0, 9))));
+        // Malformed, overflowing, signed, or multiple ranges: ignored.
+        for h in [
+            "bytes=",
+            "bytes=-",
+            "bytes=a-b",
+            "bytes=99999999999999999999999-",
+            "bytes=0-99999999999999999999999",
+            "bytes=+5-",
+            "bytes=5-+9",
+            "bytes=-+5",
+            "bytes=0-1,4-5",
+            "bytes=0-0,-1",
+        ] {
+            assert_eq!(parse_range(h, 100), None, "{h}");
+        }
+        assert_eq!(parse_range(" bytes= 2 - 3 ", 100), Some(Ok((2, 3))));
+    }
+
+    #[test]
     fn drive_roots() {
         assert!(is_windows_drive_root(Path::new(r"C:\")));
         assert!(is_windows_drive_root(Path::new("d:")));
         assert!(!is_windows_drive_root(Path::new(r"C:\Users")));
         assert!(!is_windows_drive_root(Path::new("/")));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MOVE / COPY never lose an existing destination or source data.
+
+    use std::sync::atomic::AtomicUsize;
+
+    /// [`TransferOps`] with injected failures.
+    #[derive(Default)]
+    struct Faults {
+        /// Renames from these paths fail like a file another program holds open.
+        locked: Vec<PathBuf>,
+        /// Renames from these paths report another volume (forces the copy path).
+        other_volume: Vec<PathBuf>,
+        /// The copy of the n-th file (0-based) fails like a full disk.
+        fail_copy: Option<usize>,
+        copies: AtomicUsize,
+    }
+
+    impl TransferOps for Faults {
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            if self.other_volume.iter().any(|p| p == from) {
+                return Err(io::Error::from(io::ErrorKind::CrossesDevices));
+            }
+            if self.locked.iter().any(|p| p == from) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "in use by another program",
+                ));
+            }
+            std::fs::rename(from, to)
+        }
+
+        fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+            let n = self.copies.fetch_add(1, Ordering::SeqCst);
+            if self.fail_copy == Some(n) {
+                // Leave a partial file behind, like a copy that ran out of space.
+                std::fs::write(to, b"partial")?;
+                return Err(io::Error::other("no space left on device"));
+            }
+            std::fs::copy(from, to).map(drop)
+        }
+    }
+
+    struct Tree {
+        root: PathBuf,
+        canon: PathBuf,
+    }
+
+    impl Tree {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "wsm-dav-transfer-{}",
+                wsm_integration::random_token_hex(8).unwrap()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let canon = std::fs::canonicalize(&root).unwrap();
+            Self { root, canon }
+        }
+
+        fn p(&self, rel: &str) -> PathBuf {
+            rel.split('/').fold(self.root.clone(), |p, s| p.join(s))
+        }
+
+        fn write(&self, rel: &str, data: &str) {
+            let p = self.p(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        }
+
+        fn read(&self, rel: &str) -> String {
+            std::fs::read_to_string(self.p(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+        }
+
+        fn exists(&self, rel: &str) -> bool {
+            std::fs::symlink_metadata(self.p(rel)).is_ok()
+        }
+
+        /// No staging or set-aside entries anywhere in the tree.
+        fn assert_no_temp(&self) {
+            fn walk(d: &Path) {
+                for e in std::fs::read_dir(d).unwrap() {
+                    let e = e.unwrap();
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    assert!(!safe_fs::is_temp_name(&name), "left behind: {}", e.path().display());
+                    if e.file_type().unwrap().is_dir() {
+                        walk(&e.path());
+                    }
+                }
+            }
+            walk(&self.root);
+        }
+
+        fn run(
+            &self,
+            ops: &Faults,
+            src: &str,
+            dst: &str,
+            mode: Mode,
+            overwrite: bool,
+        ) -> io::Result<Transferred> {
+            transfer(
+                ops,
+                &self.p(src),
+                &self.p(dst),
+                mode,
+                overwrite,
+                (&self.root, &self.canon),
+            )
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn finder_safe_save_replaces_the_file_atomically() {
+        let t = Tree::new();
+        t.write("doc.txt", "old");
+        t.write(".doc.txt.sb-1234", "new");
+        let done = t
+            .run(&Faults::default(), ".doc.txt.sb-1234", "doc.txt", Mode::Move, true)
+            .unwrap();
+        assert!(done.replaced && done.left_behind.is_empty());
+        assert_eq!(t.read("doc.txt"), "new");
+        assert!(!t.exists(".doc.txt.sb-1234"));
+        t.assert_no_temp();
+    }
+
+    #[test]
+    fn failed_rename_keeps_the_replaced_file() {
+        let t = Tree::new();
+        t.write("a.txt", "source");
+        t.write("b.txt", "destination");
+        let ops = Faults {
+            locked: vec![t.p("a.txt")],
+            ..Default::default()
+        };
+        assert!(t.run(&ops, "a.txt", "b.txt", Mode::Move, true).is_err());
+        assert_eq!(t.read("a.txt"), "source");
+        assert_eq!(t.read("b.txt"), "destination");
+        t.assert_no_temp();
+    }
+
+    #[test]
+    fn failed_rename_puts_the_replaced_folder_back() {
+        let t = Tree::new();
+        t.write("new/a.txt", "a");
+        t.write("old/keep.txt", "precious");
+        t.write("old/deep/er.txt", "also precious");
+        let ops = Faults {
+            locked: vec![t.p("new")],
+            ..Default::default()
+        };
+        assert!(t.run(&ops, "new", "old", Mode::Move, true).is_err());
+        assert_eq!(t.read("old/keep.txt"), "precious");
+        assert_eq!(t.read("old/deep/er.txt"), "also precious");
+        assert_eq!(t.read("new/a.txt"), "a");
+        t.assert_no_temp();
+
+        // A file over a folder and a folder over a file go through the same swap.
+        t.write("f.txt", "file");
+        let ops = Faults {
+            locked: vec![t.p("f.txt")],
+            ..Default::default()
+        };
+        assert!(t.run(&ops, "f.txt", "old", Mode::Move, true).is_err());
+        assert_eq!(t.read("old/keep.txt"), "precious");
+        t.assert_no_temp();
+    }
+
+    #[test]
+    fn destination_that_cannot_be_set_aside_stays() {
+        let t = Tree::new();
+        t.write("new/a.txt", "a");
+        t.write("old/keep.txt", "precious");
+        let ops = Faults {
+            locked: vec![t.p("old")],
+            ..Default::default()
+        };
+        assert!(t.run(&ops, "new", "old", Mode::Move, true).is_err());
+        assert_eq!(t.read("old/keep.txt"), "precious");
+        assert_eq!(t.read("new/a.txt"), "a");
+        t.assert_no_temp();
+    }
+
+    #[test]
+    fn replacing_moves_succeed_and_clean_up() {
+        let t = Tree::new();
+        t.write("new/a.txt", "a");
+        t.write("old/keep.txt", "gone");
+        let done = t.run(&Faults::default(), "new", "old", Mode::Move, true).unwrap();
+        assert!(done.replaced);
+        assert_eq!(t.read("old/a.txt"), "a");
+        assert!(!t.exists("old/keep.txt") && !t.exists("new"));
+        t.write("f.txt", "file");
+        t.run(&Faults::default(), "f.txt", "old", Mode::Move, true).unwrap();
+        assert_eq!(t.read("old"), "file");
+        t.write("d/x.txt", "x");
+        t.run(&Faults::default(), "d", "old", Mode::Move, true).unwrap();
+        assert_eq!(t.read("old/x.txt"), "x");
+        t.assert_no_temp();
+    }
+
+    #[test]
+    fn overwrite_f_never_touches_the_destination() {
+        let t = Tree::new();
+        t.write("a.txt", "a");
+        t.write("b.txt", "b");
+        for mode in [Mode::Move, Mode::Copy { shallow: false }] {
+            let e = t.run(&Faults::default(), "a.txt", "b.txt", mode, false).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!((t.read("a.txt"), t.read("b.txt")), ("a".into(), "b".into()));
+    }
+
+    #[test]
+    fn failed_copy_keeps_the_replaced_destination() {
+        let t = Tree::new();
+        for i in 0..4 {
+            t.write(&format!("src/f{i}.txt"), "new");
+        }
+        t.write("dst/keep.txt", "precious");
+        let ops = Faults {
+            fail_copy: Some(2),
+            ..Default::default()
+        };
+        let mode = Mode::Copy { shallow: false };
+        assert!(t.run(&ops, "src", "dst", mode, true).is_err());
+        assert_eq!(t.read("dst/keep.txt"), "precious");
+        assert!(!t.exists("dst/f0.txt"));
+        t.assert_no_temp();
+
+        // A file copy over a file, too.
+        t.write("one.txt", "new");
+        t.write("two.txt", "precious");
+        let ops = Faults {
+            fail_copy: Some(0),
+            ..Default::default()
+        };
+        assert!(t.run(&ops, "one.txt", "two.txt", mode, true).is_err());
+        assert_eq!(t.read("two.txt"), "precious");
+        t.assert_no_temp();
+
+        // And it replaces once it works.
+        let done = t.run(&Faults::default(), "src", "dst", mode, true).unwrap();
+        assert!(done.replaced);
+        assert_eq!(t.read("dst/f3.txt"), "new");
+        assert!(!t.exists("dst/keep.txt"));
+        assert_eq!(t.read("src/f0.txt"), "new");
+        t.assert_no_temp();
+    }
+
+    #[test]
+    fn failed_cross_volume_move_keeps_source_and_destination() {
+        let t = Tree::new();
+        for i in 0..3 {
+            t.write(&format!("src/f{i}.txt"), "data");
+        }
+        t.write("dst/keep.txt", "precious");
+        let ops = Faults {
+            other_volume: vec![t.p("src")],
+            fail_copy: Some(1),
+            ..Default::default()
+        };
+        assert!(t.run(&ops, "src", "dst", Mode::Move, true).is_err());
+        assert_eq!(t.read("dst/keep.txt"), "precious");
+        for i in 0..3 {
+            assert_eq!(t.read(&format!("src/f{i}.txt")), "data");
+        }
+        // Without an existing destination, no partial tree appears under its name either.
+        let ops = Faults {
+            other_volume: vec![t.p("src")],
+            fail_copy: Some(1),
+            ..Default::default()
+        };
+        assert!(t.run(&ops, "src", "fresh", Mode::Move, true).is_err());
+        assert!(!t.exists("fresh"));
+        t.assert_no_temp();
+    }
+
+    #[test]
+    fn cross_volume_move_replaces_and_removes_the_source() {
+        let t = Tree::new();
+        t.write("src/a.txt", "a");
+        t.write("src/sub/b.txt", "b");
+        t.write("src/.hidden", "real host file, not Finder litter");
+        t.write("dst/old.txt", "old");
+        let ops = Faults {
+            other_volume: vec![t.p("src")],
+            ..Default::default()
+        };
+        let done = t.run(&ops, "src", "dst", Mode::Move, true).unwrap();
+        assert!(done.replaced && done.left_behind.is_empty(), "{done:?}");
+        assert_eq!(t.read("dst/a.txt"), "a");
+        assert_eq!(t.read("dst/sub/b.txt"), "b");
+        assert_eq!(t.read("dst/.hidden"), "real host file, not Finder litter");
+        assert!(!t.exists("dst/old.txt"));
+        assert!(!t.exists("src"));
+        t.assert_no_temp();
+
+        // A single file.
+        t.write("x.txt", "x");
+        let ops = Faults {
+            other_volume: vec![t.p("x.txt")],
+            ..Default::default()
+        };
+        let done = t.run(&ops, "x.txt", "y.txt", Mode::Move, true).unwrap();
+        assert!(!done.replaced);
+        assert_eq!(t.read("y.txt"), "x");
+        assert!(!t.exists("x.txt"));
+    }
+
+    #[test]
+    fn cross_volume_move_leaves_uncopyable_members_at_the_source() {
+        let t = Tree::new();
+        let outside = Tree::new();
+        outside.write("secret.txt", "outside the root");
+        t.write("shared/target.txt", "inside the root");
+        t.write("src/a.txt", "a");
+        t.write("src/sub/b.txt", "b");
+        t.write("src/sub/c.txt", "c");
+        if !super::super::tests::make_dir_link(&t.p("src/sub/escape"), &outside.root)
+            || !super::super::tests::make_dir_link(&t.p("src/inner"), &t.p("shared"))
+        {
+            eprintln!("skipped: cannot create directory links here");
+            return;
+        }
+        let ops = Faults {
+            other_volume: vec![t.p("src")],
+            ..Default::default()
+        };
+        let done = t.run(&ops, "src", "dst", Mode::Move, true).unwrap();
+        let rel: Vec<_> = done.left_behind.iter().map(|(p, c)| (p.clone(), *c)).collect();
+        assert_eq!(
+            rel,
+            vec![(Path::new("sub").join("escape"), StatusCode::FORBIDDEN)]
+        );
+        // Everything copied moved; the link that leaves the root stays, with its folders.
+        assert_eq!(t.read("dst/a.txt"), "a");
+        assert_eq!(t.read("dst/sub/b.txt"), "b");
+        assert!(!t.exists("dst/sub/escape"));
+        assert!(!t.exists("src/a.txt") && !t.exists("src/sub/b.txt"));
+        assert!(t.exists("src/sub/escape"));
+        assert_eq!(t.read("src/sub/escape/secret.txt"), "outside the root");
+        // A link inside the root is copied by content; only the link entry is removed and
+        // what it points to stays.
+        assert_eq!(t.read("dst/inner/target.txt"), "inside the root");
+        assert!(!t.exists("src/inner"));
+        assert_eq!(t.read("shared/target.txt"), "inside the root");
+        assert_eq!(outside.read("secret.txt"), "outside the root");
+        t.assert_no_temp();
+    }
+
+    #[test]
+    fn copy_skips_litter_and_bridge_temporaries() {
+        let t = Tree::new();
+        t.write("src/a.txt", "a");
+        t.write("src/.DS_Store", "litter");
+        t.write("src/.orchard-tmp-put-1-2", "half an upload");
+        t.run(&Faults::default(), "src", "dst", Mode::Copy { shallow: false }, true)
+            .unwrap();
+        assert!(t.exists("dst/a.txt"));
+        assert!(!t.exists("dst/.DS_Store"));
+        assert!(!t.exists("dst/.orchard-tmp-put-1-2"));
     }
 }

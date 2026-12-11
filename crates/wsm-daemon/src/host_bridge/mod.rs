@@ -29,6 +29,7 @@ mod changes;
 mod interop;
 mod litter;
 mod ports;
+mod safe_fs;
 mod webdav;
 
 #[cfg(test)]
@@ -37,7 +38,7 @@ mod tests;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -511,24 +512,6 @@ async fn read_body_limited(body: Incoming, max: usize) -> std::result::Result<By
         }
     }
     Ok(Bytes::from(kept))
-}
-
-/// Stream a request body into `path` (truncating). Returns bytes written.
-async fn write_body_to_file(body: Incoming, path: &Path) -> std::io::Result<u64> {
-    use tokio::io::AsyncWriteExt;
-    let file = tokio::fs::File::create(path).await?;
-    let mut out = tokio::io::BufWriter::with_capacity(256 * 1024, file);
-    let mut body = body;
-    let mut total = 0u64;
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(std::io::Error::other)?;
-        if let Ok(data) = frame.into_data() {
-            out.write_all(&data).await?;
-            total += data.len() as u64;
-        }
-    }
-    out.flush().await?;
-    Ok(total)
 }
 
 /// Body streaming `len` bytes of `file` from its current position.

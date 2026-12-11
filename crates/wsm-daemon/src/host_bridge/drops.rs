@@ -4,9 +4,7 @@ use hyper::body::Incoming;
 use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
 
-use super::{
-    Body, BridgeState, decode_segment, file_body, full, ports, status, write_body_to_file,
-};
+use super::{Body, BridgeState, decode_segment, file_body, full, ports, status};
 
 pub(super) async fn handle(
     state: &BridgeState,
@@ -83,11 +81,11 @@ pub(super) async fn handle(
             return status(StatusCode::INTERNAL_SERVER_ERROR);
         }
         let path = dir.join(name);
-        return match write_body_to_file(req.into_body(), &path).await {
+        // A failed upload leaves no partial file and keeps an earlier drop of the same name.
+        return match super::safe_fs::write_body_atomic(req.into_body(), &path).await {
             Ok(_) => Response::new(full(format!("{}\n", path.display()))),
             Err(e) => {
                 tracing::warn!("host bridge: drop from macOS {}: {e}", path.display());
-                let _ = tokio::fs::remove_file(&path).await;
                 status(StatusCode::INTERNAL_SERVER_ERROR)
             }
         };

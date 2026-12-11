@@ -3,6 +3,16 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Fixed
+- Host drives (WebDAV): MOVE and COPY with `Overwrite: T` no longer delete the existing destination first. It is renamed aside, the new item is moved or copied into place, and only then is the old one deleted; if the rename fails (a file open in another Windows program, access denied) or a copy fails part way (disk full), the old item is put back.
+- Host drives: COPY and moves between drives copy into a temporary name first, so a failed copy never leaves a partial file or folder under the destination name.
+- Host drives: saving a file from macOS (PUT) writes the new content to a temporary file next to it and replaces the original only once the upload is complete. An interrupted save keeps the original. On Windows the replace uses `ReplaceFileW`, which keeps the file's attributes, ACL and creation time; a file another program holds open is updated in place once the upload is complete.
+- Host drives: a MOVE between drives no longer deletes source members it could not copy (links that point outside the shared folder). They stay at the source and the reply is 207 Multi-Status listing them. Real files with Finder metadata names (for example `.hidden` or `Backups.backupdb`) are now moved too, as a move on the same drive does.
+- Host drives: the bridge's temporary files are never listed in Finder.
+- Host drives: a `Range` header with several ranges, or with a `+` sign, is ignored and the whole file is sent.
+
 ## [0.1.4] - 2026-12-11
 
 ### Added
