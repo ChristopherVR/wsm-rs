@@ -96,6 +96,27 @@ Reimplemented from WSM's documented behavior without copying code: the port move
 of 100 (`crates/wsm-core/src/ports.rs`, after WSM PR #118) and the setup preflight checks
 (`crates/wsm-core/src/preflight.rs`).
 
+The unattended macOS install follows WSM's provisioner (`src/wsm-runtime/src/provisioner.cpp`,
+`src/wsm-runtime/include/wsm/provision_policy.hpp`, `src/wsm-guest/wsm-offline-setup.sh`, and
+WSM PRs #33, #99 and #103), Apache-2.0, Copyright 2026 mxhm11cr and WSM contributors. Orchard's
+files are independent implementations of that behavior, modified for Orchard, and each carries a
+header naming the WSM source it follows:
+
+- `scripts/provision/orchard-setup.sh`: the Recovery steps (erase by exclusion, target volume
+  check, `startosinstall`) and the offline first-boot setup (`dscl -f` account, Setup Assistant
+  keys, `kcpassword` automatic login), after `wsm-offline-setup.sh` and the provisioner's
+  scripts.
+- `crates/wsm-integration/src/provision/`: the colour verdict read from the Terminal window, the
+  geometry-only first-run card detection and its timing rules (WSM PR #99), the install and
+  first sign-in policies including the one cold restart after 300 seconds (WSM PR #103), and the
+  setup USB stick (WSM PR #33, built here as a FAT32 disk image instead of QEMU vvfat).
+- `crates/wsm-hypervisor/src/keys.rs`: the US keyboard qcode table and typing pace for QMP
+  `input-send-event`.
+- `crates/wsm-cli/src/provision.rs`: the stage driver.
+
+Orchard does not include WSM's Setup Assistant screenshot templates or test fixtures; it detects
+the first-run screen by geometry and the agent's report only.
+
 WSM's NOTICE file reads (its title dash replaced by a colon):
 
 ```text

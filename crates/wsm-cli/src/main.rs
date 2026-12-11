@@ -8,7 +8,7 @@ mod mcp;
 #[cfg(target_os = "windows")]
 mod ole_drag;
 mod parity;
-#[cfg(any(target_os = "linux", test))]
+mod provision;
 mod rfb;
 mod selfinstall;
 mod shell;
@@ -99,7 +99,8 @@ enum Commands {
     },
     /// Diagnose Windows (WHPX/DWM/WASAPI) or Linux (KVM/Wayland/PipeWire) host readiness.
     Doctor,
-    /// Terminal-first macOS OS provisioning (similar to `wsl --install`): reserves disk, fetches Apple Recovery, and boots headless.
+    /// Install macOS unattended (like `wsl --install`): fetches Apple's Recovery, installs macOS,
+    /// creates the `orchard` account and orchard-agent. Run it again to resume after a failure.
     InstallOs {
         /// Target macOS release (tahoe, sequoia, sonoma, ventura, monterey).
         #[arg(long, default_value = "tahoe")]
@@ -113,7 +114,18 @@ enum Commands {
         /// Continue even when the preflight (disk space, memory, hypervisor) finds a problem.
         #[arg(long, default_value_t = false)]
         force: bool,
+        /// Click through Disk Utility, the installer and Setup Assistant yourself in a window
+        /// (the guided install from before the unattended one).
+        #[arg(long, default_value_t = false)]
+        manual: bool,
+        /// Accept Apple's macOS software licence agreement without asking (for scripts). The
+        /// unattended install runs Apple's installer with `--agreetolicense` on your behalf.
+        #[arg(long, default_value_t = false)]
+        accept_macos_license: bool,
     },
+    /// Re-run only the first-boot setup on an installed disk: the `orchard` account and its
+    /// automatic login, Setup Assistant skipped, orchard-agent (like WSM's "Repair").
+    Repair,
     /// One-step zero-config setup (or power-user custom runtime overrides).
     Setup {
         /// Target macOS release to provision (tahoe, sequoia, sonoma, ventura, monterey).
@@ -172,6 +184,10 @@ enum Commands {
         /// them hidden). They are hidden again when the window closes.
         #[arg(long, default_value_t = false)]
         desktop: bool,
+        /// Open the window at once, without waiting for macOS to sign in (used while
+        /// `wsm install-os` drives macOS Recovery).
+        #[arg(long, default_value_t = false, hide = true)]
+        no_wait: bool,
     },
     /// Stop the background macOS VM.
     Stop {
@@ -716,6 +732,7 @@ fn may_start_vm(cmd: &Commands) -> bool {
             | Commands::Safari { .. }
             | Commands::Mcp { .. }
             | Commands::InstallOs { .. }
+            | Commands::Repair
             | Commands::Login { .. }
             | Commands::MountHost
             | Commands::Trim { .. }
@@ -914,7 +931,13 @@ async fn run() -> Result<()> {
             disk_gb,
             headless,
             force,
-        } => cmd_install_os(config, &cfg_path, &macos, disk_gb, headless, force).await,
+            manual,
+            accept_macos_license,
+        } => {
+            let opts = InstallOsOptions { headless, force, manual, accept_macos_license };
+            cmd_install_os(config, &cfg_path, &macos, disk_gb, opts).await
+        }
+        Commands::Repair => cmd_repair(config).await,
         Commands::Setup {
             macos,
             download,
@@ -962,9 +985,9 @@ async fn run() -> Result<()> {
             }
             Ok(())
         }
-        Commands::View { addr, win_frame, desktop } => {
+        Commands::View { addr, win_frame, desktop, no_wait } => {
             let addr = addr.unwrap_or_else(|| config.daemon.vnc_addr.clone());
-            let local = addr.starts_with("127.0.0.1:") || addr.starts_with("localhost:");
+            let local = !no_wait && (addr.starts_with("127.0.0.1:") || addr.starts_with("localhost:"));
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
             let mut desktop_shown = false;
             if local {
@@ -1011,6 +1034,12 @@ async fn run() -> Result<()> {
             Ok(())
         }
         Commands::Status { json } => {
+            if !json
+                && let Ok(Some(setup)) = wsm_core::setup_state::load(&wsm_core::default_data_dir())
+                && !setup.is_ready()
+            {
+                print_setup_status(&setup);
+            }
             let Ok(status) =
                 send_daemon_request(&config.daemon.control_addr, &DaemonRequest::Status).await
             else {
@@ -1834,16 +1863,50 @@ fn print_graphics_choice(
     }
 }
 
+/// `wsm install-os` switches.
+struct InstallOsOptions {
+    headless: bool,
+    force: bool,
+    manual: bool,
+    accept_macos_license: bool,
+}
+
 async fn cmd_install_os(
     mut config: WsmConfig,
     cfg_path: &Path,
     macos_release: &str,
     disk_gb: u32,
-    headless: bool,
-    force: bool,
+    opts: InstallOsOptions,
 ) -> Result<()> {
-    let release = MacOsRelease::parse(macos_release)?;
+    use wsm_core::setup_state::{self, SetupMode, SetupStage, SetupState};
     let data_dir = wsm_core::default_data_dir();
+    let existing = setup_state::load(&data_dir).unwrap_or(None);
+    if !opts.manual
+        && let Some(st) = existing.as_ref().filter(|s| s.is_ready() && s.mode != SetupMode::Repair)
+    {
+        println!(
+            "macOS is already installed by `wsm install-os` (finished {}).\n\
+             Use `wsm repair` to redo the account and agent setup, or `wsm start` to run it.",
+            provision::utc_stamp(st.updated_at)
+        );
+        return Ok(());
+    }
+    let disk_gb = existing
+        .as_ref()
+        .filter(|s| s.disk_gb >= 64 && !opts.manual)
+        .map_or(disk_gb, |s| s.disk_gb);
+
+    println!(
+        "=== Orchard (wsm-rs) macOS install ({}, {}) ===",
+        MacOsRelease::parse(macos_release)?.display_name(),
+        if opts.manual { "guided" } else { "unattended" }
+    );
+    // Apple's licence is accepted before anything is downloaded (unattended install only).
+    if !opts.manual {
+        ensure_macos_license_accepted(&data_dir, macos_release, opts.accept_macos_license)?;
+    }
+
+    let release = MacOsRelease::parse(macos_release)?;
     let recovery_dir = data_dir.join("runtime").join("recovery");
     let img_dir = data_dir.join("images");
     let disk_gb = disk_gb.max(64);
@@ -1851,7 +1914,7 @@ async fn cmd_install_os(
 
     // Preflight before anything is downloaded: a host that cannot run macOS should find out in
     // seconds, not after a long download.
-    install_preflight(&config, disk_gb, &recovery_dir, &qemu_img, force)?;
+    install_preflight(&config, disk_gb, &recovery_dir, &qemu_img, opts.force)?;
 
     std::fs::create_dir_all(&recovery_dir)?;
     std::fs::create_dir_all(&img_dir)?;
@@ -1859,7 +1922,6 @@ async fn cmd_install_os(
     provision_opencore(&mut config, false).await?;
     config.save(cfg_path)?;
 
-    println!("=== Orchard (wsm-rs) Terminal macOS Provisioning ({}) ===", release.display_name());
 
     // 1. Download Apple BaseSystem.dmg if not already present
     let dmg_path = recovery_dir.join("BaseSystem.dmg");
@@ -1926,23 +1988,252 @@ async fn cmd_install_os(
     } else {
         println!("[3/4] Virtual disk ready at {} ({} GiB reserved).", disk_path.display(), disk_gb);
     }
+    // The installer erases the disk the size of this image: use the image's real size.
+    let disk_gb = qemu_img_virtual_gb(&qemu_img, disk_path).unwrap_or(disk_gb);
 
-    // 4. Boot runtime via daemon
-    println!("[4/4] Starting hardware-accelerated macOS runtime...");
-    let resp = send_or_autostart(&config, &DaemonRequest::StartVm { gui: !headless }).await?;
-    print_response(resp);
-    if !headless {
-        println!("Opening native macOS display (use Disk Utility to erase the {disk_gb} GiB QEMU HARDDISK as APFS, then Install macOS).");
-        viewer::run_native_vnc_viewer(
-            &config.daemon.vnc_addr,
-            &config.daemon.guest_agent_addr,
-            "Orchard - macOS Setup",
-            false,
-        )?;
+    if opts.manual {
+        // The guided path keeps the older rule (recovery attached while the disk is small).
+        let _ = std::fs::remove_file(setup_state::setup_state_path(&data_dir));
+        let _ = std::fs::remove_file(setup_state::setup_stick_path(&data_dir));
+        println!("[4/4] Starting hardware-accelerated macOS runtime...");
+        let resp = send_or_autostart(&config, &DaemonRequest::StartVm { gui: !opts.headless }).await?;
+        print_response(resp);
+        if !opts.headless {
+            println!("Opening native macOS display (use Disk Utility to erase the {disk_gb} GiB QEMU HARDDISK as APFS, then Install macOS).");
+            viewer::run_native_vnc_viewer(
+                &config.daemon.vnc_addr,
+                &config.daemon.guest_agent_addr,
+                "Orchard - macOS Setup",
+                false,
+            )?;
+        } else {
+            println!("Running headless in background. Use `wsm status` or `wsm view` anytime.");
+        }
+        return Ok(());
+    }
+
+    // Unattended: resume a previous run where it stopped.
+    let now = setup_state::unix_now();
+    let mut state = match existing {
+        Some(s) if s.mode == SetupMode::Automatic => s,
+        _ => SetupState::new(SetupMode::Automatic, macos_release, disk_gb, now),
+    };
+    state.disk_gb = disk_gb;
+    let from = state.resume_stage();
+    // Never erase a disk that already holds a system this run did not start installing.
+    let used = std::fs::metadata(disk_path).map(|m| m.len()).unwrap_or(0);
+    if from == SetupStage::Preparing && used >= INSTALLED_DISK_BYTES {
+        anyhow::bail!(
+            "{} already holds data ({:.1} GiB), so `wsm install-os` will not erase it.\n\
+             - macOS is installed and only the account or agent is broken: run `wsm repair`.\n\
+             - To install from scratch, move or delete that file and run `wsm install-os` again.",
+            disk_path.display(),
+            used as f64 / (1u64 << 30) as f64
+        );
+    }
+    if from > SetupStage::Preparing {
+        println!("Continuing the earlier install at: {}", from.title());
+    }
+    state.enter(from.max(SetupStage::CreatingDisk), now);
+    setup_state::save(&data_dir, &state)?;
+    run_unattended(config, state, from, disk_gb, opts.headless).await
+}
+
+/// A disk image this large already holds a system (an empty qcow2 is under 1 MiB; Recovery's
+/// erase writes a few MiB).
+const INSTALLED_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The virtual size of a disk image in GiB, from `qemu-img info`.
+fn qemu_img_virtual_gb(qemu_img: &Path, image: &Path) -> Option<u32> {
+    let out = std::process::Command::new(qemu_img)
+        .args(["info", "--output=json", "-U"])
+        .arg(image)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_virtual_gb(&out.stdout)
+}
+
+fn parse_virtual_gb(json: &[u8]) -> Option<u32> {
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let bytes = v.get("virtual-size")?.as_u64()?;
+    u32::try_from(bytes / (1u64 << 30)).ok().filter(|gb| *gb > 0)
+}
+
+/// Run the VM-driven stages of the unattended install (or repair) in a blocking thread.
+async fn run_unattended(
+    config: WsmConfig,
+    state: wsm_core::setup_state::SetupState,
+    from: wsm_core::setup_state::SetupStage,
+    disk_gb: u32,
+    headless: bool,
+) -> Result<()> {
+    let data_dir = wsm_core::default_data_dir();
+    let token = wsm_integration::agent::load_or_create_agent_token()?;
+    let agent = prebuilt_agent(&data_dir).await;
+    // wsmd must be up: it starts and stops QEMU.
+    if let DaemonResponse::Error { message } = send_or_autostart(&config, &DaemonRequest::Status).await? {
+        anyhow::bail!("wsmd is not answering: {message}");
+    }
+    let mut state = state;
+    state.agent = match &agent {
+        Ok(a) => wsm_core::setup_state::AgentSource::Prebuilt {
+            version: env!("CARGO_PKG_VERSION").into(),
+            sha256: a.sha256.clone(),
+        },
+        Err(why) => wsm_core::setup_state::AgentSource::Missing { reason: why.clone() },
+    };
+    let opts = provision::ProvisionOptions {
+        data_dir: data_dir.clone(),
+        disk_gb,
+        agent_token: token.clone(),
+        bridge_port: config.daemon.bridge_drops_port,
+        agent_binary: agent.as_ref().ok().map(|a| a.bytes.clone()),
+        wsmhost: parity::WSMHOST_SHIM.as_bytes().to_vec(),
+        verbose: true,
+    };
+    println!("Progress is saved in {} and logged to {}.", wsm_core::setup_state::setup_state_path(&data_dir).display(),
+        wsm_core::setup_state::provision_log_path(&data_dir).display());
+    if headless {
+        println!("`wsm status` shows the progress from another terminal; `wsm view` shows the screen.");
     } else {
-        println!("Running headless in background. Use `wsm status` or `wsm view` anytime.");
+        println!("Watch the screen any time with `wsm view` (do not type into it while Orchard is typing).");
+    }
+    let rt = tokio::runtime::Handle::current();
+    let result = tokio::task::spawn_blocking(move || {
+        let io = provision::LiveGuest::new(config, rt, token);
+        let mut p = provision::Provisioner::new(io, state, opts);
+        let r = p.run(from);
+        (r, p.state.account_user.clone())
+    })
+    .await?;
+    let (result, user) = result;
+    let verified = result?;
+    let user = user.unwrap_or_else(|| provision::SETUP_USER.into());
+    println!("\nmacOS is installed and signs in automatically as `{user}`.");
+    println!(
+        "The account password is in {} (readable only by you).",
+        wsm_core::setup_state::account_file_path(&data_dir).display()
+    );
+    match agent {
+        Ok(_) if verified => println!("orchard-agent is running: try `wsm run Safari` or `wsm shell`."),
+        Ok(_) => println!("orchard-agent was installed but has not answered yet; check `wsm agent status`."),
+        Err(why) => println!(
+            "No prebuilt orchard-agent was available ({why}).\n\
+             To finish: open Terminal in macOS (`wsm view`), run `xcode-select --install`, then run \
+             `wsm agent bootstrap` here and paste the line it prints."
+        ),
     }
     Ok(())
+}
+
+/// The prebuilt orchard-agent for this version (`WSM_AGENT_BINARY` overrides), or why none.
+async fn prebuilt_agent(
+    data_dir: &Path,
+) -> std::result::Result<wsm_integration::provision::agent_asset::AgentBinary, String> {
+    use wsm_integration::provision::agent_asset;
+    match agent_asset::agent_from_env() {
+        Ok(Some(a)) => {
+            println!("Using orchard-agent from {} (sha256 {}).", a.origin, &a.sha256[..12]);
+            return Ok(a);
+        }
+        Ok(None) => {}
+        Err(e) => return Err(format!("{e:#}")),
+    }
+    let cache = data_dir.join("cache").join("orchard-agent");
+    match agent_asset::fetch_release_agent(env!("CARGO_PKG_VERSION"), &cache).await {
+        Ok(a) => {
+            println!("Fetched the prebuilt orchard-agent ({}, sha256 verified).", a.origin);
+            Ok(a)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Ask once (or take `--accept-macos-license`) and record the acceptance.
+fn ensure_macos_license_accepted(data_dir: &Path, macos: &str, flag: bool) -> Result<()> {
+    use std::io::IsTerminal as _;
+    use wsm_core::setup_state::{LicenseAcceptance, MACOS_LICENSE_URL, load_license_acceptance, save_license_acceptance};
+    if load_license_acceptance(data_dir).is_some_and(|r| r.macos == macos) && !flag {
+        return Ok(());
+    }
+    let method = if flag {
+        "flag"
+    } else {
+        println!(
+            "macOS is licensed by Apple under the macOS Software License Agreement:\n  {MACOS_LICENSE_URL}\n\
+             The unattended install runs Apple's installer with --agreetolicense, which accepts that\n\
+             agreement on your behalf. Use `wsm install-os --manual` to read and accept it in the installer yourself."
+        );
+        if !std::io::stdin().is_terminal() {
+            anyhow::bail!("accepting Apple's macOS licence needs an answer: pass --accept-macos-license, or run in a terminal");
+        }
+        print!("Do you accept Apple's macOS software licence agreement? Type yes to continue: ");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !line.trim().eq_ignore_ascii_case("yes") {
+            anyhow::bail!("the licence was not accepted; nothing was changed");
+        }
+        "prompt"
+    };
+    save_license_acceptance(
+        data_dir,
+        &LicenseAcceptance {
+            accepted_at: wsm_core::setup_state::unix_now(),
+            method: method.into(),
+            macos: macos.into(),
+            wsm_version: env!("CARGO_PKG_VERSION").into(),
+            license_url: MACOS_LICENSE_URL.into(),
+        },
+    )?;
+    Ok(())
+}
+
+/// `wsm repair`: only the first-boot setup, on a disk that already holds macOS.
+async fn cmd_repair(config: WsmConfig) -> Result<()> {
+    use wsm_core::setup_state::{self, SetupMode, SetupStage, SetupState};
+    let data_dir = wsm_core::default_data_dir();
+    let disk = std::fs::metadata(&config.vm.disk_image).map(|m| m.len()).unwrap_or(0);
+    if disk < INSTALLED_DISK_BYTES {
+        anyhow::bail!(
+            "{} does not hold an installed macOS yet; run `wsm install-os` first",
+            config.vm.disk_image.display()
+        );
+    }
+    let now = setup_state::unix_now();
+    let previous = setup_state::load(&data_dir).unwrap_or(None);
+    let mut state = SetupState::new(SetupMode::Repair, "", 0, now);
+    if let Some(p) = previous.filter(|p| p.mode == SetupMode::Repair && !p.is_ready()) {
+        state = p;
+    }
+    let from = state.resume_stage().max(SetupStage::FirstBootSetup);
+    state.enter(from, now);
+    setup_state::save(&data_dir, &state)?;
+    println!("Repairing the macOS first-boot setup (account, automatic login, Setup Assistant, orchard-agent).");
+    println!("macOS restarts into Recovery for a few minutes; save your work in macOS first.");
+    run_unattended(config, state, from, 0, true).await
+}
+
+/// Setup progress for `wsm status`.
+fn print_setup_status(st: &wsm_core::setup_state::SetupState) {
+    let now = wsm_core::setup_state::unix_now();
+    let what = match st.mode {
+        wsm_core::setup_state::SetupMode::Repair => "Repair",
+        _ => "Setup",
+    };
+    println!("{what}: {}", st.progress_line(now));
+    if let Some(e) = &st.error {
+        println!("  Stopped: {e}");
+        if let Some(p) = &st.error_screen {
+            println!("  Last screen: {}", p.display());
+        }
+        println!("  Run `wsm install-os` again to continue.");
+    } else if !st.in_progress(now) {
+        println!("  Not running right now: run `wsm install-os` to continue.");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2893,41 +3184,10 @@ fn read_password_masked(prompt: &str) -> Result<String> {
 
 /// Map a printable ASCII character to `(needs_shift, qemu_qcode)`.
 fn char_to_qmp_keys(ch: char) -> Option<(bool, &'static str)> {
-    Some(match ch {
-        'a' => (false, "a"), 'b' => (false, "b"), 'c' => (false, "c"), 'd' => (false, "d"),
-        'e' => (false, "e"), 'f' => (false, "f"), 'g' => (false, "g"), 'h' => (false, "h"),
-        'i' => (false, "i"), 'j' => (false, "j"), 'k' => (false, "k"), 'l' => (false, "l"),
-        'm' => (false, "m"), 'n' => (false, "n"), 'o' => (false, "o"), 'p' => (false, "p"),
-        'q' => (false, "q"), 'r' => (false, "r"), 's' => (false, "s"), 't' => (false, "t"),
-        'u' => (false, "u"), 'v' => (false, "v"), 'w' => (false, "w"), 'x' => (false, "x"),
-        'y' => (false, "y"), 'z' => (false, "z"),
-        'A' => (true, "a"), 'B' => (true, "b"), 'C' => (true, "c"), 'D' => (true, "d"),
-        'E' => (true, "e"), 'F' => (true, "f"), 'G' => (true, "g"), 'H' => (true, "h"),
-        'I' => (true, "i"), 'J' => (true, "j"), 'K' => (true, "k"), 'L' => (true, "l"),
-        'M' => (true, "m"), 'N' => (true, "n"), 'O' => (true, "o"), 'P' => (true, "p"),
-        'Q' => (true, "q"), 'R' => (true, "r"), 'S' => (true, "s"), 'T' => (true, "t"),
-        'U' => (true, "u"), 'V' => (true, "v"), 'W' => (true, "w"), 'X' => (true, "x"),
-        'Y' => (true, "y"), 'Z' => (true, "z"),
-        '0' => (false, "0"), '1' => (false, "1"), '2' => (false, "2"), '3' => (false, "3"),
-        '4' => (false, "4"), '5' => (false, "5"), '6' => (false, "6"), '7' => (false, "7"),
-        '8' => (false, "8"), '9' => (false, "9"),
-        ' ' => (false, "spc"),
-        '-' => (false, "minus"), '_' => (true, "minus"),
-        '=' => (false, "equal"), '+' => (true, "equal"),
-        '[' => (false, "bracket_left"), '{' => (true, "bracket_left"),
-        ']' => (false, "bracket_right"), '}' => (true, "bracket_right"),
-        '\\' => (false, "backslash"), '|' => (true, "backslash"),
-        ';' => (false, "semicolon"), ':' => (true, "semicolon"),
-        '\'' => (false, "apostrophe"), '"' => (true, "apostrophe"),
-        '`' => (false, "grave_accent"), '~' => (true, "grave_accent"),
-        ',' => (false, "comma"), '<' => (true, "comma"),
-        '.' => (false, "dot"), '>' => (true, "dot"),
-        '/' => (false, "slash"), '?' => (true, "slash"),
-        '!' => (true, "1"), '@' => (true, "2"), '#' => (true, "3"), '$' => (true, "4"),
-        '%' => (true, "5"), '^' => (true, "6"), '&' => (true, "7"), '*' => (true, "8"),
-        '(' => (true, "9"), ')' => (true, "0"),
-        _ => return None,
-    })
+    if ch.is_control() {
+        return None;
+    }
+    wsm_hypervisor::keys::char_to_qcode(ch)
 }
 
 /// Extract the TCP port when a URL targets host loopback (`127.0.0.1`, `localhost`, or `[::1]`)
@@ -2963,7 +3223,15 @@ fn extract_localhost_port(url: &str) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{char_to_qmp_keys, extract_localhost_port};
+    use super::{char_to_qmp_keys, extract_localhost_port, parse_virtual_gb};
+
+    #[test]
+    fn reads_the_virtual_size_from_qemu_img_info() {
+        let json = br#"{"virtual-size": 85899345920, "filename": "macos.qcow2", "format": "qcow2"}"#;
+        assert_eq!(parse_virtual_gb(json), Some(80));
+        assert_eq!(parse_virtual_gb(b"{}"), None);
+        assert_eq!(parse_virtual_gb(b"not json"), None);
+    }
 
     /// `wsm ios install` passes canonicalize() output, which is `\\?\C:\...` on Windows.
     #[cfg(windows)]

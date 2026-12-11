@@ -1,0 +1,1446 @@
+//! Unattended macOS install (`wsm install-os`) and first-boot repair (`wsm repair`).
+//!
+//! Drives macOS Recovery through QEMU's keyboard (QMP `input-send-event`), reads each typed
+//! command's result as a colour from the VNC screen, erases the target disk, runs Apple's
+//! installer, waits for the first boot, then reboots into the installed disk's Recovery to
+//! create the `orchard` account offline (with Setup Assistant skipped, automatic login and
+//! orchard-agent), and finally waits until the agent answers from the signed-in desktop.
+//!
+//! The VM-facing side is the [`GuestIo`] trait so the whole loop runs against a fake in the
+//! tests. Pure decisions live in `wsm_integration::provision`.
+//!
+//! The flow follows WSM's provisioner (https://github.com/mxhm11cr/WSM,
+//! `src/wsm-runtime/src/provisioner.cpp`, Copyright 2026 mxhm11cr and WSM contributors,
+//! Apache-2.0); this is an independent implementation (see THIRD_PARTY_NOTICES.md).
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+use wsm_core::setup_state::{self, SetupStage, SetupState};
+use wsm_integration::provision::guest_shell::{self, Step};
+use wsm_integration::provision::payload::{self, FirstBootPayload};
+use wsm_integration::provision::policy::{
+    AgentObservation, InstallAction, InstallLimits, InstallWatch, ScreenFacts, SignInAction,
+    SignInLimits, SignInWatch,
+};
+use wsm_integration::provision::screen::{
+    self, Frame, Verdict, colour_count, detect_card, frame_digest, lit_fraction, read_verdict,
+    terminal_visible,
+};
+
+/// The macOS account the setup creates (also `wsm autologin`'s default user).
+pub const SETUP_USER: &str = "orchard";
+
+/// Everything the driver needs from the VM. Times are seconds on the io's own clock.
+pub trait GuestIo {
+    fn now(&self) -> f64;
+    fn sleep(&mut self, secs: f64);
+    fn vm_running(&mut self) -> Result<bool>;
+    fn start_vm(&mut self) -> Result<()>;
+    /// Stop the VM. `quit`: pause it and let QEMU quit (Recovery and Setup Assistant ignore
+    /// the ACPI power button); otherwise ask macOS to shut down.
+    fn stop_vm(&mut self, quit: bool) -> Result<()>;
+    fn frame(&mut self) -> Option<Frame>;
+    /// Type `text`; `slow` multiplies the keystroke pacing (1 = normal).
+    fn type_text(&mut self, text: &str, slow: u32) -> Result<()>;
+    fn chord(&mut self, keys: &[&str]) -> Result<()>;
+    fn click(&mut self, fx: f64, fy: f64) -> Result<()>;
+    /// Wake a sleeping display without typing anything (pointer move, Shift).
+    fn wake(&mut self) -> Result<()>;
+    fn disk_bytes(&mut self) -> u64;
+    /// Free bytes on the host volume holding the disk image, if known.
+    fn host_free_bytes(&mut self) -> Option<u64>;
+    fn agent(&mut self) -> AgentObservation;
+    /// Mark Setup Assistant's screens as seen again through the agent.
+    fn reskip(&mut self) -> Result<()>;
+    /// Open a window on the VM's screen for the user (guided fallback).
+    fn show_screen(&mut self);
+}
+
+/// Inputs of a run.
+pub struct ProvisionOptions {
+    pub data_dir: PathBuf,
+    pub disk_gb: u32,
+    /// First-boot payload without the password (filled from the account file).
+    pub agent_token: String,
+    pub bridge_port: u16,
+    pub agent_binary: Option<Vec<u8>>,
+    pub wsmhost: Vec<u8>,
+    /// Print progress lines to stdout.
+    pub verbose: bool,
+}
+
+/// The account Orchard created, stored privately on the host.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccountFile {
+    pub user: String,
+    pub password: String,
+}
+
+/// Read the stored account, or create one with a fresh random password.
+pub fn load_or_create_account(data_dir: &Path) -> Result<AccountFile> {
+    let path = setup_state::account_file_path(data_dir);
+    if let Ok(text) = std::fs::read_to_string(&path)
+        && let Ok(acc) = serde_json::from_str::<AccountFile>(&text)
+        && payload::is_valid_user_name(&acc.user)
+        && !acc.password.is_empty()
+    {
+        return Ok(acc);
+    }
+    let acc = AccountFile {
+        user: SETUP_USER.into(),
+        password: payload::random_password(20)?,
+    };
+    if let Some(dir) = path.parent() {
+        wsm_core::create_private_dir(dir)?;
+    }
+    wsm_integration::write_private_file(&path, &serde_json::to_vec_pretty(&acc)?)?;
+    Ok(acc)
+}
+
+/// The run's state, log and screen saving.
+pub struct Provisioner<G: GuestIo> {
+    pub io: G,
+    pub state: SetupState,
+    opts: ProvisionOptions,
+    /// The setup stick is visible in Recovery.
+    on_stick: bool,
+    /// Keystroke pacing multiplier (raised after a garbled line).
+    slow: u32,
+    last_print: f64,
+    last_printed_percent: f32,
+}
+
+/// Failure of a stage; the state already records it.
+#[derive(Debug)]
+pub struct StageFailed(pub String);
+
+impl std::fmt::Display for StageFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for StageFailed {}
+
+impl<G: GuestIo> Provisioner<G> {
+    pub fn new(io: G, state: SetupState, opts: ProvisionOptions) -> Self {
+        Self {
+            io,
+            state,
+            opts,
+            on_stick: false,
+            slow: 1,
+            last_print: f64::NEG_INFINITY,
+            last_printed_percent: -1.0,
+        }
+    }
+
+    fn unix_now(&self) -> u64 {
+        setup_state::unix_now()
+    }
+
+    pub fn log(&self, msg: &str) {
+        let path = setup_state::provision_log_path(&self.opts.data_dir);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "{} {msg}", utc_stamp(self.unix_now()));
+        }
+    }
+
+    fn save(&self) {
+        if let Err(e) = setup_state::save(&self.opts.data_dir, &self.state) {
+            self.log(&format!("cannot save the setup state: {e:#}"));
+        }
+    }
+
+    fn print_progress(&mut self, force: bool) {
+        let now = self.io.now();
+        let moved = self.state.percent.floor() > self.last_printed_percent.floor();
+        if force || moved || now - self.last_print >= 60.0 {
+            self.last_print = now;
+            self.last_printed_percent = self.state.percent;
+            if self.opts.verbose {
+                println!("{}", self.state.progress_line(self.unix_now()));
+            }
+        }
+    }
+
+    pub fn enter(&mut self, stage: SetupStage) {
+        let now = self.unix_now();
+        self.state.enter(stage, now);
+        self.log(&format!("[{stage:?}] {}", stage.title()));
+        self.save();
+        self.print_progress(true);
+    }
+
+    fn progress(&mut self, fraction: f32, detail: impl Into<String>) {
+        let detail = detail.into();
+        let now = self.unix_now();
+        if detail != self.state.detail {
+            self.log(&format!("  {detail}"));
+        }
+        self.state.progress(fraction, detail, now);
+        self.save();
+        self.print_progress(false);
+    }
+
+    /// Record a failure with the current screen and return the error to propagate.
+    pub fn fail(&mut self, why: &str) -> anyhow::Error {
+        let screen = self.save_screen("failure-screen");
+        self.log(&format!("[failed] {why}"));
+        let now = self.unix_now();
+        self.state.fail(why, screen.clone(), now);
+        self.save();
+        let mut msg = format!("{} failed: {why}", self.state.stage.title());
+        if let Some(p) = screen {
+            msg.push_str(&format!("\nThe last screen is saved as {}.", p.display()));
+        }
+        msg.push_str(&format!(
+            "\nLog: {}\nRun `wsm install-os` again to continue from this step, or `wsm install-os --manual` to finish by hand.",
+            setup_state::provision_log_path(&self.opts.data_dir).display()
+        ));
+        anyhow::Error::new(StageFailed(msg))
+    }
+
+    /// Save the current screen as `<data>/logs/<name>.png`.
+    pub fn save_screen(&mut self, name: &str) -> Option<PathBuf> {
+        let frame = self.io.frame()?;
+        let path = self.opts.data_dir.join("logs").join(format!("{name}.png"));
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::write(&path, screen::encode_png(&frame)).ok()?;
+        Some(path)
+    }
+
+    fn facts(&mut self) -> Option<ScreenFacts> {
+        let f = self.io.frame()?;
+        Some(ScreenFacts {
+            width: f.width,
+            height: f.height,
+            lit: lit_fraction(&f),
+            verdict: read_verdict(&f),
+            card: detect_card(&f),
+            digest: frame_digest(&f),
+        })
+    }
+
+    /// Wait up to `timeout` seconds for a colour verdict, waking a display that went to sleep.
+    fn wait_verdict(&mut self, timeout: f64) -> Verdict {
+        let start = self.io.now();
+        let mut last_wake = f64::NEG_INFINITY;
+        loop {
+            if let Some(f) = self.io.frame() {
+                let v = read_verdict(&f);
+                if v != Verdict::None {
+                    return v;
+                }
+                // Recovery blanks its display after about ten idle minutes.
+                if lit_fraction(&f) < 0.05 && self.io.now() - last_wake >= 30.0 {
+                    last_wake = self.io.now();
+                    let _ = self.io.wake();
+                    self.io.sleep(1.5);
+                    continue;
+                }
+            }
+            if self.io.now() - start >= timeout {
+                return Verdict::None;
+            }
+            self.io.sleep(2.0);
+        }
+    }
+
+    /// Type the reset line, wait for a neutral screen, then type `command`.
+    fn send_command(&mut self, command: &str) -> Result<()> {
+        self.log(&format!("guest$ {command}"));
+        self.io.type_text(&guest_shell::reset_line(), self.slow)?;
+        for _ in 0..30 {
+            match self.io.frame() {
+                Some(f) if read_verdict(&f) != Verdict::None => self.io.sleep(1.0),
+                _ => break,
+            }
+        }
+        self.io
+            .type_text(&guest_shell::command_line(command), self.slow)
+    }
+
+    /// Run one step and return its verdict. A garbled line is typed again 3x, then 6x slower.
+    pub fn run_step(&mut self, step: Step, timeout: f64) -> Result<Verdict> {
+        let Some(cmd) = guest_shell::step_command(step, self.on_stick) else {
+            bail!("{step:?} needs the setup stick, which Recovery does not show");
+        };
+        for attempt in 0..3 {
+            self.send_command(&cmd)?;
+            let v = self.wait_verdict(timeout);
+            self.log(&format!("  {step:?} verdict: {v:?}"));
+            if v != Verdict::Garbled || attempt == 2 {
+                return Ok(v);
+            }
+            self.slow = if attempt == 0 { 3 } else { 6 };
+            self.log(&format!(
+                "  typed line arrived garbled; typing {}x slower",
+                self.slow
+            ));
+            self.io.sleep(2.0);
+        }
+        Ok(Verdict::Garbled)
+    }
+
+    /// Wait until the screen shows a drawn, unchanging interface (Recovery has started).
+    pub fn wait_settled(&mut self, timeout: f64) -> bool {
+        let start = self.io.now();
+        let mut digest = None;
+        let mut since = start;
+        let mut last_wake = start;
+        while self.io.now() - start < timeout {
+            if let Some(f) = self.io.frame() {
+                let d = frame_digest(&f);
+                if digest != Some(d) {
+                    digest = Some(d);
+                    since = self.io.now();
+                }
+                let drawn = lit_fraction(&f) > 0.02 && colour_count(&f) >= 24;
+                if drawn && self.io.now() - since >= 15.0 {
+                    return true;
+                }
+                if !drawn && self.io.now() - last_wake >= 60.0 {
+                    last_wake = self.io.now();
+                    let _ = self.io.wake();
+                }
+            }
+            self.io.sleep(5.0);
+        }
+        false
+    }
+
+    fn terminal_on_screen(&mut self) -> bool {
+        self.io.frame().is_some_and(|f| terminal_visible(&f))
+    }
+
+    /// Open Recovery's Terminal (Utilities > Terminal): its shortcut, else the menu; on later
+    /// attempts Return first, which accepts the language picker Recovery may show. Confirmed by
+    /// the window's colour, then by a green `true`.
+    pub fn open_terminal(&mut self) -> bool {
+        for attempt in 0..4 {
+            if attempt >= 2 && !self.terminal_on_screen() {
+                // Recovery's first screen can be the language picker: Return picks the
+                // highlighted language. Never pressed while a Terminal could have the keyboard.
+                let _ = self.io.chord(&["ret"]);
+                self.io.sleep(10.0);
+            }
+            let _ = self.io.chord(&["esc"]);
+            self.io.sleep(0.8);
+            let _ = self.io.chord(&["shift", "meta_l", "t"]);
+            self.io.sleep(6.0);
+            if !self.terminal_on_screen() {
+                // Utilities menu, then its Terminal item (fractions of the screen).
+                let _ = self.io.click(0.14, 0.014);
+                self.io.sleep(1.2);
+                let _ = self.io.click(0.143, 0.098);
+                self.io.sleep(5.0);
+            }
+            if self.terminal_on_screen() {
+                // An interrupted command may have left the shell at a continuation prompt.
+                let _ = self.io.chord(&["ctrl", "c"]);
+                self.io.sleep(2.0);
+                if matches!(self.run_step(Step::Probe, 30.0), Ok(Verdict::Green)) {
+                    self.log("  Terminal confirmed");
+                    return true;
+                }
+            }
+            self.log(&format!(
+                "  Terminal not confirmed (attempt {})",
+                attempt + 1
+            ));
+            let _ = self.io.chord(&["esc"]);
+            self.io.sleep(4.0);
+        }
+        false
+    }
+
+    /// Check whether the setup stick is visible to Recovery.
+    fn detect_stick(&mut self) -> bool {
+        let v = self
+            .run_step(Step::StickPresent, 60.0)
+            .unwrap_or(Verdict::None);
+        self.on_stick = v == Verdict::Green;
+        self.log(if self.on_stick {
+            "  setup stick visible"
+        } else {
+            "  setup stick not visible; typing the steps instead"
+        });
+        self.on_stick
+    }
+
+    fn write_stick(&self, payload: Option<&FirstBootPayload>) -> Result<()> {
+        let path = setup_state::setup_stick_path(&self.opts.data_dir);
+        if let Some(dir) = path.parent() {
+            wsm_core::create_private_dir(dir)?;
+        }
+        let img = payload::build_stick_image(&payload::stick_files(payload)?)?;
+        wsm_integration::write_private_file(&path, &img)?;
+        Ok(())
+    }
+
+    fn remove_stick(&self) {
+        let _ = std::fs::remove_file(setup_state::setup_stick_path(&self.opts.data_dir));
+    }
+
+    fn ensure_stopped(&mut self, quit: bool) -> Result<()> {
+        if self.io.vm_running()? {
+            self.log(&format!(
+                "  stopping the VM ({})",
+                if quit { "quit" } else { "shut down" }
+            ));
+            self.io.stop_vm(quit)?;
+        }
+        Ok(())
+    }
+
+    fn check_host_space(&mut self) -> Result<()> {
+        if let Some(free) = self.io.host_free_bytes()
+            && free < 2 * 1024 * 1024 * 1024
+        {
+            return Err(self.fail(&format!(
+                "the drive holding the macOS disk is almost full ({} MiB free); free some space and run `wsm install-os` again",
+                free / (1024 * 1024)
+            )));
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ install stages
+
+    /// Boot the recovery image and take Terminal.
+    pub fn stage_boot_recovery(&mut self) -> Result<()> {
+        self.enter(SetupStage::BootingRecovery);
+        // A VM left running by an earlier attempt may sit at a half-typed line: start clean.
+        self.ensure_stopped(true)?;
+        self.write_stick(None)?;
+        self.io.start_vm()?;
+        self.progress(0.3, "waiting for Recovery to start");
+        if !self.wait_settled(600.0) {
+            return Err(self.fail("macOS Recovery did not finish starting within 10 minutes"));
+        }
+        self.progress(0.6, "opening Terminal in Recovery");
+        if !self.open_terminal() {
+            return Err(self.fail("could not open Terminal in macOS Recovery"));
+        }
+        self.detect_stick();
+        Ok(())
+    }
+
+    pub fn stage_prepare_disk(&mut self) -> Result<()> {
+        self.enter(SetupStage::PreparingDisk);
+        self.progress(
+            0.1,
+            format!("erasing the {} GiB disk as Macintosh HD", self.opts.disk_gb),
+        );
+        match self.run_step(
+            Step::PrepDisk {
+                disk_gb: self.opts.disk_gb,
+            },
+            300.0,
+        )? {
+            Verdict::Green => {}
+            v => return Err(self.fail(&format!("the disk could not be prepared ({v:?})"))),
+        }
+        self.progress(0.7, "checking Macintosh HD");
+        match self.run_step(Step::PickTarget, 60.0)? {
+            Verdict::Green => Ok(()),
+            v => Err(self.fail(&format!("Macintosh HD is not mounted and writable ({v:?})"))),
+        }
+    }
+
+    /// Start `startosinstall`; fall back to the installer window when Recovery has none.
+    pub fn stage_start_installer(&mut self) -> Result<()> {
+        self.enter(SetupStage::StartingInstaller);
+        self.progress(
+            0.2,
+            "running Apple's installer (licence accepted in wsm install-os)",
+        );
+        let cmd = guest_shell::step_command(Step::StartInstall, self.on_stick).expect("start");
+        for attempt in 0..3 {
+            self.send_command(&cmd)?;
+            // startosinstall restarts the VM when it succeeds and paints nothing; a garbled,
+            // refused or failed line paints at once.
+            let v = self.wait_verdict(45.0);
+            self.log(&format!("  StartInstall verdict: {v:?}"));
+            match v {
+                Verdict::None | Verdict::Green => {
+                    self.state.installer_launched = true;
+                    self.save();
+                    return Ok(());
+                }
+                Verdict::Garbled if attempt < 2 => {
+                    self.slow = if attempt == 0 { 3 } else { 6 };
+                    self.io.sleep(2.0);
+                }
+                Verdict::Garbled => {
+                    return Err(self.fail("typing into Recovery kept arriving garbled"));
+                }
+                Verdict::Blue | Verdict::Red => {
+                    let why = if v == Verdict::Blue {
+                        "this Recovery has no command-line installer (startosinstall)"
+                    } else {
+                        "startosinstall refused to install (see the log on the saved screen)"
+                    };
+                    let screen = self.save_screen("installer-error-screen");
+                    self.log(&format!("  {why}; screen {screen:?}"));
+                    return self.guided_installer(why);
+                }
+            }
+        }
+        unreachable!("the loop returns")
+    }
+
+    /// Fallback: open the installer window and let the user click through it; everything
+    /// after the install stays automatic.
+    fn guided_installer(&mut self, why: &str) -> Result<()> {
+        if !self.on_stick || self.run_step(Step::OpenInstaller, 60.0)? != Verdict::Green {
+            return Err(self.fail(&format!(
+                "{why}, and the installer window could not be opened. Run `wsm install-os --manual` to install by hand"
+            )));
+        }
+        self.state.guided_installer = true;
+        self.state.installer_launched = true;
+        self.save();
+        if self.opts.verbose {
+            println!(
+                "\n{why}.\nOrchard opened Apple's installer in a window. In it: Continue, Agree, choose \"Macintosh HD\" \
+                 (already prepared), Continue.\nOrchard takes over again when macOS has installed.\n"
+            );
+        }
+        self.io.show_screen();
+        Ok(())
+    }
+
+    /// From the installer to macOS waiting at its first-run setup.
+    /// `resumed`: the installer was started by an earlier run.
+    pub fn stage_install_wait(&mut self, resumed: bool) -> Result<()> {
+        self.enter(SetupStage::Installing);
+        let mut watch = if resumed {
+            InstallWatch::resumed(InstallLimits::default())
+        } else {
+            InstallWatch::new(InstallLimits::default())
+        };
+        let start = self.io.now();
+        loop {
+            let t = (self.io.now() - start) as u64;
+            self.check_host_space()?;
+            let running = self.io.vm_running().unwrap_or(false);
+            let disk = self.io.disk_bytes();
+            let facts = if running { self.facts() } else { None };
+            if watch.wake_due(t, facts.as_ref()) {
+                let _ = self.io.wake();
+            }
+            match watch.observe(t, running, disk, facts.as_ref()) {
+                InstallAction::Wait { fraction, detail } => self.progress(fraction, detail),
+                InstallAction::StartVm => {
+                    self.log("  the VM powered off during the install; starting it again");
+                    self.state.vm_restarts += 1;
+                    self.io.start_vm()?;
+                }
+                InstallAction::Finished(why) => {
+                    self.log(&format!("  install finished: {why}"));
+                    return Ok(());
+                }
+                InstallAction::Failed(why) => return Err(self.fail(&why)),
+            }
+            self.io.sleep(if t < 180 { 5.0 } else { 10.0 });
+        }
+    }
+
+    // ------------------------------------------------------------------ first boot
+
+    /// Reboot into the installed disk's Recovery with the payload stick and set up the account
+    /// offline.
+    pub fn stage_first_boot_setup(&mut self, account: &AccountFile) -> Result<()> {
+        self.enter(SetupStage::FirstBootSetup);
+        // A running macOS that answers is shut down properly; Setup Assistant and Recovery
+        // ignore the power button, so those are paused and QEMU quits.
+        let answers = matches!(self.io.agent(), AgentObservation::Answering { .. });
+        self.ensure_stopped(!answers)?;
+        let payload = FirstBootPayload {
+            user: account.user.clone(),
+            password: account.password.clone(),
+            agent_token: self.opts.agent_token.clone(),
+            bridge_port: self.opts.bridge_port,
+            agent_binary: self.opts.agent_binary.clone(),
+            wsmhost: self.opts.wsmhost.clone(),
+            did_see_keys: wsm_integration::guest_settings::SETUP_ASSISTANT_DID_SEE_KEYS
+                .split_whitespace()
+                .map(str::to_string)
+                .collect(),
+        };
+        self.write_stick(Some(&payload))?;
+        self.state.account_user = Some(account.user.clone());
+        self.save();
+        let result = self.first_boot_setup_inner();
+        // The stick holds the password: never leave it behind.
+        self.remove_stick();
+        result
+    }
+
+    fn first_boot_setup_inner(&mut self) -> Result<()> {
+        let mut ready = false;
+        for attempt in 0..4 {
+            self.state.recovery_attempts += 1;
+            self.save();
+            self.progress(
+                0.1 + attempt as f32 * 0.1,
+                format!(
+                    "starting the installed disk's Recovery (attempt {})",
+                    attempt + 1
+                ),
+            );
+            self.io.start_vm()?;
+            // OpenCore only notices Cmd+R while it is held: tap it for 25 s from power-on.
+            let until = self.io.now() + 25.0;
+            while self.io.now() < until {
+                let _ = self.io.chord(&["meta_l", "r"]);
+                self.io.sleep(0.08);
+            }
+            if self.wait_settled(600.0) && self.open_terminal() && self.detect_stick() {
+                ready = true;
+                break;
+            }
+            self.log("  not in Recovery with the setup stick; restarting");
+            self.io.stop_vm(true)?;
+            self.io.sleep(3.0);
+        }
+        if !ready {
+            return Err(self.fail(
+                "could not start the installed disk's Recovery (Cmd+R) with the setup stick",
+            ));
+        }
+        self.progress(
+            0.6,
+            "creating the account, skipping Setup Assistant, installing orchard-agent",
+        );
+        match self.run_step(Step::OfflineSetup, 300.0)? {
+            Verdict::Green => {}
+            v => return Err(self.fail(&format!("the first-boot setup script failed ({v:?})"))),
+        }
+        // Let the writes reach the disk, then pause the vCPUs and let QEMU quit: it closes the
+        // qcow2 image cleanly (killing QEMU could lose what was just written).
+        self.io.sleep(10.0);
+        self.io.stop_vm(true)?;
+        self.log("  first-boot setup written");
+        Ok(())
+    }
+
+    /// First boot of the set-up system until the agent answers from the desktop.
+    pub fn stage_first_sign_in(&mut self, user: &str) -> Result<bool> {
+        self.enter(SetupStage::FirstSignIn);
+        let expect_agent = self.opts.agent_binary.is_some();
+        let mut watch = SignInWatch::new(
+            SignInLimits::default(),
+            user,
+            expect_agent,
+            self.state.cold_restart_done,
+            self.state.welcome_restart_done,
+            self.state.reskips,
+        );
+        if !self.io.vm_running()? {
+            self.io.start_vm()?;
+        }
+        let start = self.io.now();
+        loop {
+            self.io.sleep(10.0);
+            let t = (self.io.now() - start) as u64;
+            let running = self.io.vm_running().unwrap_or(false);
+            let agent = if running && expect_agent {
+                self.io.agent()
+            } else {
+                AgentObservation::NotAnswering
+            };
+            let facts = if running { self.facts() } else { None };
+            let action = watch.observe(t, running, &agent, facts.as_ref());
+            self.state.cold_restart_done = watch.cold_done();
+            self.state.welcome_restart_done = watch.stuck_done();
+            self.state.reskips = watch.reskips();
+            match action {
+                SignInAction::Wait(d) => self.progress((t as f32 / 600.0).min(0.9), d),
+                SignInAction::StartVm => {
+                    self.log("  the VM powered off; starting it again");
+                    self.io.start_vm()?;
+                }
+                SignInAction::ColdRestart(why) => {
+                    self.log(&format!("  {why}"));
+                    self.save();
+                    self.io.stop_vm(true)?;
+                    self.io.start_vm()?;
+                }
+                SignInAction::GracefulRestart(why) => {
+                    self.log(&format!("  {why}"));
+                    self.save();
+                    self.io.stop_vm(false)?;
+                    self.io.start_vm()?;
+                }
+                SignInAction::Reskip => {
+                    self.log("  Setup Assistant is up; marking its screens as seen again");
+                    if let Err(e) = self.io.reskip() {
+                        self.log(&format!("  re-skip failed: {e:#}"));
+                    }
+                }
+                SignInAction::Ready => return Ok(true),
+                SignInAction::ReadyUnverified => return Ok(false),
+                SignInAction::Failed(why) => return Err(self.fail(&why)),
+            }
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.remove_stick();
+        self.enter(SetupStage::Ready);
+    }
+
+    /// Run the stages from `self.state.resume_stage()` to the end. Returns whether the agent
+    /// confirmed the sign-in.
+    pub fn run(&mut self, from: SetupStage) -> Result<bool> {
+        let account = load_or_create_account(&self.opts.data_dir)?;
+        if from <= SetupStage::StartingInstaller {
+            self.stage_boot_recovery()?;
+            self.stage_prepare_disk()?;
+            self.stage_start_installer()?;
+        }
+        if from <= SetupStage::Installing {
+            if !self.io.vm_running()? {
+                self.io.start_vm()?;
+            }
+            self.stage_install_wait(from == SetupStage::Installing)?;
+        }
+        if from <= SetupStage::FirstBootSetup {
+            self.stage_first_boot_setup(&account)?;
+        }
+        let verified = self.stage_first_sign_in(&account.user)?;
+        self.finish();
+        Ok(verified)
+    }
+}
+
+/// The real VM: wsmd for start/stop/state, QMP for the keyboard, VNC for the screen, the
+/// agent for the session.
+pub struct LiveGuest {
+    config: wsm_core::WsmConfig,
+    rt: tokio::runtime::Handle,
+    qmp: Option<wsm_hypervisor::BlockingQmp>,
+    agent: wsm_integration::agent::AgentClient,
+    started: std::time::Instant,
+    /// Spawns `wsm view` for the guided fallback.
+    exe: Option<PathBuf>,
+}
+
+impl LiveGuest {
+    pub fn new(
+        config: wsm_core::WsmConfig,
+        rt: tokio::runtime::Handle,
+        agent_token: String,
+    ) -> Self {
+        let agent = wsm_integration::agent::AgentClient::with_token(
+            config.daemon.guest_agent_addr.clone(),
+            Some(agent_token),
+        );
+        Self {
+            config,
+            rt,
+            qmp: None,
+            agent,
+            started: std::time::Instant::now(),
+            exe: std::env::current_exe().ok(),
+        }
+    }
+
+    fn daemon(&self, req: wsm_daemon::DaemonRequest) -> Result<wsm_daemon::DaemonResponse> {
+        let addr = self.config.daemon.control_addr.clone();
+        self.rt
+            .block_on(async move { wsm_daemon::send_daemon_request(&addr, &req).await })
+    }
+
+    /// QMP connection, reconnected after the VM restarted. Native socket first, then (on
+    /// Windows) the WSL one, as in `wsm login`.
+    fn qmp(&mut self) -> Result<&mut wsm_hypervisor::BlockingQmp> {
+        if self.qmp.is_none() {
+            let mut eps = vec![self.config.daemon.qmp_endpoint(false)];
+            if cfg!(windows) && !matches!(eps[0], wsm_core::QmpEndpoint::Tcp(_)) {
+                eps.push(self.config.daemon.qmp_endpoint(true));
+            }
+            let mut last = String::new();
+            for ep in &eps {
+                match wsm_hypervisor::BlockingQmp::connect(ep) {
+                    Ok(c) => {
+                        self.qmp = Some(c);
+                        break;
+                    }
+                    Err(e) => last = format!("{ep:?}: {e}"),
+                }
+            }
+            if self.qmp.is_none() {
+                bail!("cannot reach the QEMU control socket ({last})");
+            }
+        }
+        Ok(self.qmp.as_mut().expect("connected"))
+    }
+
+    /// Run `f` on the QMP connection; a broken connection is dropped and tried once more.
+    fn with_qmp<T>(
+        &mut self,
+        mut f: impl FnMut(&mut wsm_hypervisor::BlockingQmp) -> Result<T, wsm_hypervisor::QmpError>,
+    ) -> Result<T> {
+        for attempt in 0..2 {
+            let r = f(self.qmp()?);
+            match r {
+                Ok(v) => return Ok(v),
+                Err(_) if attempt == 0 => self.qmp = None,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!()
+    }
+}
+
+impl GuestIo for LiveGuest {
+    fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+    fn sleep(&mut self, secs: f64) {
+        std::thread::sleep(std::time::Duration::from_secs_f64(secs.max(0.0)));
+    }
+    fn vm_running(&mut self) -> Result<bool> {
+        match self.daemon(wsm_daemon::DaemonRequest::Status)? {
+            wsm_daemon::DaemonResponse::Status(st) => Ok(matches!(
+                st.state,
+                wsm_hypervisor::VmState::Running
+                    | wsm_hypervisor::VmState::Starting
+                    | wsm_hypervisor::VmState::Paused
+            )),
+            other => bail!("unexpected wsmd answer: {other:?}"),
+        }
+    }
+    fn start_vm(&mut self) -> Result<()> {
+        self.qmp = None;
+        match self.daemon(wsm_daemon::DaemonRequest::StartVm { gui: false })? {
+            wsm_daemon::DaemonResponse::Error { message } => {
+                bail!("could not start the VM: {message}")
+            }
+            _ => Ok(()),
+        }
+    }
+    fn stop_vm(&mut self, quit: bool) -> Result<()> {
+        self.qmp = None;
+        match self.daemon(wsm_daemon::DaemonRequest::StopVm { force: quit })? {
+            wsm_daemon::DaemonResponse::Error { message } => {
+                bail!("could not stop the VM: {message}")
+            }
+            _ => Ok(()),
+        }
+    }
+    fn frame(&mut self) -> Option<Frame> {
+        let session = crate::rfb::connect(
+            &self.config.daemon.vnc_addr,
+            &crate::rfb::RfbOptions {
+                auto_request: false,
+                ..crate::rfb::RfbOptions::loopback()
+            },
+        )
+        .ok()?;
+        let fb = session
+            .capture_frame(std::time::Duration::from_secs(10))
+            .ok()?;
+        Some(Frame::from_xrgb(fb.width, fb.height, &fb.pixels))
+    }
+    fn type_text(&mut self, text: &str, slow: u32) -> Result<()> {
+        let pace = wsm_hypervisor::keys::TypingPace::default().slower(slow);
+        // Typed in short pieces so a reconnect never retypes more than a few characters.
+        for piece in text.as_bytes().chunks(64) {
+            let piece = std::str::from_utf8(piece).expect("typed text is ASCII");
+            self.with_qmp(|q| q.type_text(piece, pace))?;
+        }
+        Ok(())
+    }
+    fn chord(&mut self, keys: &[&str]) -> Result<()> {
+        self.with_qmp(|q| q.key_chord(keys, std::time::Duration::from_millis(60)))
+    }
+    fn click(&mut self, fx: f64, fy: f64) -> Result<()> {
+        self.with_qmp(|q| q.click(fx, fy))
+    }
+    fn wake(&mut self) -> Result<()> {
+        self.with_qmp(|q| {
+            q.pointer_move(0.03, 0.03)?;
+            q.key_chord(&["shift"], std::time::Duration::from_millis(40))
+        })
+    }
+    fn disk_bytes(&mut self) -> u64 {
+        std::fs::metadata(&self.config.vm.disk_image)
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+    fn host_free_bytes(&mut self) -> Option<u64> {
+        let dir = self.config.vm.disk_image.parent()?.to_path_buf();
+        wsm_core::preflight::volume_for(&dir).map(|(_, free)| free)
+    }
+    fn agent(&mut self) -> AgentObservation {
+        match self
+            .agent
+            .exec_shell(SESSION_PROBE, std::time::Duration::from_secs(10))
+        {
+            Ok(r) if !r.timed_out => parse_session_probe(&r.stdout),
+            _ => AgentObservation::NotAnswering,
+        }
+    }
+    fn reskip(&mut self) -> Result<()> {
+        // Forget the build the profile was applied for so the skip keys are written again,
+        // then end the Setup Assistant that came back.
+        let _ = self.agent.exec_shell(
+            "rm -f \"$HOME/Library/Application Support/Orchard/setup-assistant-build\"",
+            std::time::Duration::from_secs(10),
+        );
+        wsm_integration::guest_settings::apply_guest_profile(&self.agent, false, None)?;
+        let _ = self.agent.exec_shell(
+            "sudo -n killall 'Setup Assistant' 2>/dev/null; true",
+            std::time::Duration::from_secs(15),
+        );
+        Ok(())
+    }
+    fn show_screen(&mut self) {
+        if let Some(exe) = &self.exe {
+            let _ = std::process::Command::new(exe)
+                .args(["view", "--no-wait"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+}
+
+/// `YYYY-MM-DD HH:MM:SS UTC` for the log.
+pub fn utc_stamp(unix: u64) -> String {
+    let days = (unix / 86_400) as i64;
+    let secs = unix % 86_400;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Parse the agent's answer to [`SESSION_PROBE`].
+pub fn parse_session_probe(stdout: &str) -> AgentObservation {
+    let mut user = None;
+    let (mut finder, mut sa) = (false, false);
+    for line in stdout.lines().map(str::trim) {
+        if let Some(u) = line.strip_prefix("USER ") {
+            user = Some(u.to_string()).filter(|u| !u.is_empty() && u != "root");
+        } else if line == "FINDER" {
+            finder = true;
+        } else if line == "SETUPASSISTANT" {
+            sa = true;
+        }
+    }
+    AgentObservation::Answering {
+        console_user: user,
+        finder,
+        setup_assistant: sa,
+    }
+}
+
+/// Asked through orchard-agent: who owns the console, is Finder up, is Setup Assistant up.
+pub const SESSION_PROBE: &str = "echo \"USER $(stat -f %Su /dev/console)\"; \
+pgrep -x Finder >/dev/null && echo FINDER; \
+pgrep -f 'Setup Assistant.app/' >/dev/null && echo SETUPASSISTANT; true";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use wsm_core::setup_state::SetupMode;
+    use wsm_integration::provision::screen::Card;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// What the fake VM is showing.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Show {
+        Off,
+        Booting,
+        Recovery,
+        Terminal,
+        Verdict([u8; 3]),
+        Installing,
+        Dark,
+        SetupCard,
+        Desktop,
+    }
+
+    fn render(show: Show) -> Frame {
+        let (w, h) = (640u32, 400u32);
+        match show {
+            Show::Off | Show::Dark | Show::Booting => Frame::solid(w, h, [0, 0, 0]),
+            Show::Recovery | Show::Desktop => {
+                // A drawn interface: many colours.
+                let mut f = Frame::solid(w, h, [120, 120, 120]);
+                for i in 0..40u32 {
+                    f.fill(i * 15, 0, 15, 20, [(i * 6) as u8, 80, (255 - i * 6) as u8]);
+                }
+                if show == Show::Desktop {
+                    f.fill(0, 350, w, 50, [40, 40, 90]);
+                }
+                f
+            }
+            Show::Terminal | Show::Installing => {
+                let mut f = render(Show::Recovery);
+                f.fill(100, 75, 400, 250, [38, 44, 56]);
+                f
+            }
+            Show::Verdict(c) => {
+                let mut f = render(Show::Terminal);
+                f.fill(103, 88, 394, 235, c);
+                f
+            }
+            Show::SetupCard => {
+                let mut f = Frame::solid(w, h, [40, 60, 90]);
+                let c = Card {
+                    x: 160,
+                    y: 80,
+                    width: 320,
+                    height: 240,
+                };
+                f.fill(c.x, c.y, c.width, c.height, [250, 250, 250]);
+                f
+            }
+        }
+    }
+
+    const GREEN: [u8; 3] = [0, 187, 0];
+    const RED: [u8; 3] = [194, 54, 33];
+    const MAGENTA: [u8; 3] = [187, 0, 187];
+    const BLUE: [u8; 3] = [0, 0, 187];
+
+    /// Scripted fake VM: a clock, a screen, a disk and an agent that react to what the driver
+    /// does, plus a record of everything typed.
+    struct Fake {
+        t: f64,
+        running: bool,
+        show: Show,
+        ready_at: Option<f64>,
+        disk: u64,
+        installing_since: Option<f64>,
+        install_secs: f64,
+        in_installed_recovery: bool,
+        after_install: bool,
+        typed: Vec<(String, u32)>,
+        /// Verdicts for successive commands that contain the key.
+        replies: Vec<(&'static str, VecDeque<[u8; 3]>)>,
+        agent_up_at: Option<f64>,
+        boots: u32,
+        stops: Vec<bool>,
+        cmd_r: bool,
+        shown: bool,
+        has_startosinstall: bool,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Self {
+                t: 0.0,
+                running: false,
+                show: Show::Off,
+                ready_at: None,
+                disk: 200 * 1024 * 1024,
+                installing_since: None,
+                install_secs: 3600.0,
+                in_installed_recovery: false,
+                after_install: false,
+                typed: Vec::new(),
+                replies: Vec::new(),
+                agent_up_at: None,
+                boots: 0,
+                stops: Vec::new(),
+                cmd_r: false,
+                shown: false,
+                has_startosinstall: true,
+            }
+        }
+        fn reply(mut self, key: &'static str, colours: &[[u8; 3]]) -> Self {
+            self.replies.push((key, colours.iter().copied().collect()));
+            self
+        }
+        fn tick(&mut self) {
+            if !self.running {
+                self.show = Show::Off;
+                return;
+            }
+            if self.show == Show::Booting && self.ready_at.is_some_and(|r| self.t >= r) {
+                self.ready_at = None;
+                self.show = if self.after_install && !self.cmd_r {
+                    if self.agent_up_at.is_some() {
+                        Show::Desktop
+                    } else {
+                        Show::SetupCard
+                    }
+                } else {
+                    Show::Recovery
+                };
+                self.in_installed_recovery = self.after_install && self.cmd_r;
+            }
+            if let Some(s) = self.installing_since {
+                let p = ((self.t - s) / self.install_secs).min(1.0);
+                self.disk = 2 * GIB + (p * 30.0 * GIB as f64) as u64;
+                self.show = if p < 0.5 {
+                    Show::Installing
+                } else if p < 0.7 {
+                    Show::Dark
+                } else {
+                    Show::SetupCard
+                };
+                if p >= 1.0 {
+                    self.after_install = true;
+                }
+            }
+        }
+    }
+
+    impl GuestIo for &mut Fake {
+        fn now(&self) -> f64 {
+            self.t
+        }
+        fn sleep(&mut self, secs: f64) {
+            self.t += secs;
+            self.tick();
+        }
+        fn vm_running(&mut self) -> Result<bool> {
+            Ok(self.running)
+        }
+        fn start_vm(&mut self) -> Result<()> {
+            self.running = true;
+            self.boots += 1;
+            self.cmd_r = false;
+            self.show = Show::Booting;
+            self.ready_at = Some(self.t + 40.0);
+            if self.installing_since.is_some() {
+                self.installing_since = None;
+            }
+            Ok(())
+        }
+        fn stop_vm(&mut self, quit: bool) -> Result<()> {
+            self.running = false;
+            self.stops.push(quit);
+            self.show = Show::Off;
+            Ok(())
+        }
+        fn frame(&mut self) -> Option<Frame> {
+            self.running.then(|| render(self.show))
+        }
+        fn type_text(&mut self, text: &str, slow: u32) -> Result<()> {
+            self.typed.push((text.to_string(), slow));
+            self.t += text.len() as f64 * 0.03 * slow as f64;
+            if text.contains("unset ORAN") {
+                self.show = Show::Terminal;
+                return Ok(());
+            }
+            if text.contains("orchard_start_install") || text.contains("--agreetolicense") {
+                if !self.has_startosinstall {
+                    self.show = Show::Verdict(BLUE);
+                    return Ok(());
+                }
+                self.show = Show::Installing;
+                self.installing_since = Some(self.t);
+                return Ok(());
+            }
+            for (key, q) in &mut self.replies {
+                if text.contains(*key)
+                    && let Some(c) = q.pop_front()
+                {
+                    self.show = Show::Verdict(c);
+                    return Ok(());
+                }
+            }
+            if text.contains("orchard_offline_setup") {
+                assert!(
+                    self.in_installed_recovery,
+                    "offline setup typed outside the installed Recovery"
+                );
+                self.agent_up_at = Some(f64::INFINITY);
+            }
+            self.show = Show::Verdict(GREEN);
+            Ok(())
+        }
+        fn chord(&mut self, keys: &[&str]) -> Result<()> {
+            if keys == ["meta_l", "r"] && self.show == Show::Booting {
+                self.cmd_r = true;
+            }
+            if keys == ["shift", "meta_l", "t"] && self.show == Show::Recovery {
+                self.show = Show::Terminal;
+            }
+            Ok(())
+        }
+        fn click(&mut self, _: f64, _: f64) -> Result<()> {
+            Ok(())
+        }
+        fn wake(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn disk_bytes(&mut self) -> u64 {
+            self.disk
+        }
+        fn host_free_bytes(&mut self) -> Option<u64> {
+            Some(500 * GIB)
+        }
+        fn agent(&mut self) -> AgentObservation {
+            if self.running && self.show == Show::Desktop {
+                if self.agent_up_at.is_some_and(|a| a.is_infinite()) {
+                    self.agent_up_at = Some(self.t + 60.0);
+                }
+                if self.agent_up_at.is_some_and(|a| self.t >= a) {
+                    return AgentObservation::Answering {
+                        console_user: Some("orchard".into()),
+                        finder: true,
+                        setup_assistant: false,
+                    };
+                }
+            }
+            AgentObservation::NotAnswering
+        }
+        fn reskip(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn show_screen(&mut self) {
+            self.shown = true;
+        }
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("wsm-prov-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn opts(dir: &Path, agent: bool) -> ProvisionOptions {
+        ProvisionOptions {
+            data_dir: dir.to_path_buf(),
+            disk_gb: 80,
+            agent_token: "tok".into(),
+            bridge_port: 47905,
+            agent_binary: agent.then(|| vec![0xCF, 0xFA, 0xED, 0xFE, 7, 0, 0, 1]),
+            wsmhost: b"py".to_vec(),
+            verbose: false,
+        }
+    }
+
+    fn state() -> SetupState {
+        SetupState::new(SetupMode::Automatic, "sequoia", 80, setup_state::unix_now())
+    }
+
+    #[test]
+    fn full_unattended_run_reaches_ready() {
+        let dir = tmp("full");
+        let mut fake = Fake::new();
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        let verified = p.run(SetupStage::Preparing).unwrap();
+        assert!(verified);
+        assert_eq!(p.state.stage, SetupStage::Ready);
+        assert!(p.state.installer_launched);
+        assert_eq!(p.state.account_user.as_deref(), Some("orchard"));
+        // Persisted, the stick (with the password) is gone, the account file exists.
+        let saved = setup_state::load(&dir).unwrap().unwrap();
+        assert!(saved.is_ready());
+        assert!(!setup_state::setup_stick_path(&dir).exists());
+        let acc = load_or_create_account(&dir).unwrap();
+        assert_eq!(acc.user, "orchard");
+        let log = std::fs::read_to_string(setup_state::provision_log_path(&dir)).unwrap();
+        assert!(
+            log.contains("[Installing]") && log.contains("install finished"),
+            "{log}"
+        );
+        drop(p);
+        // The stops after the install were clean QEMU quits, and no secret was ever typed.
+        assert!(fake.stops.iter().all(|q| *q));
+        assert!(fake.typed.iter().all(|(t, _)| !t.contains(&acc.password)));
+        assert!(
+            fake.typed
+                .iter()
+                .any(|(t, _)| t.contains("orchard_prep_disk 80"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn garbled_line_is_typed_again_slower() {
+        let dir = tmp("garbled");
+        let mut fake = Fake::new().reply("orchard_pick_target", &[MAGENTA, MAGENTA, GREEN]);
+        fake.running = true;
+        fake.show = Show::Terminal;
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        p.on_stick = true;
+        assert_eq!(p.run_step(Step::PickTarget, 30.0).unwrap(), Verdict::Green);
+        drop(p);
+        let slows: Vec<u32> = fake
+            .typed
+            .iter()
+            .filter(|(t, _)| t.contains("orchard_pick_target"))
+            .map(|(_, s)| *s)
+            .collect();
+        assert_eq!(slows, vec![1, 3, 6]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_step_records_error_and_screen() {
+        let dir = tmp("red");
+        let mut fake = Fake::new().reply("orchard_prep_disk", &[RED]);
+        fake.running = true;
+        fake.show = Show::Terminal;
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        p.on_stick = true;
+        let err = p.stage_prepare_disk().unwrap_err().to_string();
+        assert!(err.contains("could not be prepared"), "{err}");
+        assert!(err.contains("wsm install-os --manual"));
+        let saved = setup_state::load(&dir).unwrap().unwrap();
+        assert_eq!(saved.stage, SetupStage::PreparingDisk);
+        let png = saved.error_screen.unwrap();
+        assert!(std::fs::read(png).unwrap().starts_with(b"\x89PNG"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_startosinstall_opens_the_installer_for_the_user() {
+        let dir = tmp("guided");
+        let mut fake = Fake::new();
+        fake.has_startosinstall = false;
+        fake.running = true;
+        fake.show = Show::Terminal;
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        p.on_stick = true;
+        p.stage_start_installer().unwrap();
+        assert!(p.state.guided_installer && p.state.installer_launched);
+        drop(p);
+        assert!(fake.shown);
+        assert!(
+            fake.typed
+                .iter()
+                .any(|(t, _)| t.contains("orchard_open_installer"))
+        );
+        // Without the stick the fallback cannot open the window: clear failure.
+        let mut fake = Fake::new();
+        fake.has_startosinstall = false;
+        fake.running = true;
+        fake.show = Show::Terminal;
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        let err = p.stage_start_installer().unwrap_err().to_string();
+        assert!(
+            err.contains("startosinstall") && err.contains("--manual"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_fallback_when_the_stick_is_missing() {
+        let dir = tmp("nostick");
+        let mut fake = Fake::new().reply("ls /Volumes/*/orchard-setup.sh", &[RED]);
+        fake.running = true;
+        fake.show = Show::Terminal;
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        assert!(!p.detect_stick());
+        p.stage_prepare_disk().unwrap();
+        drop(p);
+        assert!(
+            fake.typed
+                .iter()
+                .any(|(t, _)| t.contains("diskutil eraseDisk APFS 'Macintosh HD' GPT $T"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_after_install_skips_disk_preparation() {
+        let dir = tmp("resume");
+        let mut fake = Fake::new();
+        fake.disk = 34 * GIB;
+        fake.after_install = true;
+        fake.running = true;
+        fake.show = Show::SetupCard;
+        let mut st = state();
+        st.enter(SetupStage::Installing, 1);
+        st.installer_launched = true;
+        let mut p = Provisioner::new(&mut fake, st.clone(), opts(&dir, true));
+        assert!(p.run(st.resume_stage()).unwrap());
+        drop(p);
+        assert!(
+            !fake
+                .typed
+                .iter()
+                .any(|(t, _)| t.contains("orchard_prep_disk") || t.contains("eraseDisk"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_agent_finishes_unverified() {
+        let dir = tmp("noagent");
+        let mut fake = Fake::new();
+        fake.after_install = true;
+        fake.agent_up_at = Some(f64::INFINITY); // desktop shows after boot
+        let mut st = state();
+        st.enter(SetupStage::FirstSignIn, 1);
+        let mut p = Provisioner::new(&mut fake, st, opts(&dir, false));
+        assert!(!p.stage_first_sign_in("orchard").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_is_created_once_and_kept() {
+        let dir = tmp("account");
+        let a = load_or_create_account(&dir).unwrap();
+        let b = load_or_create_account(&dir).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.user, "orchard");
+        assert_eq!(a.password.len(), 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_the_session_probe() {
+        assert_eq!(
+            parse_session_probe("USER orchard\nFINDER\n"),
+            AgentObservation::Answering {
+                console_user: Some("orchard".into()),
+                finder: true,
+                setup_assistant: false
+            }
+        );
+        assert_eq!(
+            parse_session_probe("USER root\nSETUPASSISTANT\n"),
+            AgentObservation::Answering {
+                console_user: None,
+                finder: false,
+                setup_assistant: true
+            }
+        );
+    }
+
+    #[test]
+    fn utc_stamps() {
+        assert_eq!(utc_stamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_stamp(1_796_947_200 + 3661), "2026-12-11 01:01:01 UTC");
+    }
+}

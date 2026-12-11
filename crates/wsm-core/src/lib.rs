@@ -8,6 +8,7 @@ pub mod config;
 pub mod gpu_fallback;
 pub mod ports;
 pub mod preflight;
+pub mod setup_state;
 pub mod shm;
 pub mod smc_key;
 pub mod telemetry;

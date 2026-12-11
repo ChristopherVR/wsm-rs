@@ -18,6 +18,7 @@ pub mod guest_settings;
 pub mod linux_launchers;
 pub mod opencore;
 pub mod path_bridge;
+pub mod provision;
 pub mod shortcuts;
 #[cfg(target_os = "windows")]
 pub mod win_shell;

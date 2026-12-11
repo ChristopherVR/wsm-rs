@@ -465,6 +465,14 @@ pub fn build_macos_qemu_command_with_graphics(
         args.extend(["-device".into(), crate::usb::boot_usb_host_device(id)]);
     }
 
+    // 9c. Read-only setup stick (`wsm install-os` / `wsm repair`): carries the scripts, and for
+    // the first-boot setup the account and orchard-agent, into macOS Recovery. External USB, so
+    // the disk selection in Recovery (`diskutil list internal physical`) never sees it.
+    let stick = wsm_core::setup_state::setup_stick_path(&wsm_core::default_data_dir());
+    if stick.is_file() {
+        args.extend(setup_stick_args(&fmt_path(&stick)));
+    }
+
     // 10. Host folders are not passed to QEMU: macOS has no 9p / virtiofs client. They are served
     // by wsmd's host bridge over WebDAV and mounted by orchard-agent at /Volumes/Host.
 
@@ -512,20 +520,43 @@ fn work_disk_args(config: &WsmConfig, fmt_path: &dyn Fn(&std::path::Path) -> Str
 /// Installer media to attach, if macOS has not been installed onto the disk yet: the configured
 /// `vm.install_media`, else the recovery image fetched by `wsm setup --download`.
 fn select_install_media(config: &WsmConfig) -> Option<PathBuf> {
-    let disk_is_fresh = std::fs::metadata(&config.vm.disk_image)
-        .map(|m| m.len() < FRESH_DISK_MAX_BYTES)
-        .unwrap_or(true);
-    if !disk_is_fresh {
+    select_install_media_in(config, &wsm_core::default_data_dir())
+}
+
+/// [`select_install_media`] with an explicit data folder. While `wsm install-os` keeps a setup
+/// state file, that state decides (attached until the first-boot setup starts, so a failed
+/// install whose disk already grew keeps its recovery image); without one, a disk below 2 GiB
+/// counts as not installed yet.
+fn select_install_media_in(config: &WsmConfig, data_dir: &std::path::Path) -> Option<PathBuf> {
+    let wanted = wsm_core::setup_state::install_media_wanted(data_dir).unwrap_or_else(|| {
+        std::fs::metadata(&config.vm.disk_image)
+            .map(|m| m.len() < FRESH_DISK_MAX_BYTES)
+            .unwrap_or(true)
+    });
+    if !wanted {
         return None;
     }
     if let Some(media) = config.vm.install_media.as_ref().filter(|p| p.is_file()) {
         return Some(media.clone());
     }
-    let recovery_dir = wsm_core::default_data_dir().join("runtime").join("recovery");
+    let recovery_dir = data_dir.join("runtime").join("recovery");
     ["BaseSystem.img", "BaseSystem.dmg"]
         .iter()
         .map(|n| recovery_dir.join(n))
         .find(|p| p.is_file())
+}
+
+/// QEMU arguments attaching the raw image `path` as a read-only USB stick.
+pub fn setup_stick_args(path: &str) -> Vec<String> {
+    vec![
+        "-drive".into(),
+        format!(
+            "id=OrchardSetup,if=none,format=raw,readonly=on,file={}",
+            path.replace(',', ",,")
+        ),
+        "-device".into(),
+        "usb-storage,bus=xhci.0,drive=OrchardSetup,removable=on".into(),
+    ]
 }
 
 fn split_host_port(addr: &str) -> (&str, &str) {
@@ -719,6 +750,44 @@ mod tests {
         assert!(!cmd.contains("MacRecovery"), "{cmd}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_state_decides_whether_recovery_stays_attached() {
+        use wsm_core::setup_state::{SetupMode, SetupStage, SetupState, save};
+        let dir = std::env::temp_dir().join(format!("wsm-media-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("runtime").join("recovery")).unwrap();
+        let img = dir.join("runtime").join("recovery").join("BaseSystem.img");
+        std::fs::write(&img, b"img").unwrap();
+        let disk = dir.join("macos.qcow2");
+        let f = std::fs::File::create(&disk).unwrap();
+        f.set_len(FRESH_DISK_MAX_BYTES + 1).unwrap();
+        drop(f);
+        let mut cfg = WsmConfig::default();
+        cfg.vm.disk_image = disk;
+        cfg.vm.install_media = None;
+
+        // No state: the size rule says installed.
+        assert_eq!(select_install_media_in(&cfg, &dir), None);
+        // An install in progress keeps the recovery image although the disk already grew.
+        let mut st = SetupState::new(SetupMode::Automatic, "sequoia", 80, 1);
+        st.enter(SetupStage::Installing, 2);
+        save(&dir, &st).unwrap();
+        assert_eq!(select_install_media_in(&cfg, &dir), Some(img.clone()));
+        // From the first-boot setup on, it is gone.
+        st.enter(SetupStage::FirstBootSetup, 3);
+        save(&dir, &st).unwrap();
+        assert_eq!(select_install_media_in(&cfg, &dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_stick_is_a_read_only_usb_disk() {
+        let a = setup_stick_args("/mnt/c/data,x/orchard-setup.img");
+        assert_eq!(a[0], "-drive");
+        assert_eq!(a[1], "id=OrchardSetup,if=none,format=raw,readonly=on,file=/mnt/c/data,,x/orchard-setup.img");
+        assert_eq!(a[3], "usb-storage,bus=xhci.0,drive=OrchardSetup,removable=on");
     }
 
     #[test]

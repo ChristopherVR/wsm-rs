@@ -18,20 +18,8 @@ use wsm_hypervisor::build_macos_qemu_command;
 
 use crate::agent_client::AgentClient;
 
-/// Apple's standard 11-byte XOR key used by macOS `loginwindow` for `/etc/kcpassword`.
-const KCPASSWORD_KEY: [u8; 11] = [0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F];
-
 /// Encode a macOS user password into the binary format expected by `/etc/kcpassword`.
-pub fn encode_kcpassword(password: &str) -> Vec<u8> {
-    let raw = password.as_bytes();
-    let padded_len = ((raw.len() + 12) / 12) * 12;
-    let mut out = Vec::with_capacity(padded_len);
-    for i in 0..padded_len {
-        let b = if i < raw.len() { raw[i] } else { 0u8 };
-        out.push(b ^ KCPASSWORD_KEY[i % KCPASSWORD_KEY.len()]);
-    }
-    out
-}
+pub use wsm_integration::provision::payload::encode_kcpassword;
 
 /// Redact sensitive host username and profile directory paths from diagnostic text.
 pub fn redact_diagnostic_text(text: &str, username: &str, userprofile: &str) -> String {

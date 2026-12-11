@@ -126,6 +126,9 @@ fn prepare_unix_socket(path: &std::path::Path) -> Result<()> {
 /// How long `stop` waits for macOS to power off after an ACPI shutdown request.
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long `stop(force)` waits for QEMU to exit after QMP `quit` before killing it.
+const QUIT_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Thread-safe VM lifecycle manager orchestrating QEMU (WHPX/KVM) or the in-process simulator.
 pub struct VmLifecycleManager {
     config: WsmConfig,
@@ -509,25 +512,37 @@ impl VmLifecycleManager {
 
         if backend != VmBackendKind::InProcessSimulator {
             let mut graceful = false;
+            let mut quit_sent = false;
             if let Ok(mut qmp) = QmpClient::connect(&self.qmp_endpoint()).await {
                 if force {
-                    let _ = qmp.quit().await;
+                    // Stop the vCPUs first so the guest writes nothing more, then let QEMU quit
+                    // on its own: it flushes and closes the qcow2 image on the way out. Killing
+                    // the process instead can lose qcow2 metadata written moments before.
+                    let _ = qmp.pause_vm().await;
+                    quit_sent = qmp.quit().await.is_ok();
                 } else {
                     graceful = qmp.system_powerdown().await.is_ok();
                 }
             }
             let child = self.inner.write().child.take();
             if let Some(mut c) = child {
-                // Give macOS time to flush APFS and power off on its own: killing QEMU right after
-                // the ACPI request risks corrupting the writeback-cached disk image.
-                let exited = graceful
-                    && matches!(
-                        tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, c.wait()).await,
-                        Ok(Ok(_))
-                    );
+                // Give macOS time to flush APFS and power off on its own (or QEMU time to close
+                // its disks after `quit`): killing QEMU right away risks corrupting the
+                // writeback-cached disk image.
+                let wait_for = if graceful {
+                    Some(GRACEFUL_SHUTDOWN_TIMEOUT)
+                } else if quit_sent {
+                    Some(QUIT_EXIT_TIMEOUT)
+                } else {
+                    None
+                };
+                let exited = match wait_for {
+                    Some(t) => matches!(tokio::time::timeout(t, c.wait()).await, Ok(Ok(_))),
+                    None => false,
+                };
                 if !exited {
-                    if graceful {
-                        warn!(vm = %self.config.vm.name, "macOS did not power off in time; killing QEMU");
+                    if graceful || quit_sent {
+                        warn!(vm = %self.config.vm.name, "QEMU did not exit in time; killing it");
                     }
                     let _ = c.kill().await;
                 }

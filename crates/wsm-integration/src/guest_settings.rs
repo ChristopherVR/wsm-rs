@@ -131,7 +131,7 @@ esac
 /// Every `DidSee*` key Setup Assistant checks on macOS 14 to 26 (taken from the Setup
 /// Assistant binaries by WSM), so the per-user screens it shows after an update or on a first
 /// login are already marked as seen.
-const SETUP_ASSISTANT_DID_SEE_KEYS: &str = "DidSeeAccessibility DidSeeActivationLock DidSeeAgeRange \
+pub const SETUP_ASSISTANT_DID_SEE_KEYS: &str = "DidSeeAccessibility DidSeeActivationLock DidSeeAgeRange \
 DidSeeAnalytics DidSeeAppStore DidSeeAppearance DidSeeAppearanceSetup DidSeeApplePaySetup \
 DidSeeAppleIDSetup DidSeeAutoUpdatePrompt DidSeeAvatarSetup DidSeeCloudSetup DidSeeCrashReporter \
 DidSeeDiagnostics DidSeeDiskEncryption DidSeeFileVault DidSeeIntelligence DidSeeLockdownMode \

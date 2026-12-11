@@ -659,6 +659,46 @@ fn inflate_into(z: &mut Decompress, input: &[u8], out: &mut [u8]) -> Result<()> 
 }
 
 impl RfbSession {
+    /// Read one complete frame (the full update the handshake requested) and close the
+    /// session. Used to look at the screen during `wsm install-os`.
+    pub fn capture_frame(self, timeout: Duration) -> Result<Framebuffer> {
+        let RfbSession { writer, fb, reader, .. } = self;
+        let deadline = std::time::Instant::now() + timeout;
+        reader.set_read_timeout(Some(timeout))?;
+        let mut r = BufReader::with_capacity(256 * 1024, reader);
+        let mut dec = Decoder::new();
+        let mut covered = 0u64;
+        let result = loop {
+            if std::time::Instant::now() > deadline {
+                break Err(anyhow::anyhow!("no complete VNC frame within {timeout:?}"));
+            }
+            let events = match dec.read_message(&mut r, &fb) {
+                Ok(e) => e,
+                Err(e) => break Err(e),
+            };
+            for ev in events {
+                match ev {
+                    RfbEvent::Resized { width, height } => {
+                        *writer.size.lock().unwrap_or_else(|e| e.into_inner()) =
+                            (width as u16, height as u16);
+                        covered = 0;
+                        let _ = writer.request_full(false);
+                    }
+                    RfbEvent::Damage(rects) => {
+                        covered += rects.iter().map(|r| r.w as u64 * r.h as u64).sum::<u64>();
+                    }
+                    _ => {}
+                }
+            }
+            let g = fb.lock().unwrap_or_else(|e| e.into_inner());
+            if covered >= g.width as u64 * g.height as u64 {
+                break Ok(g.clone());
+            }
+        };
+        writer.shutdown();
+        result
+    }
+
     /// Start the reader thread. `on_event` runs on that thread for every event; the final
     /// event is always [`RfbEvent::Disconnected`].
     pub fn spawn_reader<F>(self, mut on_event: F) -> std::thread::JoinHandle<()>

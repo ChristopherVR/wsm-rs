@@ -921,7 +921,14 @@ impl WsmDaemon {
                     let viewer_active = now.saturating_sub(last_viewer_hb) < 45;
                     let host_idle =
                         !viewer_active && now.saturating_sub(last_act) >= idle_pause_secs;
-                    if st == VmState::Running && host_idle {
+                    // `wsm install-os` / `wsm repair` drive the VM themselves: never pause it
+                    // behind them (the setup state file says when one is running).
+                    let setup_running = wsm_core::setup_state::setup_in_progress(
+                        &wsm_core::default_data_dir(),
+                    );
+                    if setup_running {
+                        paused_at = None;
+                    } else if st == VmState::Running && host_idle {
                         if !watchdog.guest_is_idle().await {
                             // macOS is busy (open windows, shells, commands, WebDriver):
                             // count that as activity so the idle timer restarts.

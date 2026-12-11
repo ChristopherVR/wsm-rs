@@ -5,6 +5,7 @@
 //! - **Linux**: Kernel-based Virtual Machine (`KVM`) via QEMU + OpenCore + OVMF + vhost-vsock / virtio-fs
 //! - **Simulator**: Lightweight in-process virtual backend for fast testing and benchmarking
 
+pub mod keys;
 pub mod lifecycle;
 pub mod qemu;
 pub mod qmp;

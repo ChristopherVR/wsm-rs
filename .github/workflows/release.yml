@@ -95,9 +95,32 @@ jobs:
             dist/orchard-linux-x64.tar.gz
             dist/install.sh
 
+  # A fresh macOS has no compiler, so `wsm install-os` places this prebuilt orchard-agent on
+  # it. GitHub's macOS runners are arm64: cross-compile for x86_64 (QEMU's macOS is Intel).
+  # Ad-hoc signed with a fixed identifier; `wsm install-os` checks it against SHA256SUMS.txt.
+  build-macos-agent:
+    name: Build orchard-agent (macOS x86_64)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and sign
+        run: |
+          mkdir -p dist
+          xcrun swiftc -O -target x86_64-apple-macos12 -o dist/orchard-agent-macos-x86_64 scripts/orchard-agent.swift
+          lipo -archs dist/orchard-agent-macos-x86_64 | grep -qx x86_64
+          codesign -f -s - -i dev.orchard.agent dist/orchard-agent-macos-x86_64
+          codesign -dv dist/orchard-agent-macos-x86_64
+      - name: Upload orchard-agent
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-agent
+          if-no-files-found: error
+          path: dist/orchard-agent-macos-x86_64
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows-bundle, build-linux-bundle]
+    needs: [build-windows-bundle, build-linux-bundle, build-macos-agent]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 60

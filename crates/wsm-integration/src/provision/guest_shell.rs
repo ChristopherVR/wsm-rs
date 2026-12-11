@@ -1,0 +1,172 @@
+//! Lines typed into macOS Recovery's Terminal.
+//!
+//! Every command is wrapped so that it paints its result (see [`super::screen::Verdict`]):
+//! the whole Terminal turns green (exit 0), blue (exit 3, "not available here") or red (any
+//! other exit, with the last lines of the step log printed on it). A second line typed after
+//! the command paints magenta when the command never ran because the shell could not parse
+//! what arrived (lost keystrokes): the host then types it again, slower.
+//!
+//! With the setup stick attached, the command is a short call into `orchard-setup.sh`;
+//! without it, a compact typed equivalent of the install steps (no secrets are ever typed).
+//!
+//! The wrapper's behaviour (paint colours, `WSM_RAN`-style parse check, log tail on failure)
+//! follows WSM's `provisioner.cpp` (https://github.com/mxhm11cr/WSM, Copyright 2026 mxhm11cr
+//! and WSM contributors, Apache-2.0); independent implementation.
+
+use super::payload::{PAYLOAD_DIR, STEPS_FILE};
+
+/// Step log inside Recovery (its /tmp is a writable RAM disk).
+pub const STEP_LOG: &str = "/tmp/orchard-step.log";
+
+/// Colour helpers: `F <sgr>` fills the screen with a background colour, `G` green, `R` red.
+const COLOUR_FNS: &str = "F(){ printf \"\\033[$1m\\033[2J\\033[3J\\033[H\";i=0;while [ $i -lt 60 ];do printf '%200s\\n' '';i=$((i+1));done;printf '\\033[0m';};G(){ F 42;};R(){ F 41;};";
+
+/// Typed first, before every command: forget the previous parse marker, define the colour
+/// helpers and clear the screen to neutral, so a stale green can never pass the next command.
+/// The leading newline absorbs a keystroke lost while Terminal's window comes up.
+pub fn reset_line() -> String {
+    format!("\nunset ORAN; {COLOUR_FNS} printf '\\033[0m\\033[2J\\033[3J\\033[H'\n")
+}
+
+/// The full typed text for `command` (ends with a newline).
+pub fn command_line(command: &str) -> String {
+    format!(
+        "{COLOUR_FNS} printf '\\033[0m\\033[2J\\033[H'; ORAN=1 && ( {command}\n) </dev/null >{STEP_LOG} 2>&1; c=$?; \
+if [ $c = 0 ]; then G; elif [ $c = 3 ]; then F 44; else R; printf '\\033[H'; tail -n 20 {STEP_LOG}; fi\n\
+[ -n \"$ORAN\" ] || F 45\n"
+    )
+}
+
+/// One install or setup step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// `true`: confirms Terminal has the keyboard.
+    Probe,
+    /// The setup stick is mounted.
+    StickPresent,
+    /// Erase the target disk (by size, in GiB) unless it already has Macintosh HD.
+    PrepDisk { disk_gb: u32 },
+    /// Macintosh HD is mounted and writable.
+    PickTarget,
+    /// `startosinstall --agreetolicense` (exit 3 when Recovery has no such tool).
+    StartInstall,
+    /// Open the installer window for the user (fallback).
+    OpenInstaller,
+    /// Account, Setup Assistant skip, automatic login, orchard-agent (stick only).
+    OfflineSetup,
+}
+
+/// Prefix that sources the step script from the stick.
+fn from_stick(call: &str) -> String {
+    format!("S=$(ls /Volumes/*/{STEPS_FILE} 2>/dev/null | head -1) && . \"$S\" && {call}")
+}
+
+/// The command for `step`, using the stick when it is there. `None` when the step needs the
+/// stick and it is missing.
+pub fn step_command(step: Step, on_stick: bool) -> Option<String> {
+    Some(match (step, on_stick) {
+        (Step::Probe, _) => "true".into(),
+        (Step::StickPresent, _) => format!("ls /Volumes/*/{STEPS_FILE}"),
+        (Step::PrepDisk { disk_gb }, true) => from_stick(&format!("orchard_prep_disk {disk_gb}")),
+        (Step::PrepDisk { disk_gb }, false) => {
+            let want = u64::from(disk_gb) * 1_073_741_824;
+            let (lo, hi) = (want - want / 33, want + want / 33);
+            format!(
+                "T=;for d in $(diskutil list internal physical|grep '^/dev/disk'|cut -d' ' -f1);do \
+b=$(diskutil info $d|sed -n 's/.*Disk Size:.*(\\([0-9]*\\) Bytes).*/\\1/p');\
+[ \"${{b:-0}}\" -ge {lo} ]&&[ \"${{b:-0}}\" -le {hi} ]&&T=$d;done;[ -n \"$T\" ]&&\
+{{ [ -d '/Volumes/Macintosh HD' ]||diskutil eraseDisk APFS 'Macintosh HD' GPT $T;}}"
+            )
+        }
+        (Step::PickTarget, true) => from_stick("orchard_pick_target"),
+        (Step::PickTarget, false) => "diskutil info '/Volumes/Macintosh HD'|grep -qE '(Volume Read-Only|Read-Only Volume): *No'".into(),
+        (Step::StartInstall, true) => from_stick("orchard_start_install"),
+        (Step::StartInstall, false) => "A=;for a in /Install\\ macOS*.app;do [ -x \"$a/Contents/Resources/startosinstall\" ]&&A=$a;done;\
+[ -n \"$A\" ]||exit 3;\"$A/Contents/Resources/startosinstall\" --agreetolicense --volume '/Volumes/Macintosh HD'".into(),
+        (Step::OpenInstaller, true) => from_stick("orchard_open_installer"),
+        (Step::OfflineSetup, true) => from_stick(&format!("orchard_offline_setup \"${{S%/*}}/{PAYLOAD_DIR}\"")),
+        (Step::OpenInstaller, false) | (Step::OfflineSetup, false) => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Same rule as `wsm_hypervisor::keys::is_typable` (printable ASCII, newline, tab).
+    fn typable(s: &str) -> bool {
+        s.chars()
+            .all(|c| c == '\n' || c == '\t' || (' '..='~').contains(&c))
+    }
+
+    #[test]
+    fn lines_are_typable_ascii() {
+        assert!(typable(&reset_line()));
+        for step in [
+            Step::Probe,
+            Step::StickPresent,
+            Step::PrepDisk { disk_gb: 80 },
+            Step::PickTarget,
+            Step::StartInstall,
+            Step::OpenInstaller,
+            Step::OfflineSetup,
+        ] {
+            for stick in [true, false] {
+                if let Some(cmd) = step_command(step, stick) {
+                    let line = command_line(&cmd);
+                    assert!(typable(&line), "{step:?} {stick}: {line}");
+                    assert!(line.ends_with('\n'));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapper_paints_each_outcome_and_checks_the_parse() {
+        let l = command_line("true");
+        assert!(l.contains("ORAN=1 && ( true\n)"));
+        assert!(l.contains("then G;"));
+        assert!(l.contains("[ $c = 3 ]; then F 44"));
+        assert!(l.contains("else R; printf '\\033[H'; tail -n 20 /tmp/orchard-step.log"));
+        assert!(l.ends_with("[ -n \"$ORAN\" ] || F 45\n"));
+        // The reset clears the marker so a previous command's run cannot hide a garbled line.
+        assert!(reset_line().contains("unset ORAN;"));
+        assert!(reset_line().starts_with('\n'));
+    }
+
+    #[test]
+    fn stick_lines_stay_short() {
+        for step in [
+            Step::PrepDisk { disk_gb: 80 },
+            Step::PickTarget,
+            Step::StartInstall,
+            Step::OfflineSetup,
+        ] {
+            let cmd = step_command(step, true).unwrap();
+            assert!(cmd.len() < 140, "{step:?}: {} chars", cmd.len());
+            assert!(cmd.starts_with("S=$(ls /Volumes/*/orchard-setup.sh"));
+        }
+        assert!(
+            step_command(Step::OfflineSetup, true)
+                .unwrap()
+                .ends_with("orchard_offline_setup \"${S%/*}/setup\"")
+        );
+    }
+
+    #[test]
+    fn typed_fallbacks_cover_the_install_but_never_the_secrets() {
+        assert!(step_command(Step::OfflineSetup, false).is_none());
+        assert!(step_command(Step::OpenInstaller, false).is_none());
+        let prep = step_command(Step::PrepDisk { disk_gb: 80 }, false).unwrap();
+        // 80 GiB +- 3 %.
+        let want = 80u64 * 1_073_741_824;
+        let (lo, hi) = (want - want / 33, want + want / 33);
+        assert!(
+            prep.contains(&format!("-ge {lo} ]")) && prep.contains(&format!("-le {hi} ]")),
+            "{prep}"
+        );
+        assert!(prep.contains("diskutil eraseDisk APFS 'Macintosh HD' GPT $T"));
+        let start = step_command(Step::StartInstall, false).unwrap();
+        assert!(start.contains("--agreetolicense") && start.contains("exit 3"));
+    }
+}
