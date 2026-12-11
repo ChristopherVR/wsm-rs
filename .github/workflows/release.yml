@@ -175,6 +175,8 @@ jobs:
   winget:
     name: winget manifests
     needs: [publish-release]
+    # Prerelease tags (with a "-", like v0.2.0-rc.1) are never submitted to winget-pkgs.
+    if: ${{ !contains(inputs.tag != '' && inputs.tag || github.ref_name, '-') }}
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
