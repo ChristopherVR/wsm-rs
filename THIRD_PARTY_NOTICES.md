@@ -56,6 +56,15 @@ subsystem for Windows. Orchard is an independent Rust implementation. Where Orch
 reimplements behavior documented by WSM (guest trim and simulator tuning profiles, window
 rounding, Finder metadata handling on host shares), credit goes to the WSM authors.
 
+Parts adapted from WSM's Apache-2.0 code (Copyright 2026 mxhm11cr and WSM contributors),
+modified for Orchard, carry an attribution comment and remain under Apache-2.0 terms:
+
+- `crates/wsm-integration/src/guest_settings.rs`: the scroll-direction step (WSM
+  `wsm-trim.sh`, #173), the screensaver keys (WSM PR #25), the Setup Assistant `DidSee*` key
+  list (WSM `wsm-offline-setup.sh`), and the guest time zone sequence (WSM PR #229,
+  `host_timezone.hpp`).
+- `scripts/orchard-agent.swift`: the iOS Simulator tuning steps (WSM `wsm-sim-tune.sh`).
+
 ## Rust dependencies
 
 Rust crate dependencies and their licenses are listed in `Cargo.lock` and can be audited with

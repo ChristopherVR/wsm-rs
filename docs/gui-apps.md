@@ -77,6 +77,10 @@ On **Windows** each macOS window is a top-level Win32 window drawn with Direct3D
 - The macOS menu bar is hidden until you point at the top edge of the window; a menu bar strip then appears above it. Menus, dropdowns and context menus open as their own popups, so they can extend past the edge of the app window.
 - Keyboard: Ctrl + letter shortcuts are sent to macOS as Cmd + letter (Ctrl+C, Ctrl+V, Ctrl+S, Ctrl+Shift+Z and so on). F5 sends Cmd+R; F12 and Ctrl+Shift+I send Cmd+Option+I (Safari's Web Inspector). Esc leaves a maximized window.
 
+- Scrolling: the mouse wheel and touchpad scroll the same way as in Windows apps. Orchard turns off macOS "natural" scrolling once; set `natural_scrolling = true` under `[input]` in [`wsm.toml`](config.md#input) to keep it.
+- Windows do not go black or locked when you leave them alone: Orchard turns off the macOS screensaver and keeps the macOS display awake. Screens Setup Assistant shows after a macOS update are skipped. See [macOS settings Orchard applies](config.md#macos-settings-orchard-applies).
+- macOS uses the host's time zone, so times and file dates in macOS apps match the host. See [`[guest]`](config.md#guest).
+
 On **Linux** the windows use winit on both Wayland and X11. They follow moves and resizes in macOS, the menu bar appears as a strip at the top of the window when the pointer rests on the top edge, and Ctrl and Cmd are swapped (configurable as `compositor.keyboard_remap`; Terminal and iTerm2 are exempt by default). See [Linux differences](#linux-differences) for what depends on your compositor.
 
 ## Several apps side by side

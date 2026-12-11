@@ -226,6 +226,32 @@ Optional section.
 |---|---|---|---|
 | `enabled` | boolean | `true` | Mount the host drives at `/Volumes/Host` whenever macOS starts. With `false`, mount on demand with `wsm mount-host`. |
 
+### `[input]`
+
+Optional section.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `natural_scrolling` | boolean | `false` | macOS "natural" scrolling. With `false` the mouse wheel and touchpad scroll the same way as on Windows and Linux. Orchard writes the setting in macOS when this value changes, so a choice you make later in macOS System Settings stays until you change this value. |
+
+### `[guest]`
+
+Optional section. Settings Orchard keeps in step between the host and macOS.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `sync_time_zone` | boolean | `true` | Give macOS the host's time zone when macOS starts and whenever the host's zone changes (Windows zones are mapped to their IANA names, such as `Europe/Berlin`). A zone you pick in macOS stays until the host's zone changes; `wsm trim --force` applies the host's zone again. Changing the zone needs administrator rights in macOS: it works on its own when `sudo` needs no password, otherwise run `wsm trim --password` once. |
+
+`wsmd` reads `[input]` and `[guest]` when it starts (see [Applying changes](#applying-changes)); `wsm trim` applies them right away.
+
+### macOS settings Orchard applies
+
+Besides `[input]` and `[guest]`, `wsmd` applies these in macOS once per macOS session (and `wsm agent install` and `wsm trim` apply them right away), so seamless windows never go black or locked after a while:
+
+- The screensaver is off (`com.apple.screensaver idleTime 0`) and asks for no password.
+- `orchard-agent` holds a "prevent display sleep" power assertion while it runs, which needs no administrator rights. With administrator rights Orchard also sets `pmset displaysleep 0` and turns off the screen lock (`DisableScreenLock`).
+- Setup Assistant's screens are marked as seen (the `DidSee*` keys for macOS 14 to 26, and the version keys), once per macOS build, so the screens it shows after a macOS update do not appear over your apps.
+
 ## Example
 
 Commonly changed keys, shown as excerpts. They are not a complete file on their own (the required keys of `[vm]`, `[gpu]`, `[compositor]`, `[audio]` and `[daemon]` are left out): generate a complete file with `wsm init`, then change these values in it.
@@ -253,6 +279,12 @@ enabled = true
 
 [automount]
 enabled = true
+
+[input]
+natural_scrolling = false
+
+[guest]
+sync_time_zone = true
 ```
 
 ## Environment variables

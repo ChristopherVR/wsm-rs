@@ -4,6 +4,7 @@ import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
+import IOKit.pwr_mgt
 
 // `orchard-agent --pty-exec <program> <argv0> [args...]`: launcher for interactive shells.
 // The agent spawns itself this way with POSIX_SPAWN_SETSID and the PTY on fd 0, so this
@@ -24,9 +25,12 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--pty-exec" 
 // `ORCHARD_AGENT_PORT` overrides the listen port (used for side-by-side testing) and
 // `ORCHARD_AGENT_NO_PORT_MIRROR=1` disables host localhost port mirroring.
 
-let agentVersion = "2.0.0"
+let agentVersion = "2.1.0"
 let agentProtocol = 2
 let defaultAgentPort: UInt16 = 47901
+/// When this agent process started (Unix seconds). Reported by `ping` and `version` so the
+/// host can tell a restarted agent (new macOS session) from the one it already set up.
+let agentStartedAt = Int(Date().timeIntervalSince1970)
 
 func resolveAgentPort() -> UInt16 {
     if let raw = ProcessInfo.processInfo.environment["ORCHARD_AGENT_PORT"],
@@ -1101,7 +1105,9 @@ func spawnAcceptLoop(_ listenFd: Int32, port: UInt16) {
                 break
             }
             DispatchQueue.global(qos: .userInteractive).async {
-                handleForwardedClient(cfd, port: port)
+                autoreleasepool {
+                    handleForwardedClient(cfd, port: port)
+                }
             }
         }
     }
@@ -1174,19 +1180,149 @@ func fetchHostListeningPorts() -> [UInt16]? {
 func startHostPortMirrorLoop() {
     DispatchQueue.global(qos: .utility).async {
         while true {
-            if let hostPorts = fetchHostListeningPorts() {
-                let desired = Set(hostPorts)
-                for p in desired {
-                    _ = ensureLocalhostForward(port: p, pinned: false)
-                }
-                forwardLock.lock()
-                let stale = forwardedListeners.keys.filter { !desired.contains($0) && !pinnedForwardPorts.contains($0) }
-                forwardLock.unlock()
-                for p in stale {
-                    stopLocalhostForward(port: p)
+            // This work item never returns, so drain the Foundation objects each pass creates
+            // (curl's Process pipes, JSON parsing, strings) instead of letting them pile up.
+            autoreleasepool {
+                if let hostPorts = fetchHostListeningPorts() {
+                    let desired = Set(hostPorts)
+                    for p in desired {
+                        _ = ensureLocalhostForward(port: p, pinned: false)
+                    }
+                    forwardLock.lock()
+                    let stale = forwardedListeners.keys.filter { !desired.contains($0) && !pinnedForwardPorts.contains($0) }
+                    forwardLock.unlock()
+                    for p in stale {
+                        stopLocalhostForward(port: p)
+                    }
                 }
             }
             Thread.sleep(forTimeInterval: 1.5)
+        }
+    }
+}
+
+// MARK: - Display sleep
+
+/// Held for the agent's whole life. macOS sees no real input while its apps stream to the host,
+/// so its idle timer would turn the display off after a while and every seamless window would
+/// go black. An assertion needs no administrator rights, unlike `pmset displaysleep 0`.
+var displaySleepAssertion: IOPMAssertionID = 0
+
+func preventIdleDisplaySleep() {
+    let rc = IOPMAssertionCreateWithName(
+        "PreventUserIdleDisplaySleep" as CFString,
+        IOPMAssertionLevel(kIOPMAssertionLevelOn),
+        "Orchard streams macOS app windows to the host" as CFString,
+        &displaySleepAssertion
+    )
+    if rc != 0 {
+        fputs("orchard-agent: could not keep the display awake (IOKit error \(rc))\n", stderr)
+    }
+}
+
+// MARK: - iOS Simulator tuning
+// The tuning steps are adapted from WSM's wsm-sim-tune.sh (https://github.com/mxhm11cr/WSM),
+// Copyright 2026 mxhm11cr and WSM contributors, Apache-2.0; modified for Orchard (run by the
+// agent for devices booted any way, with its own marker).
+
+/// Written into a simulated device once it is tuned (`wsm sim-tune` writes the same file).
+let simTunedMarker = "data/Library/Preferences/.orchard-tuned"
+
+/// Services inside a simulated device that only cost CPU here (no GPU, no search inside it).
+let simServicesToDisable = [
+    "searchd", "mediaanalysisd", "mediaanalysisd.service", "photoanalysisd", "suggestd",
+    "siriknowledged", "spotlightknowledged", "spotlightknowledged.updater", "biomesyncd",
+    "knowledgeconstructiond", "intelligenceplatformd", "intelligencetasksd", "intelligenceflowd",
+    "intelligencecontextd", "callintelligenced",
+]
+
+/// PIDs of running simulated devices: each booted device runs one `launchd_sim`. This is the
+/// cheap check; `simctl` runs only when the set changes.
+func runningSimulatorPids() -> String {
+    let (rc, out) = runProc("/usr/bin/pgrep", ["-x", "launchd_sim"], timeout: 3)
+    return rc == 0 ? out.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+}
+
+/// Reduce Motion and Transparency, and background indexing and analysis off, inside one booted
+/// device (the same steps as `wsm sim-tune`).
+func tuneSimulatorDevice(_ udid: String) {
+    func spawnInDevice(_ args: [String]) {
+        _ = runProc("/usr/bin/xcrun", ["simctl", "spawn", udid] + args, timeout: 20)
+    }
+    spawnInDevice(["defaults", "write", "com.apple.Accessibility", "ReduceMotionEnabled", "-bool", "true"])
+    spawnInDevice(["defaults", "write", "com.apple.Accessibility", "ReduceTransparencyEnabled", "-bool", "true"])
+    spawnInDevice(["defaults", "write", "com.apple.Accessibility", "EnhancedBackgroundContrastEnabled", "-bool", "true"])
+    for s in simServicesToDisable {
+        spawnInDevice(["launchctl", "disable", "system/com.apple.\(s)"])
+        spawnInDevice(["launchctl", "bootout", "system/com.apple.\(s)"])
+    }
+}
+
+/// Tune every booted device that is not tuned yet, however it was booted (Xcode's Run button,
+/// Simulator's menu, `simctl`, `wsm ios boot`). Returns true while a device is still booting,
+/// so the caller tries again shortly.
+func tuneBootedSimulators() -> Bool {
+    let (rc, out) = runProc("/usr/bin/xcrun", ["simctl", "list", "devices", "-j"], timeout: 30)
+    guard rc == 0,
+          let data = out.data(using: .utf8),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let byRuntime = obj["devices"] as? [String: Any]
+    else { return false }
+    let fm = FileManager.default
+    let devicesDir = agentHomeDir() + "/Library/Developer/CoreSimulator/Devices"
+    var booting = false
+    var chromeOff = false
+    for (_, value) in byRuntime {
+        guard let devices = value as? [[String: Any]] else { continue }
+        for dev in devices {
+            guard let udid = dev["udid"] as? String, let state = dev["state"] as? String else { continue }
+            if state == "Booting" {
+                booting = true
+                continue
+            }
+            if state != "Booted" { continue }
+            // UDIDs are hex digits and dashes; never build a path from anything else.
+            if udid.isEmpty || udid.count > 64 || !udid.allSatisfy({ $0.isHexDigit || $0 == "-" }) { continue }
+            let marker = devicesDir + "/" + udid + "/" + simTunedMarker
+            if fm.fileExists(atPath: marker) { continue }
+            if !chromeOff {
+                // Simulator windows without the device bezel: fewer pixels to draw and stream.
+                _ = runProc("/usr/bin/defaults", ["write", "com.apple.iphonesimulator", "ShowChrome", "-bool", "false"])
+                chromeOff = true
+            }
+            tuneSimulatorDevice(udid)
+            _ = fm.createFile(atPath: marker, contents: nil)
+            fputs("orchard-agent: tuned simulator device \(udid)\n", stderr)
+        }
+    }
+    return booting
+}
+
+/// Watch for simulated devices every 20 s. When the set of running devices changes, tune the
+/// new ones, retrying for up to 15 minutes while one is still booting.
+func startSimulatorTuneLoop() {
+    Thread.detachNewThread {
+        var lastPids = ""
+        var retriesLeft = 0
+        while true {
+            autoreleasepool {
+                let pids = runningSimulatorPids()
+                if pids.isEmpty {
+                    lastPids = ""
+                    retriesLeft = 0
+                } else if pids != lastPids || retriesLeft > 0 {
+                    if pids != lastPids {
+                        lastPids = pids
+                        retriesLeft = 45
+                    }
+                    if tuneBootedSimulators() {
+                        retriesLeft -= 1
+                    } else {
+                        retriesLeft = 0
+                    }
+                }
+            }
+            Thread.sleep(forTimeInterval: 20)
         }
     }
 }
@@ -1859,10 +1995,12 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
         resp["agent"] = "orchard-agent-swift"
         resp["version"] = agentVersion
         resp["protocol"] = agentProtocol
+        resp["started"] = agentStartedAt
         resp["macos"] = ProcessInfo.processInfo.operatingSystemVersionString
     case "version":
         resp["version"] = agentVersion
         resp["protocol"] = agentProtocol
+        resp["started"] = agentStartedAt
     case "list_windows":
         resp["windows"] = encodeJSON(listAppWindows())
     case "list_all_windows":
@@ -2254,6 +2392,10 @@ signal(SIGPIPE, SIG_IGN)
 if ProcessInfo.processInfo.environment["ORCHARD_AGENT_NO_PORT_MIRROR"] != "1" {
     startHostPortMirrorLoop()
 }
+preventIdleDisplaySleep()
+if ProcessInfo.processInfo.environment["ORCHARD_AGENT_NO_SIM_TUNE"] != "1" {
+    startSimulatorTuneLoop()
+}
 
 // POSIX TCP Server on 0.0.0.0:<agentPort>
 let sock = socket(AF_INET, SOCK_STREAM, 0)
@@ -2285,22 +2427,27 @@ fputs("orchard-agent \(agentVersion): listening on 0.0.0.0:\(agentPort)\n", stde
 
 Thread.detachNewThread {
     while true {
-        var clientAddr = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let client = withUnsafeMutablePointer(to: &clientAddr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                accept(sock, $0, &len)
+        autoreleasepool { () -> Void in
+            var clientAddr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let client = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    accept(sock, $0, &len)
+                }
             }
-        }
-        if client < 0 {
-            if errno != EINTR { usleep(10_000) }
-            continue
-        }
-        _ = fcntl(client, F_SETFD, FD_CLOEXEC)
-        // One thread per connection: blocking work (exec, osascript, mounts) never starves
-        // the shared GCD pool or delays other requests.
-        Thread.detachNewThread {
-            serveConnection(client)
+            if client < 0 {
+                if errno != EINTR { usleep(10_000) }
+                return
+            }
+            _ = fcntl(client, F_SETFD, FD_CLOEXEC)
+            // One thread per connection: blocking work (exec, osascript, mounts) never starves
+            // the shared GCD pool or delays other requests. The pool releases what the
+            // request created (window lists, JSON, AppKit objects) as soon as it is answered.
+            Thread.detachNewThread {
+                autoreleasepool {
+                    serveConnection(client)
+                }
+            }
         }
     }
 }

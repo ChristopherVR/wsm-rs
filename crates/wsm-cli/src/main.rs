@@ -1037,6 +1037,9 @@ async fn run() -> Result<()> {
                 {
                     let _ = agent.forward_localhost_port(port);
                 }
+                if parity::is_xcode_target(&launch_target) {
+                    parity::prepare_xcode_launch(&config, &agent, &launch_target);
+                }
                 println!(
                     "Launching '{launch_target}' in Seamless App-Only Mode (zero macOS desktop chrome)..."
                 );

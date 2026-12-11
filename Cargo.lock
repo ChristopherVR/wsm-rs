@@ -4106,6 +4106,7 @@ dependencies = [
  "flate2",
  "futures",
  "getrandom 0.3.4",
+ "iana-time-zone",
  "num-bigint",
  "parking_lot",
  "plist",

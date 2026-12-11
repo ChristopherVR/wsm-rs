@@ -16,6 +16,7 @@ fatfs.workspace = true
 flate2.workspace = true
 futures.workspace = true
 getrandom.workspace = true
+iana-time-zone.workspace = true
 num-bigint.workspace = true
 parking_lot.workspace = true
 plist.workspace = true

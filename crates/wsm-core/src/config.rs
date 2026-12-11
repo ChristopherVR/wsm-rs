@@ -23,6 +23,38 @@ pub struct WsmConfig {
     /// Mounting the host drives in macOS at /Volumes/Host (like WSL automount).
     #[serde(default)]
     pub automount: AutomountConfig,
+    /// Mouse and touchpad behaviour inside macOS (`[input]`).
+    #[serde(default)]
+    pub input: InputConfig,
+    /// macOS settings the host keeps in step with itself (`[guest]`).
+    #[serde(default)]
+    pub guest: GuestConfig,
+}
+
+/// Input settings applied inside macOS (`[input]` in wsm.toml).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InputConfig {
+    /// macOS "natural" scrolling. Off by default so the wheel scrolls the same way as on
+    /// Windows and Linux. Applied when the value changes; a choice made in macOS System
+    /// Settings afterwards is kept until this value changes again.
+    #[serde(default)]
+    pub natural_scrolling: bool,
+}
+
+/// macOS settings synced from the host (`[guest]` in wsm.toml).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestConfig {
+    /// Give macOS the host's time zone when macOS starts and whenever the host zone changes
+    /// (on by default). Setting the zone needs administrator rights in macOS (`sudo -n`, or
+    /// `wsm trim --password`).
+    #[serde(default = "default_true")]
+    pub sync_time_zone: bool,
+}
+
+impl Default for GuestConfig {
+    fn default() -> Self {
+        Self { sync_time_zone: true }
+    }
 }
 
 /// WSL-style automount settings (`[automount]` in wsm.toml).
@@ -474,6 +506,8 @@ impl Default for WsmConfig {
             daemon: DaemonConfig::for_instance(0),
             interop: InteropConfig::default(),
             automount: AutomountConfig::default(),
+            input: InputConfig::default(),
+            guest: GuestConfig::default(),
         }
     }
 }
@@ -537,5 +571,23 @@ mod interop_default_tests {
         assert!(!off.enabled);
         let empty: InteropConfig = toml::from_str("").unwrap();
         assert!(empty.enabled);
+    }
+
+    #[test]
+    fn input_and_guest_defaults() {
+        let cfg = WsmConfig::default();
+        assert!(!cfg.input.natural_scrolling);
+        assert!(cfg.guest.sync_time_zone);
+        // Older config files have neither section.
+        let old: WsmConfig = toml::from_str("").unwrap();
+        assert!(!old.input.natural_scrolling);
+        assert!(old.guest.sync_time_zone);
+        let set: WsmConfig =
+            toml::from_str("[input]\nnatural_scrolling = true\n[guest]\nsync_time_zone = false\n")
+                .unwrap();
+        assert!(set.input.natural_scrolling);
+        assert!(!set.guest.sync_time_zone);
+        let empty: GuestConfig = toml::from_str("").unwrap();
+        assert!(empty.sync_time_zone);
     }
 }

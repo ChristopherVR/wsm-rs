@@ -45,7 +45,9 @@ wsm update
 
 The Command Line Tools are already installed if you installed `orchard-agent`.
 
-`wsm install` on an Xcode `.xip` expands it into macOS, installs Xcode and runs its first-launch setup. Building SwiftUI apps with the Command Line Tools works today (the [Swift and Xcode tutorial](../tutorials/xcode-and-swift.md) builds an example in about 3 seconds from a host folder). Full Xcode and the iOS Simulator have **not been verified end to end** yet, because Xcode requires an Apple ID download. Xcode 26 needs macOS 26 Tahoe.
+`wsm install` on an Xcode `.xip` expands it into macOS, installs Xcode and runs its first-launch setup. `wsm run Xcode` checks again each time (`xcodebuild -checkFirstLaunchStatus`) and installs Xcode's additional components when they are missing, for example after Xcode updates itself from the App Store, so Xcode does not stop at its "Install additional components" password dialog. This needs `sudo` without a password in macOS; otherwise Xcode asks for your password once. `wsm run Xcode` also warns when macOS has less than 8192 MiB of memory.
+
+iOS Simulator devices are tuned for a VM without a GPU (Reduce Motion and Transparency, background indexing and analysis off) however they are started: `wsm ios boot`, Xcode's Run button, the Simulator menu or `simctl`. `orchard-agent` checks for newly booted devices every 20 seconds and tunes each device once. Building SwiftUI apps with the Command Line Tools works today (the [Swift and Xcode tutorial](../tutorials/xcode-and-swift.md) builds an example in about 3 seconds from a host folder). Full Xcode and the iOS Simulator have **not been verified end to end** yet, because Xcode requires an Apple ID download. Xcode 26 needs macOS 26 Tahoe.
 
 ## Homebrew
 
@@ -124,7 +126,7 @@ Defaults: half the host's logical CPUs (between 2 and 16) and 8192 MiB of RAM. X
 
 When nothing is using macOS (no app windows, shells, commands or WebDriver sessions), Orchard pauses the VM after 300 seconds so it uses no host CPU, and any `wsm` command wakes it. Paused macOS **keeps its memory**: macOS has no VirtIO balloon driver, so the RAM is not returned to the host while the VM exists. Stop it with `wsm stop` or `wsm shutdown` to free the memory.
 
-To reduce background CPU use inside macOS, run `wsm trim`. It turns off Spotlight indexing, Siri, tips, widgets and other background services. `--password` lets it disable system-level services that need `sudo`, and `--force` applies the profile again.
+To reduce background CPU use inside macOS, run `wsm trim`. It turns off Spotlight indexing, Siri, tips, widgets and other background services. `--password` lets it disable system-level services that need `sudo`, and `--force` applies the profile again. `wsm trim` also applies the [macOS settings Orchard keeps](../config.md#macos-settings-orchard-applies) (scroll direction, no screensaver or display sleep, Setup Assistant keys) and the host's time zone; with `--password` it can also set what needs administrator rights (display sleep, screen lock, time zone).
 
 ## Next steps
 

@@ -59,6 +59,7 @@ memmap2 = "0.9"
 libloading = "0.8"
 getrandom = "0.3"
 base64 = "0.22"
+iana-time-zone = "0.1"
 
 # HTTP server (host bridge in wsmd); same hyper 1.x stack reqwest already pulls in
 hyper = { version = "1.6", features = ["server", "http1"] }
