@@ -140,7 +140,7 @@ What works today, and what does not yet, so you know what to expect:
 | Building macOS apps (Swift, SwiftUI, Command Line Tools) | Working (`examples/hello-swiftui`: about 3 s per build from a host folder) | Same |
 | Full Xcode | `wsm install Xcode_<version>.xip` installs it and runs its first-launch setup; Xcode itself needs an Apple ID to download and has not been verified end to end yet | Same |
 | iOS Simulator (`wsm ios`) | Built in: boot a device as a native window, open URLs in Mobile Safari, install and launch simulator builds, screenshots. Needs full Xcode plus an iOS runtime (`wsm ios setup`); not yet verified end to end because Xcode needs an Apple ID download | Same |
-| macOS versions | 12 Monterey through 26 Tahoe. **macOS 27 and later cannot run**: they require Apple silicon, and Orchard runs an Intel (x86_64) Mac | Same |
+| macOS versions | 12 Monterey through 26 Tahoe. **macOS 27 and later cannot be installed directly**: they require Apple silicon, and Orchard runs an Intel (x86_64) Mac (an [experimental conversion](https://christophervr.github.io/wsm-rs/install/macos-27/) exists on Windows with reims-vgpu) | Same |
 | WSL-style CLI (`wsm <cmd>`, `-d`, `-u`, `--cd`, `--list`, `--export/--import`, `--shutdown`) | Working | Working |
 | Localhost forwarding (macOS servers on host `localhost`) | Working | Working |
 | Interop (run host programs from macOS) | Working, on by default like WSL (`[interop] enabled = false` turns it off) | Same |

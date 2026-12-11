@@ -1,5 +1,6 @@
 mod agent_client;
 mod ios;
+mod macos27;
 #[cfg(target_os = "windows")]
 mod dcomp;
 mod mcp;
@@ -414,6 +415,13 @@ enum Commands {
         #[arg(long)]
         output_dir: Option<PathBuf>,
     },
+    /// [experimental] Build macOS 27 from a working macOS 26 runtime with the third-party
+    /// Liberator kit (Windows + reims-vgpu only; noncommercial license; lowers SIP).
+    #[command(name = "macos27")]
+    Macos27 {
+        #[command(subcommand)]
+        action: macos27::Macos27Command,
+    },
     /// Benchmark package inspection and the frame pipeline (real .dmg/.pkg/.app files are
     /// inspected; launches and frames run on the in-process simulator, not real macOS).
     BenchApps {
@@ -721,6 +729,7 @@ async fn run() -> Result<()> {
             | Commands::Start { gui: true, .. }
             | Commands::Autologin { .. }
             | Commands::Compact
+            | Commands::Macos27 { .. }
     )
     .then(|| HeartbeatGuard::start(&config.daemon.control_addr));
 
@@ -1206,6 +1215,7 @@ async fn run() -> Result<()> {
             };
             parity::cmd_autologin(&config, &user, &pw, disable)
         }
+        Commands::Macos27 { action } => macos27::run(config, &cfg_path, action).await,
         Commands::UpgradeMacos { version, fetch } => {
             parity::cmd_upgrade_macos(&config, version, fetch)
         }

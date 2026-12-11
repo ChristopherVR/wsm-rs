@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Orchard (wsm-rs): first-login watchdog for the experimental macOS 27 build. Adapted from WSM
+     (https://github.com/mxhm11cr/WSM) src/wsm-guest/macos27/com.wsm.firstlogin.plist, commit 458e134,
+     Copyright 2026 mxhm11cr and WSM contributors, Apache-2.0; modified by Orchard contributors. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>dev.orchard.firstlogin27</string>
+    <key>ProgramArguments</key><array><string>/bin/sh</string><string>/Library/Orchard/orchard27-first-login.sh</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>LaunchOnlyOnce</key><true/>
+    <key>StandardOutPath</key><string>/Library/Orchard/firstlogin.log</string>
+    <key>StandardErrorPath</key><string>/Library/Orchard/firstlogin.log</string>
+</dict>
+</plist>

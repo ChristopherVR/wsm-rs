@@ -16,7 +16,8 @@ Installing Orchard has two parts:
 | [Install Orchard](install.md) | Requirements, the one-line installers, setting up macOS, first start and first app, updating and uninstalling |
 | [Manual installation steps](manual.md) | Downloading a release archive yourself, checking checksums, `PATH`, installing QEMU and firmware yourself |
 | [Install on Linux hosts](linux-hosts.md) | Distribution packages, `/dev/kvm` access, Wayland and X11, what differs from Windows |
-| [macOS versions and the Apple SMC key](macos-versions.md) | Which macOS releases run, why macOS 27 does not, and what the SMC key is |
+| [macOS versions and the Apple SMC key](macos-versions.md) | Which macOS releases run, why macOS 27 cannot be installed directly, and what the SMC key is |
+| [macOS 27 (experimental)](macos-27.md) | `wsm macos27`: converting a macOS 26 runtime to macOS 27 with the third-party Liberator kit, its costs, security and license |
 | [The Apple SMC key](../apple-smc-key.md) | Where to find the key on your Mac and where to save it |
 
 Orchard is experimental. Read [What is Orchard?](../about.md) for the current state of the project before you start.

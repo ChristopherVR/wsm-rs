@@ -792,7 +792,7 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
-fn find_qemu_img(config: &WsmConfig) -> Result<PathBuf> {
+pub(crate) fn find_qemu_img(config: &WsmConfig) -> Result<PathBuf> {
     let exe = if cfg!(target_os = "windows") {
         "qemu-img.exe"
     } else {
@@ -1062,7 +1062,7 @@ pub const WSMHOST_SHIM: &str = include_str!("../../../scripts/wsmhost.py");
 
 /// Upload `data` to `guest_path` through the running agent in base64 chunks. Chunks stay well
 /// under the 64 KiB request-line limit of agent versions before 2.0.
-fn push_guest_file(agent: &AgentClient, data: &[u8], guest_path: &str) -> Result<()> {
+pub(crate) fn push_guest_file(agent: &AgentClient, data: &[u8], guest_path: &str) -> Result<()> {
     let b64 = b64_encode(data);
     let q = crate::mcp::sh_quote(guest_path);
     let first = agent.exec_shell(&format!("umask 077; : > {q}.b64"), Duration::from_secs(30))?;

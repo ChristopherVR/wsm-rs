@@ -1,0 +1,97 @@
+---
+title: macOS 27 (experimental)
+parent: Install
+nav_order: 5
+---
+
+# macOS 27 (experimental)
+
+{: .warning }
+> **Experimental and unsupported.** `wsm macos27` has not been verified end to end in Orchard. It uses a third-party kit under a **noncommercial** license, it **lowers macOS security**, and it takes several hours. Use it only on a test system you can rebuild.
+
+macOS 27 and later run only on Apple silicon, so `wsm install-os`, `wsm setup` and `wsm upgrade-macos` refuse them: macOS 27 cannot be installed directly in Orchard's Intel (x86_64) virtual Mac. What exists instead is an experimental **conversion of a working macOS 26 Tahoe runtime**, `wsm macos27`, ported from [WSM](https://github.com/mxhm11cr/WSM) 0.2.7. It is available only on Windows hosts that run macOS 26 on the `reims-vgpu` GPU runtime.
+
+## How it works
+
+The conversion runs inside your macOS 26, through orchard-agent, using [Liberator](https://github.com/nullmoth/liberator) by nullmoth (release `v3.0.0-beta.8`). Liberator:
+
+- builds x86_64 kernel collections for macOS 27 from Apple's **macOS 27.2 Kernel Debug Kit** (KDK),
+- downloads Apple's macOS 27 IPSW (arm64, about 27 GB) and lays macOS 27 down as a second system next to macOS 26 on the same disk,
+- runs macOS 27's arm64 programs through its own ARM-to-x86 binary translator ("a2x").
+
+`wsm macos27 build` runs 15 steps:
+
+| Step | Where | What it does |
+|---|---|---|
+| preflight | host | Checks the requirements below, the KDK's SHA-256 and that sudo works in macOS |
+| workdisk | host | Copies the OpenCore image twice (an unchanged macOS 26 copy for Recovery and a working copy), creates a sparse 120 GB qcow2 work disk and attaches it (`vm.work_disk`) |
+| prepare | macOS 26 | Formats the empty work disk as `OrchardWork` and mounts OpenCore's partition |
+| sip | macOS 26 | Sets `csr-active-config` to `0x00000A03` in macOS 26's OpenCore config and restarts |
+| fetch | macOS 26 | Downloads Liberator from its GitHub release and checks the pinned SHA-256 values |
+| kdk | macOS 26 | Copies your KDK from the host bridge, checks its SHA-256 and expands it |
+| collections | macOS 26 | Builds macOS 27's kernel collections from your KDK, with no network access for the kit |
+| stage | macOS 26 | Stages macOS 27's OpenCore config next to macOS 26's |
+| laydown | macOS 26 | Downloads the IPSW and creates the `macOS 27` volumes |
+| install | macOS 26 | Installs Liberator's system part into macOS 27 |
+| fixconfig | macOS 26 | Adapts the staged config to reims-vgpu (see below) |
+| data | macOS 26 | Carries automatic login and orchard-agent over to macOS 27, skips Setup Assistant |
+| activate | macOS 26 | Makes macOS 27's OpenCore config the active one |
+| firstboot | host | Restarts and waits up to 90 minutes for macOS 27 |
+| finish | host | Applies a performance profile in macOS 27, then removes the work disk |
+
+The step reached is saved in `<disk image folder>\<image name>-macos27\build.json`. If anything stops the build (an error, closing the terminal, a restart of Windows), run `wsm macos27 build` again: it resumes at that step, and background steps that were still running inside macOS carry on where they were.
+
+The `fixconfig` changes to macOS 27's OpenCore configuration are the ones WSM makes: Liberator's NVIDIA driver (`NVRM.kext`) is disabled, reims-vgpu's `Graft.kext`, `ReimsGraphics.kext` and `RgfxGate.kext` get `MaxKernel` 99.99.99, the KDK's `AppleGraphicsDeviceControl`, `IOAcceleratorFamily2` and `AppleGPUWrangler` kexts are injected (`MinKernel` 27.0.0), `a2x_hangwd=0` is added to the boot arguments, the picker is hidden, and the configuration is named `ORCHARD27` so that macOS 26's boot entry is hidden from it alone. Orchard's OpenCore generator can produce the same values (`generate_opencore_config_plist_with(.., macos27: true)` in `wsm-integration`).
+
+## Requirements
+
+- A **Windows** host with the **`reims-vgpu`** runtime active (`vm.reims_rom`), and macOS 26 running on it. Linux hosts, WSL 2 KVM and the `vmware-svga` display cannot run macOS 27: Liberator and the graphics setup depend on reims-vgpu's Metal driver.
+- orchard-agent running in macOS 26, an administrator password for sudo, and automatic login turned on (`wsm autologin`).
+- About **100 GB free** on the drive holding the disk image, and about **40 GB free inside macOS 26** (macOS 27's volumes go into the same disk).
+- **Apple's Kernel Debug Kit** `Kernel_Debug_Kit_27.2_build_26B123.dmg`. Download it yourself from [developer.apple.com/download/all](https://developer.apple.com/download/all/) (free Apple Developer sign-in) and pass it with `--kdk`. Its SHA-256 must be `c582c072188a15d8dbe0b878ab84563af8fb2baa25da2ea9565140de3df2228c`. Orchard does not download the KDK and does not let Liberator fetch it from another host.
+
+`wsm macos27 status` lists every requirement, the step progress and the files the build keeps.
+
+## Running it
+
+```text
+wsm macos27 build --kdk C:\Users\you\Downloads\Kernel_Debug_Kit_27.2_build_26B123.dmg
+```
+
+`wsm` shows the warning on this page and asks you to type `accept`. In scripts, pass `--accept-liberator-license` instead (and `--password` for sudo in macOS). Keep the terminal open: the build takes several hours, and `wsm` keeps macOS from pausing while it runs.
+
+After the build, macOS 26 is still on the disk. Once macOS 27 works for you, reclaim about 60 GB:
+
+```text
+wsm macos27 remove-26
+wsm compact
+```
+
+`remove-26` must run from a booted macOS 27. It shows what it would delete and asks you to type `yes` (or pass `--yes`). It deletes macOS 26's System and Data volumes by volume group, never by name or number, and keeps macOS 26's Recovery folder under macOS 27's group.
+
+## Costs
+
+- **Time.** Several hours of sustained CPU and disk work. The 40 to 60 minute macOS 26 setup estimate does not apply.
+- **Every start is slow.** Each sign-in to macOS 27 takes about 9 minutes on an SSD and up to about 30 minutes on a hard disk, because everything runs through the translator. A first-login watchdog ends stuck setup helpers. Prefer pausing macOS (`wsm pause`) over shutting it down.
+- **Disk.** About 100 GB while it builds, then macOS 26 and 27 side by side until you run `remove-26`.
+- **GPU only.** macOS 27 needs reims-vgpu. Do not switch the runtime to the `vmware-svga` display.
+
+## Security
+
+macOS 27 built this way runs with **SIP lowered** (`csr-active-config` `0x00000A03`) and **code-signing enforcement turned off**. Liberator modifies the system volume. Treat the VM as a test system: do not keep secrets in it, and do not rely on it for security testing. Safari and WebKit behavior may differ from a real Mac, so confirm important results on Apple hardware.
+
+## Recovery
+
+macOS 27's OpenCore configuration cannot start Recovery (it stops on the verbose text screen). The build therefore keeps an unchanged copy of macOS 26's OpenCore image, `OpenCore-macos26-recovery.<ext>`, next to the build state. To start Recovery, point `vm.opencore_image` at that copy, run `wsm --shutdown`, start macOS, and afterwards point it back at `OpenCore-macos27.<ext>`. `wsm macos27 status` prints both paths.
+
+## Known limitations
+
+- Spotlight, Books, Journal, Maps, Reminders and Voice Memos do not work (from Liberator's own documentation). Liberator is a beta.
+- Upstream WSM fully tested this on one NVIDIA-equipped PC. Orchard's port is unverified: in particular, whether orchard-agent (built in macOS 26) starts under macOS 27's translator, and whether Liberator's kernel collection script accepts the KDK you supply without downloading one. If macOS 27 boots but orchard-agent does not answer, open the desktop with `wsm view`, install the agent with `wsm agent bootstrap`, and run `wsm macos27 build` again to finish.
+- A newer Liberator release needs testing before the pinned version can change.
+
+## License
+
+- **Liberator** is licensed under [PolyForm Noncommercial 1.0.0](https://github.com/nullmoth/liberator/blob/main/LICENSE) (Copyright NullMoth Systems). It is **for noncommercial use only**, even though Orchard itself is MIT or Apache-2.0 and allows commercial use. Orchard does not include, redistribute or relicense Liberator: the build downloads it inside your macOS from its official release and checks the pinned SHA-256 values. You accept its license when you run `wsm macos27 build`.
+- **Apple software.** Orchard does not include or download the KDK, and the macOS 27 IPSW is downloaded from Apple by Liberator on your machine. Apple's license terms permit running macOS only on Apple-branded hardware; you are responsible for complying with the terms that apply to you. See [Legal](../legal.md).
+- **WSM.** The guest scripts and the build logic are adapted from WSM (Apache-2.0); see [THIRD_PARTY_NOTICES.md](https://github.com/ChristopherVR/wsm-rs/blob/main/THIRD_PARTY_NOTICES.md).

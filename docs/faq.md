@@ -95,7 +95,7 @@ Yes. Host drives are mounted automatically at `/Volumes/Host` (for example `/Vol
 
 ### Which macOS versions can I run?
 
-macOS 12 Monterey through macOS 26 Tahoe. `wsm setup` and `wsm install-os` accept `--macos tahoe|sequoia|sonoma|ventura|monterey` (default `tahoe`). macOS 27 and later cannot run, because they require Apple silicon and Orchard's VM is an Intel (x86_64) Mac. See [Supported macOS versions](install/macos-versions.md).
+macOS 12 Monterey through macOS 26 Tahoe. `wsm setup` and `wsm install-os` accept `--macos tahoe|sequoia|sonoma|ventura|monterey` (default `tahoe`). macOS 27 and later cannot be installed directly, because they require Apple silicon and Orchard's VM is an Intel (x86_64) Mac. An experimental conversion of a macOS 26 runtime exists on Windows with `reims-vgpu` (`wsm macos27`; see [macOS 27 (experimental)](install/macos-27.md)). See [Supported macOS versions](install/macos-versions.md).
 
 ### Where does macOS come from?
 

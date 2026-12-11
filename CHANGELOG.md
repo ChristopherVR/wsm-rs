@@ -16,6 +16,7 @@ into its GitHub release notes.
 ### Changed
 - `wsmd` applies these macOS settings once per macOS session, and `wsm agent install` and `wsm trim` apply them right away.
 - `orchard-agent` 2.1.0 (still protocol 2): `ping` and `version` report when the agent started, and its long-running loops release memory on every pass.
+- `wsm install-os`, `wsm setup` and `wsm upgrade-macos` still refuse macOS 27 and later, but now say that it cannot be installed directly and point to `wsm macos27`.
 
 ### Fixed
 - Host drives (WebDAV): MOVE and COPY with `Overwrite: T` no longer delete the existing destination first. It is renamed aside, the new item is moved or copied into place, and only then is the old one deleted; if the rename fails (a file open in another Windows program, access denied) or a copy fails part way (disk full), the old item is put back.
@@ -24,6 +25,11 @@ into its GitHub release notes.
 - Host drives: a MOVE between drives no longer deletes source members it could not copy (links that point outside the shared folder). They stay at the source and the reply is 207 Multi-Status listing them. Real files with Finder metadata names (for example `.hidden` or `Backups.backupdb`) are now moved too, as a move on the same drive does.
 - Host drives: the bridge's temporary files are never listed in Finder.
 - Host drives: a `Range` header with several ranges, or with a `+` sign, is ignored and the whole file is sent.
+
+### Experimental
+- `wsm macos27 build|status|remove-26`: converts a working macOS 26 runtime into macOS 27 (Windows hosts with the `reims-vgpu` runtime only), ported from WSM 0.2.7. It uses the third-party Liberator kit by nullmoth (PolyForm Noncommercial 1.0.0, noncommercial use only), which the build downloads inside macOS from its official release and checks against pinned SHA-256 values; Orchard does not include it. The build asks you to accept Liberator's license and the security trade-offs (SIP lowered to `0x00000A03`, code-signing enforcement off) or takes `--accept-liberator-license`, needs Apple's macOS 27.2 Kernel Debug Kit that you download yourself (`--kdk`, SHA-256 checked), takes several hours, and resumes where it stopped when you run it again. See the new [macOS 27 (experimental)](https://christophervr.github.io/wsm-rs/install/macos-27/) page.
+- `[vm] work_disk` attaches an extra qcow2 work disk as a VirtIO disk (used by the macOS 27 build).
+- Orchard's OpenCore generator can apply the macOS 27 boot changes (`generate_opencore_config_plist_with`, `apply_macos27_boot_config`).
 
 ## [0.1.4] - 2026-12-11
 

@@ -9,3 +9,4 @@ Dockerfile text eol=lf
 *.mp4    binary
 *.png    binary
 *.gif    binary
+*.plist  text eol=lf
