@@ -18,6 +18,8 @@ pub mod linux_launchers;
 pub mod opencore;
 pub mod path_bridge;
 pub mod shortcuts;
+#[cfg(target_os = "windows")]
+pub mod win_shell;
 
 pub use apple_bundle::{
     ApplePackageKind, PackageInspection, extract_png_from_icns, inspect_apple_package,

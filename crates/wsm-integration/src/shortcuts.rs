@@ -102,6 +102,41 @@ pub fn sync_app_shortcuts(
     })
 }
 
+/// Windows taskbar identity (AppUserModelID) of a macOS app: the same for its running windows
+/// (`wsm run <app>`) and its Start Menu shortcut, so they group on one taskbar button and pinning
+/// a running window pins the app.
+pub fn app_user_model_id(app: &str) -> String {
+    let clean: String = app.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if clean.is_empty() {
+        "Orchard.macOS.App".to_string()
+    } else {
+        format!("Orchard.macOS.App.{clean}")
+    }
+}
+
+/// Display label for a macOS app's launcher (letters, digits, space, `-` and `_`).
+pub fn app_shortcut_label(app: &str) -> String {
+    let safe: String = app
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .collect();
+    let safe = safe.trim();
+    if safe.is_empty() { "macOS App".to_string() } else { safe.to_string() }
+}
+
+/// Where the app's `.ico` (extracted from its `.icns`) is cached for shortcuts and the taskbar.
+pub fn app_icon_ico_path(app: &str) -> PathBuf {
+    wsm_core::default_data_dir().join("icons").join(format!(
+        "{}.ico",
+        app_shortcut_label(app).to_ascii_lowercase().replace(' ', "_")
+    ))
+}
+
+/// The command that opens `app` again: what a pinned taskbar button runs.
+pub fn app_relaunch_command(wsm_exe: &Path, app: &str) -> String {
+    format!("\"{}\" run \"{}\"", wsm_exe.display(), app.replace('"', ""))
+}
+
 fn default_shortcuts_dir() -> PathBuf {
     if cfg!(target_os = "windows") {
         if let Some(base) = directories::BaseDirs::new() {
@@ -129,4 +164,23 @@ fn sanitize_filename(s: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn window_and_shortcut_share_one_identity() {
+        assert_eq!(app_user_model_id("Safari"), "Orchard.macOS.App.Safari");
+        assert_eq!(app_user_model_id("Visual Studio Code"), "Orchard.macOS.App.VisualStudioCode");
+        assert_eq!(app_user_model_id("!!"), "Orchard.macOS.App");
+        assert_eq!(app_shortcut_label("  Xcode 16?  "), "Xcode 16");
+        assert_eq!(app_shortcut_label("???"), "macOS App");
+        assert!(app_icon_ico_path("Visual Studio Code").ends_with("visual_studio_code.ico"));
+        assert_eq!(
+            app_relaunch_command(Path::new(r"C:\wsm\wsm.exe"), "My \"App\""),
+            r#""C:\wsm\wsm.exe" run "My App""#
+        );
+    }
 }

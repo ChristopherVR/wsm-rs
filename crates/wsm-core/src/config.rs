@@ -101,6 +101,9 @@ pub enum NetworkMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuConfig {
+    /// Guest graphics: `auto` (reims-vgpu when installed and the host GPU passes the check,
+    /// else basic), `reims` (always reims-vgpu when installed), or `basic` (VMware SVGA /
+    /// standard VGA, no host GPU use).
     pub backend: GpuBackendKind,
     pub shader_worker_threads: usize,
     pub tile_worker_threads: usize,
@@ -114,9 +117,26 @@ pub struct GpuConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GpuBackendKind {
+    /// reims-vgpu when it is installed, the host GPU passes the Vulkan check, and no automatic
+    /// fallback is recorded; basic graphics otherwise.
     Auto,
-    Vulkan,
-    Software,
+    /// Always reims-vgpu (Metal to Vulkan on the host GPU) when it is installed.
+    #[serde(alias = "vulkan", alias = "reims-vgpu")]
+    Reims,
+    /// Basic graphics without the host GPU: VMware SVGA (standard VGA framebuffer).
+    #[serde(alias = "software", alias = "vmware-svga")]
+    Basic,
+}
+
+impl GpuBackendKind {
+    /// The value as written in wsm.toml.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GpuBackendKind::Auto => "auto",
+            GpuBackendKind::Reims => "reims",
+            GpuBackendKind::Basic => "basic",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,14 +511,42 @@ impl WsmConfig {
         }
     }
 
+    /// Write the config atomically: the TOML goes to a temporary file next to `path`, is
+    /// flushed to disk, and then replaces `path` with a rename. A crash or a full disk mid-write
+    /// leaves the previous file intact instead of a truncated one.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let toml_str = toml::to_string_pretty(self)?;
-        std::fs::write(path, toml_str)?;
-        Ok(())
+        write_file_atomically(path, toml_str.as_bytes())
+            .with_context(|| format!("failed to write config file {}", path.display()))
     }
+}
+
+/// Write `contents` to `path` through a temporary file in the same directory and a rename, so
+/// readers see either the old file or the complete new one. On Windows `std::fs::rename`
+/// replaces an existing target (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`).
+pub fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "wsm.toml".into());
+    let tmp = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(contents)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(Into::into)
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -528,6 +576,41 @@ mod interop_default_tests {
         let vm_only = full.split("\n[").next().unwrap();
         let cfg: WsmConfig = toml::from_str(vm_only).unwrap();
         assert_eq!(cfg.daemon.control_addr, WsmConfig::default().daemon.control_addr);
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("wsm-cfg-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("wsm.toml");
+        let mut cfg = WsmConfig::default();
+        cfg.save(&path).unwrap();
+        cfg.daemon.webdriver_port = 4544;
+        cfg.save(&path).unwrap(); // replaces the existing file
+        let back = WsmConfig::load_or_default(&path).unwrap();
+        assert_eq!(back.daemon.webdriver_port, 4544);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_backend_accepts_new_and_old_names() {
+        #[derive(Deserialize)]
+        struct T {
+            b: GpuBackendKind,
+        }
+        let parse = |v: &str| toml::from_str::<T>(&format!("b = \"{v}\"")).unwrap().b;
+        assert_eq!(parse("auto"), GpuBackendKind::Auto);
+        assert_eq!(parse("reims"), GpuBackendKind::Reims);
+        assert_eq!(parse("basic"), GpuBackendKind::Basic);
+        assert_eq!(parse("vulkan"), GpuBackendKind::Reims);
+        assert_eq!(parse("software"), GpuBackendKind::Basic);
+        assert_eq!(parse("vmware-svga"), GpuBackendKind::Basic);
     }
 
     #[test]

@@ -2,6 +2,7 @@ mod agent_client;
 mod ios;
 #[cfg(target_os = "windows")]
 mod dcomp;
+mod desktop_mode;
 mod mcp;
 #[cfg(target_os = "windows")]
 mod ole_drag;
@@ -107,6 +108,9 @@ enum Commands {
         /// Stay 100% in terminal without opening the display window.
         #[arg(long, default_value_t = false)]
         headless: bool,
+        /// Continue even when the preflight (disk space, memory, hypervisor) finds a problem.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// One-step zero-config setup (or power-user custom runtime overrides).
     Setup {
@@ -162,6 +166,10 @@ enum Commands {
         /// Optional: wrap the display in a standard Windows 11 title bar instead of pure macOS chrome.
         #[arg(long, default_value_t = false)]
         win_frame: bool,
+        /// Show the whole macOS desktop, Dock and desktop icons included (seamless mode keeps
+        /// them hidden). They are hidden again when the window closes.
+        #[arg(long, default_value_t = false)]
+        desktop: bool,
     },
     /// Stop the background macOS VM.
     Stop {
@@ -484,8 +492,11 @@ enum IosCommands {
 
 #[derive(Subcommand, Debug)]
 enum GpuCommands {
-    /// Probe Vulkan loader and host GPU readiness.
+    /// Check the host GPUs (Vulkan 1.3 device check for reims-vgpu) and show which graphics
+    /// macOS will start with.
     Info,
+    /// Forget the automatic switch to basic graphics, so the next start tries the GPU again.
+    Reset,
     /// Benchmark multi-threaded MSL->SPIR-V compilation and 1080p/4K dirty-tile diffing + LZ4 framing.
     Bench {
         #[arg(long, default_value_t = 256)]
@@ -652,6 +663,123 @@ async fn ensure_guest_display_ready(config: &WsmConfig) -> bool {
     true
 }
 
+/// Commands that can start wsmd or the VM for this instance (and so need its ports).
+fn may_start_vm(cmd: &Commands) -> bool {
+    matches!(
+        cmd,
+        Commands::Start { .. }
+            | Commands::View { .. }
+            | Commands::Run { .. }
+            | Commands::Apps { .. }
+            | Commands::Shortcut { .. }
+            | Commands::Shell { .. }
+            | Commands::Exec { .. }
+            | Commands::Install { .. }
+            | Commands::Safari { .. }
+            | Commands::Mcp { .. }
+            | Commands::InstallOs { .. }
+            | Commands::Login { .. }
+            | Commands::MountHost
+            | Commands::Trim { .. }
+            | Commands::SimTune
+            | Commands::Ios { .. }
+            | Commands::UpgradeMacos { .. }
+            | Commands::Autologin { .. }
+            | Commands::Compact
+    )
+}
+
+/// Port preflight (like WSM's SSH port move, PR #118): every loopback port this instance uses
+/// (wsmd control, orchard-agent, QMP, VNC, WebDriver, host bridge) must be free and outside the
+/// ranges Windows reserved for Hyper-V / WSL2 / WinNAT. A taken default moves to a free port
+/// 100 (or a multiple) higher; the new ports are saved in this instance's wsm.toml and printed.
+async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<()> {
+    use anyhow::Context as _;
+    use std::collections::BTreeSet;
+    use wsm_core::ports::{PortRole, excluded_port_ranges, host_port_free, instance_ports, plan_port_moves};
+
+    // A running wsmd of this instance already holds its own ports; with the VM up, QEMU holds
+    // the rest. Nothing to check then.
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        send_daemon_request(&config.daemon.control_addr, &DaemonRequest::Status),
+    )
+    .await;
+    let daemon_up = match status {
+        Ok(Ok(DaemonResponse::Status(st))) => {
+            if !matches!(st.state, wsm_hypervisor::VmState::Stopped | wsm_hypervisor::VmState::Error) {
+                return Ok(());
+            }
+            true
+        }
+        _ => {
+            // A VM left running without its wsmd (or started by another tool) answers here.
+            let addr = config.daemon.guest_agent_addr.clone();
+            if tokio::task::spawn_blocking(move || agent_client::AgentClient::new(&addr).ping())
+                .await
+                .unwrap_or(false)
+            {
+                return Ok(());
+            }
+            false
+        }
+    };
+    let ours: BTreeSet<u16> = if daemon_up {
+        instance_ports(&config.daemon)
+            .into_iter()
+            .filter(|(r, _)| matches!(r, PortRole::Control | PortRole::BridgeDrops | PortRole::BridgeWebdav))
+            .map(|(_, p)| p)
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let excluded = tokio::task::spawn_blocking(excluded_port_ranges).await.unwrap_or_default();
+    let avoid = wsl::other_instance_ports(cfg_path);
+    let old_control = config.daemon.control_addr.clone();
+    let mut daemon = config.daemon.clone();
+    match plan_port_moves(&mut daemon, &excluded, &avoid, &ours, host_port_free) {
+        Ok(moves) if moves.is_empty() => Ok(()),
+        Ok(moves) => {
+            for m in &moves {
+                eprintln!("wsm: {m}");
+            }
+            config.daemon = daemon;
+            config
+                .save(cfg_path)
+                .with_context(|| format!("could not save the new ports in {}", cfg_path.display()))?;
+            eprintln!("wsm: saved the new ports in {}", cfg_path.display());
+            if daemon_up {
+                // The idle wsmd still has the old ports; stop it and wait until it is gone, so
+                // the next request starts a fresh one with the new ports.
+                let _ = send_daemon_request(&old_control, &DaemonRequest::Shutdown).await;
+                for _ in 0..50 {
+                    if send_daemon_request(&old_control, &DaemonRequest::Status).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            Ok(())
+        }
+        Err(failures) => {
+            let list: Vec<String> = failures
+                .iter()
+                .map(|f| format!("{} port {} ({})", f.role.label(), f.port, f.role.config_key()))
+                .collect();
+            anyhow::bail!(
+                "no free port found for: {}. Free those ports, or set other ones in {}{}",
+                list.join(", "),
+                cfg_path.display(),
+                if cfg!(windows) {
+                    " (see `netsh int ipv4 show excludedportrange protocol=tcp` for ports Windows reserved)"
+                } else {
+                    ""
+                }
+            )
+        }
+    }
+}
+
 fn main() -> Result<()> {
     // Argument parsing and the command dispatcher need more stack than the 1 MiB main thread
     // Windows gives unoptimized builds, so run them on a thread with a larger stack there.
@@ -699,9 +827,14 @@ async fn run() -> Result<()> {
         None => wsl::resolve_config_path(cli.instance.as_deref())?,
     };
     let _ = default_config_path;
-    let config = WsmConfig::load_or_default(&cfg_path)?;
+    let mut config = WsmConfig::load_or_default(&cfg_path)?;
     let _ = CONFIG_PATH.set(cfg_path.clone());
     let _ = INSTANCE_NAME.set(cli.instance.clone().unwrap_or_else(wsl::default_instance));
+
+    // Before anything can start wsmd or QEMU, make sure the instance's ports can be opened.
+    if may_start_vm(&cli.command) {
+        preflight_ports(&mut config, &cfg_path).await?;
+    }
 
     // Commands that keep macOS busy for a while must hold off idle auto-pause.
     let _heartbeat = matches!(
@@ -741,7 +874,8 @@ async fn run() -> Result<()> {
             macos,
             disk_gb,
             headless,
-        } => cmd_install_os(config, &cfg_path, &macos, disk_gb, headless).await,
+            force,
+        } => cmd_install_os(config, &cfg_path, &macos, disk_gb, headless, force).await,
         Commands::Setup {
             macos,
             download,
@@ -782,23 +916,45 @@ async fn run() -> Result<()> {
                 println!("Opening borderless native macOS display window ({})...", config.daemon.vnc_addr);
                 viewer::run_native_vnc_viewer(
                     &config.daemon.vnc_addr,
+                    &config.daemon.guest_agent_addr,
                     "Orchard - macOS",
                     win_frame,
                 )?;
             }
             Ok(())
         }
-        Commands::View { addr, win_frame } => {
+        Commands::View { addr, win_frame, desktop } => {
             let addr = addr.unwrap_or_else(|| config.daemon.vnc_addr.clone());
-            if addr.starts_with("127.0.0.1:") || addr.starts_with("localhost:") {
+            let local = addr.starts_with("127.0.0.1:") || addr.starts_with("localhost:");
+            let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+            let mut desktop_shown = false;
+            if local {
                 let _ = ensure_guest_display_ready(&config).await;
-                let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+                if desktop {
+                    desktop_shown = desktop_mode::show(&agent);
+                    if !desktop_shown {
+                        eprintln!("wsm: could not show the Dock and desktop icons (is orchard-agent running? see `wsm agent status`)");
+                    }
+                } else {
+                    // A desktop session that ended without cleaning up: hide them again.
+                    desktop_mode::restore(&agent);
+                }
                 let _ = agent.exec_command(
                     "osascript",
                     &["-e".into(), "tell application \"Finder\" to activate".into()],
                 );
             }
-            viewer::run_native_vnc_viewer(&addr, "Orchard - macOS", win_frame)
+            let title = if desktop { "Orchard - macOS Desktop" } else { "Orchard - macOS" };
+            let result = viewer::run_native_vnc_viewer(
+                &addr,
+                &config.daemon.guest_agent_addr,
+                title,
+                win_frame,
+            );
+            if desktop_shown {
+                desktop_mode::restore(&agent);
+            }
+            result
         }
         Commands::Stop { force } => {
             let resp = send_daemon_request(&config.daemon.control_addr, &DaemonRequest::StopVm { force }).await?;
@@ -1323,14 +1479,58 @@ async fn run() -> Result<()> {
         Commands::Gpu { action } => match action {
             GpuCommands::Info => {
                 let info = probe_vulkan();
-                println!("=== WSM-RS Metal-to-Vulkan vGPU Probe ===");
-                println!("  Vulkan Loader:     {}", info.library_name);
-                println!("  Loader Found:      {}", info.loader_found);
+                let caps = detect_host_capabilities();
+                println!("=== Orchard host GPU check ===");
+                println!("  Vulkan loader:     {} [{}]", info.library_name, if info.loader_found { "found" } else { "MISSING" });
                 println!(
-                    "  Instance API Ver:  {}",
+                    "  Instance API:      {}",
                     info.instance_api_version.as_deref().unwrap_or("N/A")
                 );
-                println!("  HW Accel Ready:    {}", info.hardware_acceleration_ready);
+                if info.devices.is_empty() {
+                    println!("  GPUs:              none reported");
+                }
+                for (i, d) in info.devices.iter().enumerate() {
+                    println!(
+                        "  GPU {i}{}:            {} ({}, {}, id {:04x}:{:04x})",
+                        if info.selected_device == Some(i) { "*" } else { " " },
+                        d.name,
+                        d.vendor,
+                        d.device_type,
+                        d.vendor_id,
+                        d.device_id
+                    );
+                    println!(
+                        "                     Vulkan {}, driver {}, shaderInt64 {}, reims-vgpu floor {}",
+                        d.api_version,
+                        d.driver_version,
+                        if d.shader_int64 { "yes" } else { "no" },
+                        if d.meets_reims_floor { "OK" } else { "BELOW" }
+                    );
+                }
+                println!(
+                    "  GPU check:         {}",
+                    match &info.problem {
+                        None => "PASS (Vulkan 1.3 + shaderInt64)".to_string(),
+                        Some(p) => format!("FAIL: {p}"),
+                    }
+                );
+                print_graphics_choice(&config, &caps, &info);
+                Ok(())
+            }
+            GpuCommands::Reset => {
+                use wsm_core::gpu_fallback::GpuFallbackState;
+                let path = GpuFallbackState::default_path();
+                let mut st = GpuFallbackState::load(&path);
+                let had = st.fallback.take();
+                st.clear();
+                st.save(&path)?;
+                match had {
+                    Some(fb) => println!(
+                        "Cleared the automatic switch to basic graphics (it happened after {}). The next start of macOS uses the GPU again (`wsm stop` then start to apply now).",
+                        fb.reason
+                    ),
+                    None => println!("No automatic graphics fallback was recorded."),
+                }
                 Ok(())
             }
             GpuCommands::Bench {
@@ -1425,14 +1625,28 @@ fn cmd_doctor(config: &WsmConfig) -> Result<()> {
         if vk.loader_found { "READY" } else { "MISSING" },
         vk.instance_api_version.as_deref().unwrap_or("N/A")
     );
+    match vk.selected() {
+        Some(d) => println!(
+            "  GPU:                {} ({}, {}) Vulkan {}, driver {}",
+            d.name, d.vendor, d.device_type, d.api_version, d.driver_version
+        ),
+        None => println!("  GPU:                none reported by Vulkan"),
+    }
     println!(
-        "  reims-vgpu Metal3:  {} ({})",
-        if caps.reims_vgpu_available { "READY (60 Hz + Metal2Vulkan)" } else { "FALLBACK (vmware-svga)" },
+        "  GPU check:          {}",
+        match &vk.problem {
+            None => "PASS (Vulkan 1.3 + shaderInt64)".to_string(),
+            Some(p) => format!("FAIL: {p}"),
+        }
+    );
+    println!(
+        "  reims-vgpu:         {}",
         caps.reims_rom_path
             .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "ReimsGraphics.rom not installed".into())
+            .map(|p| format!("installed ({})", p.display()))
+            .unwrap_or_else(|| "not installed (ReimsGraphics.rom missing)".into())
     );
+    print_graphics_choice(config, &caps, &vk);
     println!(
         "  QEMU Binary:        {}",
         config
@@ -1450,24 +1664,154 @@ fn cmd_doctor(config: &WsmConfig) -> Result<()> {
     Ok(())
 }
 
+/// `qemu-img` used to convert the recovery image and create the disk.
+fn qemu_img_path() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        let bundled = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("runtime").join("qemu").join("qemu-img.exe")))
+            .filter(|p| p.is_file());
+        bundled.unwrap_or_else(|| PathBuf::from(r"C:\Program Files\qemu\qemu-img.exe"))
+    } else {
+        PathBuf::from("qemu-img")
+    }
+}
+
+/// Whether `prog` exists as given or, for a bare name, somewhere on PATH.
+fn program_available(prog: &Path) -> bool {
+    if prog.components().count() > 1 {
+        return prog.is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|d| {
+            d.join(prog).is_file() || (cfg!(windows) && d.join(prog).with_extension("exe").is_file())
+        })
+    })
+}
+
+/// `wsm install-os` preflight: disk space on the target drive, memory, hypervisor, and
+/// qemu-img. Prints every check; fails on a failed check unless `force`.
+fn install_preflight(
+    config: &WsmConfig,
+    disk_gb: u32,
+    recovery_dir: &Path,
+    qemu_img: &Path,
+    force: bool,
+) -> Result<()> {
+    use wsm_core::preflight::{CheckStatus, PreflightCheck, has_failures, install_preflight};
+    let caps = detect_host_capabilities();
+    let recovery_cached = recovery_dir.join("BaseSystem.img").is_file()
+        || recovery_dir.join("BaseSystem.dmg").is_file();
+    let mut checks = install_preflight(
+        &caps,
+        config.vm.memory_mb,
+        &config.vm.disk_image,
+        disk_gb,
+        recovery_dir,
+        recovery_cached,
+    );
+    checks.push(if program_available(qemu_img) {
+        PreflightCheck {
+            name: "qemu-img",
+            status: CheckStatus::Ok,
+            detail: qemu_img.display().to_string(),
+            fix: None,
+        }
+    } else {
+        PreflightCheck {
+            name: "qemu-img",
+            status: CheckStatus::Fail,
+            detail: format!("{} not found", qemu_img.display()),
+            fix: Some(if cfg!(windows) {
+                "Install QEMU: `winget install SoftwareFreedomConservancy.QEMU` (or `wsm self install`).".into()
+            } else {
+                "Install your distribution's QEMU utilities (Debian/Ubuntu: `sudo apt install qemu-utils`).".into()
+            }),
+        }
+    });
+    println!("Preflight:");
+    for c in &checks {
+        let tag = match c.status {
+            CheckStatus::Ok => "OK  ",
+            CheckStatus::Warn => "WARN",
+            CheckStatus::Fail => "FAIL",
+        };
+        println!("  [{tag}] {:<11} {}", c.name, c.detail);
+        if let Some(fix) = &c.fix {
+            println!("         {:<11} {fix}", "");
+        }
+    }
+    if has_failures(&checks) {
+        if force {
+            println!("Continuing anyway (--force).");
+        } else {
+            anyhow::bail!(
+                "preflight failed; fix the items marked FAIL above, or run `wsm install-os --force` to try anyway"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The graphics macOS starts with on this host, as wsmd would choose it.
+fn print_graphics_choice(
+    config: &WsmConfig,
+    caps: &wsm_core::HostCapabilities,
+    vk: &wsm_gpu::VulkanProbeInfo,
+) {
+    use wsm_core::gpu_fallback::{GpuFallbackState, choose_graphics};
+    let state = GpuFallbackState::load(&GpuFallbackState::default_path());
+    let installed = wsm_hypervisor::reims_runtime_installed(config, caps.hypervisor);
+    let d = choose_graphics(config.gpu.backend, installed, &vk.floor(), &state);
+    println!(
+        "  Graphics:           {} ([gpu] backend = \"{}\": {})",
+        d.choice.label(),
+        config.gpu.backend.as_str(),
+        d.reason
+    );
+    if state.device_losses > 0 {
+        println!(
+            "  GPU device losses:  {} in the last day (a second one switches to basic graphics)",
+            state.device_losses
+        );
+    }
+    if let Some(sel) = vk.selected()
+        && (sel.vendor_id == 0x1002 || sel.vendor_id == 0x8086)
+        && sel.device_type == "integrated"
+        && state.fallback.as_ref().is_some_and(|f| f.reason == "device-lost")
+    {
+        println!(
+            "  Hint:               integrated {} graphics lost its device. Raise the GPU memory in the BIOS (\"UMA Frame Buffer Size\" 2-4 GB on AMD, \"DVMT Pre-Allocated\" on Intel), then `wsm gpu reset`.",
+            sel.vendor
+        );
+    }
+}
+
 async fn cmd_install_os(
     mut config: WsmConfig,
     cfg_path: &Path,
     macos_release: &str,
     disk_gb: u32,
     headless: bool,
+    force: bool,
 ) -> Result<()> {
     let release = MacOsRelease::parse(macos_release)?;
     let data_dir = wsm_core::default_data_dir();
     let recovery_dir = data_dir.join("runtime").join("recovery");
     let img_dir = data_dir.join("images");
+    let disk_gb = disk_gb.max(64);
+    let qemu_img = qemu_img_path();
+
+    // Preflight before anything is downloaded: a host that cannot run macOS should find out in
+    // seconds, not after a long download.
+    install_preflight(&config, disk_gb, &recovery_dir, &qemu_img, force)?;
+
     std::fs::create_dir_all(&recovery_dir)?;
     std::fs::create_dir_all(&img_dir)?;
     // QEMU boots macOS through OpenCore: build the boot image before anything else is fetched.
     provision_opencore(&mut config, false).await?;
     config.save(cfg_path)?;
 
-    let disk_gb = disk_gb.max(64);
     println!("=== Orchard (wsm-rs) Terminal macOS Provisioning ({}) ===", release.display_name());
 
     // 1. Download Apple BaseSystem.dmg if not already present
@@ -1506,16 +1850,6 @@ async fn cmd_install_os(
     }
 
     // 2. Convert BaseSystem.dmg -> bootable raw HFS+ BaseSystem.img
-    let qemu_img = if cfg!(target_os = "windows") {
-        let bundled = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("runtime").join("qemu").join("qemu-img.exe")))
-            .filter(|p| p.is_file());
-        bundled.unwrap_or_else(|| PathBuf::from(r"C:\Program Files\qemu\qemu-img.exe"))
-    } else {
-        PathBuf::from("qemu-img")
-    };
-
     if !raw_img.is_file() {
         println!("[2/4] Converting BaseSystem.dmg to bootable HFS+ image...");
         let status = std::process::Command::new(&qemu_img)
@@ -1552,7 +1886,12 @@ async fn cmd_install_os(
     print_response(resp);
     if !headless {
         println!("Opening native macOS display (use Disk Utility to erase the {disk_gb} GiB QEMU HARDDISK as APFS, then Install macOS).");
-        viewer::run_native_vnc_viewer(&config.daemon.vnc_addr, "Orchard - macOS Setup", false)?;
+        viewer::run_native_vnc_viewer(
+            &config.daemon.vnc_addr,
+            &config.daemon.guest_agent_addr,
+            "Orchard - macOS Setup",
+            false,
+        )?;
     } else {
         println!("Running headless in background. Use `wsm status` or `wsm view` anytime.");
     }
@@ -2005,7 +2344,8 @@ fn windows_start_menu_dir() -> Option<PathBuf> {
 }
 
 /// Create `.lnk` launchers, each with the macOS app's own icon, that open the app as a seamless
-/// window (`wsm run <app>`). All shortcuts are written by one PowerShell call.
+/// window (`wsm run <app>`). Each carries the app's AppUserModelID, the same one its running
+/// windows use, so the shortcut and the windows share one taskbar button.
 fn create_windows_app_shortcuts(
     apps: &[String],
     include_desktop: bool,
@@ -2019,22 +2359,16 @@ fn create_windows_app_shortcuts(
     #[cfg(target_os = "windows")]
     {
         use anyhow::Context as _;
-        use std::io::Write as _;
-        let q = |p: &Path| p.display().to_string().replace('\'', "''");
+        use wsm_integration::shortcuts::{app_icon_ico_path, app_shortcut_label, app_user_model_id};
+        use wsm_integration::win_shell::{ShellLinkSpec, create_shell_link};
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wsm.exe"));
         let agent = agent_client::AgentClient::new(agent_addr);
         let start_menu = windows_start_menu_dir().context("APPDATA is not set")?;
         std::fs::create_dir_all(&start_menu)?;
-        let icons = wsm_core::default_data_dir().join("icons");
-        let mut script = String::from("$ErrorActionPreference = 'Stop'\n$sh = New-Object -ComObject WScript.Shell\n");
         let mut created = Vec::new();
         for app in apps {
-            let safe: String = app
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-                .collect();
-            let label = if safe.trim().is_empty() { "macOS App".to_string() } else { safe.trim().to_string() };
-            let ico = icons.join(format!("{}.ico", label.to_ascii_lowercase().replace(' ', "_")));
+            let label = app_shortcut_label(app);
+            let ico = app_icon_ico_path(app);
             let has_ico = match agent.get_app_icon_bgra(app, 64) {
                 Some((sz, bgra)) => agent_client::write_bgra_as_ico(sz, &bgra, &ico).is_ok(),
                 None => ico.is_file(),
@@ -2046,29 +2380,23 @@ fn create_windows_app_shortcuts(
             if include_desktop && let Some(profile) = std::env::var_os("USERPROFILE") {
                 targets.push(PathBuf::from(profile).join("Desktop").join(format!("{label} (macOS).lnk")));
             }
-            // Inside single-quoted PowerShell strings: drop double quotes (they delimit the
-            // argument) and double single quotes.
-            let arg = app.replace('"', "").replace('\'', "''");
+            let app_arg = app.replace('"', "");
+            let arguments = format!("run \"{app_arg}\"");
+            let description = format!("Open {app_arg} from macOS (Orchard)");
+            let app_id = app_user_model_id(app);
             for lnk in targets {
-                script.push_str(&format!(
-                    "$s = $sh.CreateShortcut('{}'); $s.TargetPath = '{}'; $s.Arguments = 'run \"{arg}\"'; \
-                     $s.WindowStyle = 7; {}$s.Description = 'Open {arg} from macOS (Orchard)'; $s.Save()\n",
-                    q(&lnk),
-                    q(&exe),
-                    if has_ico { format!("$s.IconLocation = '{},0'; ", q(&ico)) } else { String::new() },
-                ));
+                create_shell_link(&ShellLinkSpec {
+                    path: &lnk,
+                    target: &exe,
+                    arguments: &arguments,
+                    description: &description,
+                    icon: has_ico.then_some(ico.as_path()),
+                    app_id: Some(&app_id),
+                    start_minimized: true,
+                })
+                .with_context(|| format!("could not create the shortcut {}", lnk.display()))?;
                 created.push(lnk);
             }
-        }
-        // The script goes through stdin: one shortcut per app can exceed the command-line limit.
-        let mut child = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", "-"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()?;
-        child.stdin.take().context("no stdin for PowerShell")?.write_all(script.as_bytes())?;
-        if !child.wait()?.success() {
-            anyhow::bail!("PowerShell could not create the shortcuts in {}", start_menu.display());
         }
         Ok(created)
     }

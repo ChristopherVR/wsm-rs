@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use wsm_core::{HostOs, HypervisorKind, NetworkMode, WsmConfig};
+use wsm_core::gpu_fallback::GraphicsChoice;
+use wsm_core::{GpuBackendKind, HostOs, HypervisorKind, NetworkMode, WsmConfig};
 
 
 /// Complete specification of a QEMU invocation ready to spawn or inspect.
@@ -60,11 +61,48 @@ pub fn windows_path_to_wsl(path: &std::path::Path) -> String {
     }
 }
 
+/// The graphics `config` asks for without probing the host: basic for `[gpu] backend =
+/// "basic"`, else reims-vgpu (used only when it is installed). The daemon refines this with the
+/// GPU check and the recorded fallback (see `wsm_core::gpu_fallback::choose_graphics`).
+pub fn configured_graphics(config: &WsmConfig) -> GraphicsChoice {
+    if config.gpu.backend == GpuBackendKind::Basic {
+        GraphicsChoice::Basic
+    } else {
+        GraphicsChoice::Reims
+    }
+}
+
+/// Whether this host runs reims-vgpu's QEMU for `config` (its ROM is installed and the VM does
+/// not run inside WSL2).
+pub fn reims_runtime_installed(config: &WsmConfig, hypervisor: HypervisorKind) -> bool {
+    hypervisor != HypervisorKind::WslKvm
+        && config.vm.reims_rom.as_ref().is_some_and(|p| p.is_file())
+}
+
 pub fn build_macos_qemu_command_with_display(
     config: &WsmConfig,
     host_os: HostOs,
     hypervisor: HypervisorKind,
     gui: bool,
+) -> QemuCommandSpec {
+    build_macos_qemu_command_with_graphics(
+        config,
+        host_os,
+        hypervisor,
+        gui,
+        configured_graphics(config),
+    )
+}
+
+/// Build the QEMU command with an explicit graphics choice. With reims-vgpu installed and
+/// [`GraphicsChoice::Basic`], the VM keeps reims-vgpu's machine layout (its QEMU is the one
+/// that boots macOS on WHPX) but draws through VMware SVGA instead of the host GPU.
+pub fn build_macos_qemu_command_with_graphics(
+    config: &WsmConfig,
+    host_os: HostOs,
+    hypervisor: HypervisorKind,
+    gui: bool,
+    graphics: GraphicsChoice,
 ) -> QemuCommandSpec {
     let is_wsl_kvm = hypervisor == HypervisorKind::WslKvm;
     let reims_rom = if !is_wsl_kvm {
@@ -73,6 +111,9 @@ pub fn build_macos_qemu_command_with_display(
         None
     };
     let use_reims_vgpu = reims_rom.is_some();
+    // The reims-graphics-pci device itself (GPU acceleration), only when chosen.
+    let reims_gfx_rom = reims_rom.as_ref().filter(|_| graphics == GraphicsChoice::Reims);
+    let vnc_display = config.daemon.vnc_port().saturating_sub(5900);
     let fmt_path = |p: &std::path::Path| -> String {
         if is_wsl_kvm {
             windows_path_to_wsl(p)
@@ -282,7 +323,7 @@ pub fn build_macos_qemu_command_with_display(
     ]);
 
     // 5. Display / vGPU: reims-graphics-pci (Metal 3 -> Vulkan, 60 Hz) or vmware-svga fallback
-    if let Some(rom) = &reims_rom {
+    if let Some(rom) = reims_gfx_rom {
         let res = if config.vm.display_resolution.contains('x') {
             config.vm.display_resolution.as_str()
         } else {
@@ -299,7 +340,19 @@ pub fn build_macos_qemu_command_with_display(
             "-display".into(),
             "none".into(),
             "-vnc".into(),
-            "127.0.0.1:0,display=gfx".into(),
+            format!("127.0.0.1:{vnc_display},display=gfx"),
+        ]);
+    } else if use_reims_vgpu {
+        // Basic graphics on reims-vgpu's machine layout: VMware SVGA in the slot the vGPU uses.
+        args.extend([
+            "-vga".into(),
+            "none".into(),
+            "-device".into(),
+            "vmware-svga,vgamem_mb=256,bus=pcie.0,addr=0x4".into(),
+            "-display".into(),
+            "none".into(),
+            "-vnc".into(),
+            format!("127.0.0.1:{vnc_display}"),
         ]);
     } else {
         args.extend([
@@ -308,10 +361,7 @@ pub fn build_macos_qemu_command_with_display(
             "-vnc".into(),
             // Loopback only: the VNC server has no password. (In WSL2 mode WSL forwards
             // Windows localhost into the distro, so loopback still reaches the viewer.)
-            format!(
-                "127.0.0.1:{}",
-                config.daemon.vnc_port().saturating_sub(5900)
-            ),
+            format!("127.0.0.1:{vnc_display}"),
             "-device".into(),
             "vmware-svga,vgamem_mb=256".into(),
         ]);
@@ -528,6 +578,33 @@ mod tests {
         assert!(cmd.contains("max-ram-below-4g=1G"));
         assert!(cmd.contains("detect-zeroes=on,l2-cache-size=32M"));
         assert!(!cmd.contains("virtio-balloon-pci"));
+    }
+
+    #[test]
+    fn basic_graphics_keeps_the_reims_machine_but_drops_the_vgpu() {
+        let tmp = std::env::temp_dir().join(format!("wsm_test_reims_basic_{}.rom", std::process::id()));
+        std::fs::write(&tmp, b"ROM").unwrap();
+        let mut cfg = WsmConfig::default();
+        cfg.vm.reims_rom = Some(tmp.clone());
+        cfg.daemon.vnc_addr = "127.0.0.1:6000".into();
+        let gpu = build_macos_qemu_command_with_graphics(
+            &cfg, HostOs::Windows, HypervisorKind::Whpx, false, GraphicsChoice::Reims,
+        )
+        .to_command_line();
+        assert!(gpu.contains("reims-graphics-pci"), "{gpu}");
+        assert!(gpu.contains("-vnc 127.0.0.1:100,display=gfx"), "moved VNC port: {gpu}");
+        let basic = build_macos_qemu_command_with_graphics(
+            &cfg, HostOs::Windows, HypervisorKind::Whpx, false, GraphicsChoice::Basic,
+        )
+        .to_command_line();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(!basic.contains("reims-graphics-pci"), "{basic}");
+        assert!(basic.contains("-accel whpx"), "reims machine layout kept: {basic}");
+        assert!(basic.contains("vmware-svga,vgamem_mb=256,bus=pcie.0,addr=0x4"), "{basic}");
+        assert!(basic.contains("-vnc 127.0.0.1:100"), "{basic}");
+        // `[gpu] backend = "basic"` picks the same without an explicit choice.
+        cfg.gpu.backend = GpuBackendKind::Basic;
+        assert_eq!(configured_graphics(&cfg), GraphicsChoice::Basic);
     }
 
     #[test]

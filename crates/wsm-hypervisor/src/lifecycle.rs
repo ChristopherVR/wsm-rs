@@ -6,10 +6,14 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tracing::{info, warn};
+use wsm_core::gpu_fallback::{
+    GpuFallbackState, GpuFloor, GraphicsChoice, GraphicsDecision, choose_graphics,
+};
 use wsm_core::{HostCapabilities, WsmConfig};
 
 use crate::qemu::{
-    QemuCommandSpec, build_macos_qemu_command, build_macos_qemu_command_with_display,
+    QemuCommandSpec, build_macos_qemu_command, build_macos_qemu_command_with_graphics,
+    reims_runtime_installed,
 };
 use crate::qmp::QmpClient;
 
@@ -53,6 +57,10 @@ struct InnerState {
     child: Option<Child>,
     last_command: Option<QemuCommandSpec>,
     last_exit: Option<String>,
+    /// Graphics the current (or last) QEMU was started with.
+    graphics: Option<GraphicsChoice>,
+    /// Counts QEMU launches, so a watcher handles each launch's log once.
+    launches: u64,
 }
 
 impl InnerState {
@@ -95,6 +103,8 @@ pub struct VmLifecycleManager {
     /// Serializes start/stop so two concurrent `start` calls can never spawn two QEMUs (the
     /// second `Child` would replace the first and `kill_on_drop` would kill the working VM).
     transition: tokio::sync::Mutex<()>,
+    /// Host GPU check result (set by wsmd from its Vulkan probe).
+    gpu_floor: RwLock<GpuFloor>,
 }
 
 impl VmLifecycleManager {
@@ -126,9 +136,33 @@ impl VmLifecycleManager {
                 child: None,
                 last_command: None,
                 last_exit: None,
+                graphics: None,
+                launches: 0,
             })),
             transition: tokio::sync::Mutex::new(()),
+            gpu_floor: RwLock::new(GpuFloor::Unknown),
         }
+    }
+
+    /// Record the host GPU check, which `[gpu] backend = "auto"` uses to pick the graphics.
+    pub fn set_gpu_floor(&self, floor: GpuFloor) {
+        *self.gpu_floor.write() = floor;
+    }
+
+    /// The graphics the next start will use, and why.
+    pub fn graphics_decision(&self) -> GraphicsDecision {
+        choose_graphics(
+            self.config.gpu.backend,
+            reims_runtime_installed(&self.config, self.caps.hypervisor),
+            &self.gpu_floor.read(),
+            &GpuFallbackState::load(&GpuFallbackState::default_path()),
+        )
+    }
+
+    /// Graphics of the current (or last) QEMU, and the launch counter.
+    pub fn launched_graphics(&self) -> (Option<GraphicsChoice>, u64) {
+        let guard = self.inner.read();
+        (guard.graphics, guard.launches)
     }
 
     pub fn preview_qemu_command(&self) -> QemuCommandSpec {
@@ -222,11 +256,14 @@ impl VmLifecycleManager {
             guard.last_exit = Some(format!("cannot create the UEFI variable store: {e}"));
             bail!("cannot create the UEFI variable store {}: {e}", self.config.vm.ovmf_vars.display());
         }
-        let spec = build_macos_qemu_command_with_display(
+        let decision = self.graphics_decision();
+        info!(graphics = ?decision.choice, reason = %decision.reason, "guest graphics");
+        let spec = build_macos_qemu_command_with_graphics(
             &self.config,
             self.caps.os,
             self.caps.hypervisor,
             gui,
+            decision.choice,
         );
 
         let child = if backend == VmBackendKind::QemuWslKvm {
@@ -308,6 +345,8 @@ impl VmLifecycleManager {
         let mut guard = self.inner.write();
         guard.child = Some(child);
         guard.last_command = Some(spec);
+        guard.graphics = Some(decision.choice);
+        guard.launches += 1;
         guard.started_at = Some(Instant::now());
         guard.state = VmState::Running;
         drop(guard);

@@ -3,6 +3,25 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+- Windows taskbar identity for macOS app windows: each window carries its app's AppUserModelID plus relaunch properties (`wsm run "<App>"`, the app's name, and its cached `.ico`), so pinning a running Mac window pins that app instead of `wsm.exe`. Start Menu shortcuts carry the same AppUserModelID, so an app's shortcut and its windows share one taskbar button.
+- Real GPU check: the Vulkan probe creates an instance and lists every physical GPU with its name, vendor, type, Vulkan version, driver version and `shaderInt64`. `reims-vgpu` needs Vulkan 1.3 and `shaderInt64` on a real GPU; `wsm gpu info` and `wsm doctor` show the devices, the result with its reason, and the graphics macOS will start with.
+- `[gpu] backend` now works: `auto` (default), `reims` or `basic`. The older values `vulkan` and `software` still parse.
+- Automatic fallback to basic graphics (VMware SVGA): with `backend = "auto"`, macOS starts without `reims-vgpu` when no GPU passes the check. `wsmd` watches the QEMU log for `reims-vgpu` GPU faults, restarts macOS once after a device loss, and switches to basic graphics after a second loss within a day or when the GPU is below the floor. The switch is kept in `gpu-fallback.json`; `wsm gpu reset` clears it.
+- Port preflight: before `wsmd` or the VM starts, `wsm` checks every port the instance uses (control, agent, QMP, VNC, WebDriver, host bridge), including the ranges Windows reserves for Hyper-V, WSL 2 and WinNAT. A taken port moves to a free one 100 (or a multiple) higher; `wsm` prints the move and saves it in the instance's `wsm.toml`.
+- `wsm install-os` preflight before anything is downloaded: free space on the disk image's drive (disk size plus the recovery image), memory (RAM and committable memory), hypervisor (WHPX, WSL 2 KVM, or `/dev/kvm` with permission), and `qemu-img`, each with a fix. `--force` continues anyway.
+- `wsm view --desktop` shows the whole macOS desktop, Dock and desktop icons included, and hides them again when the window closes.
+
+### Changed
+- Start Menu and Desktop shortcuts are written through the Windows shell (`IShellLinkW`) instead of a PowerShell script.
+- `wsm.toml` is written atomically (temporary file, then rename), so a crash or a full disk never leaves a truncated config.
+- With `reims-vgpu`, the VNC display follows `[daemon] vnc_addr` instead of always using port 5900.
+
+### Fixed
+- `wsm view` and `wsm start --gui` talked to the default instance's agent port (47901) even for another instance.
+
 ## [0.1.4] - 2026-12-11
 
 ### Added

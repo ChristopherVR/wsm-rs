@@ -23,16 +23,49 @@ Orchard involves the GPU in two different places, and it helps to keep them apar
 | Windows | `%LOCALAPPDATA%\wsm-rs\wsm\data\runtime\reims-vgpu\` |
 | Linux | `~/.local/share/wsm/runtime/reims-vgpu/` |
 
-The folder holds `firmware/ReimsGraphics.rom` and the `reims-vgpu` build of QEMU in `qemu/bin/`. When the ROM is there, a newly generated configuration sets `reims_rom` in the `[vm]` section of `wsm.toml` to it, and Orchard prefers that QEMU build. You can also set `reims_rom` yourself to a ROM file elsewhere. `wsm doctor` reports `READY` when the ROM is in the data directory and the QEMU binary Orchard found is the `reims-vgpu` build.
+The folder holds `firmware/ReimsGraphics.rom` and the `reims-vgpu` build of QEMU in `qemu/bin/`. When the ROM is there, a newly generated configuration sets `reims_rom` in the `[vm]` section of `wsm.toml` to it, and Orchard prefers that QEMU build. You can also set `reims_rom` yourself to a ROM file elsewhere. `wsm doctor` reports `reims-vgpu: installed (<path>)` when the ROM is in the data directory.
 
-Whenever `[vm] reims_rom` points to an existing file, Orchard starts QEMU with the `reims-graphics-pci` device at the resolution set by `wsm resources --resolution`, and macOS gets Metal acceleration on your host's Vulkan GPU with a 60 Hz display. The README lists GPU-accelerated Safari, Zed and VS Code in this mode. On Windows, Orchard prefers running macOS on WHPX when `reims-vgpu`, a Vulkan loader and WHPX are all present.
+When `[vm] reims_rom` points to an existing file and the graphics choice below is `reims-vgpu`, Orchard starts QEMU with the `reims-graphics-pci` device at the resolution set by `wsm resources --resolution`, and macOS gets Metal acceleration on your host's Vulkan GPU with a 60 Hz display. The README lists GPU-accelerated Safari, Zed and VS Code in this mode. On Windows, Orchard prefers running macOS on WHPX when `reims-vgpu`, a Vulkan loader and WHPX are all present.
+
+## Which graphics macOS gets
+
+`[gpu] backend` in `wsm.toml` decides, every time the VM starts:
+
+| `backend` | macOS gets |
+|---|---|
+| `auto` (default) | `reims-vgpu` when it is installed, a host GPU passes the check below, and no [automatic fallback](#automatic-fallback-to-basic-graphics) is recorded. Basic graphics otherwise. |
+| `reims` | `reims-vgpu` whenever it is installed, even when the check fails or a fallback is recorded. |
+| `basic` | Basic graphics (VMware SVGA), never the host GPU. |
+
+**The GPU check.** `reims-vgpu` needs a GPU with Vulkan 1.3 and the `shaderInt64` feature (Intel Iris Xe, for example, lacks it; a GeForce GT 730 only has Vulkan 1.2). `wsmd` creates a Vulkan instance, lists every physical GPU (also on hybrid laptops whose driver answers with `VK_INCOMPLETE`), and passes when at least one real GPU meets both; a CPU renderer such as llvmpipe never does.
+
+With `reims-vgpu` installed and basic graphics chosen, QEMU still runs `reims-vgpu`'s build and machine layout (it is the one that boots macOS on WHPX), only with a `vmware-svga` display adapter in place of `reims-graphics-pci`.
+
+## Automatic fallback to basic graphics
+
+Two `reims-vgpu` failures leave macOS without a picture, and neither fixes itself:
+
+- **Device lost.** The GPU driver reset its Vulkan device. Every macOS window stays black until QEMU restarts. This happens mostly on AMD integrated graphics with 512 MB of memory of their own, and some Radeon cards.
+- **Below the floor.** The GPU lacks what `reims-vgpu` needs, and QEMU exits right at start.
+
+`wsmd` reads the QEMU log every 15 seconds while macOS runs with `reims-vgpu`. After the first device loss it restarts macOS, still on the GPU. After a second loss within 24 hours, or right away for a GPU below the floor, it switches to basic graphics and restarts macOS. The switch is recorded in `gpu-fallback.json` in the data folder and stays until you clear it:
+
+```bash
+wsm gpu info    # shows "basic (vmware-svga) ... automatic fallback after device-lost"
+wsm gpu reset   # forget the fallback; the next start uses the GPU again
+```
+
+On AMD integrated graphics, more GPU memory usually stops the device losses: in the BIOS/UEFI set **UMA Frame Buffer Size** to 2 GB or 4 GB (often under AMD CBS > NBIO Common Options > GFX Configuration, or Advanced > Graphics). On Intel, raise **DVMT Pre-Allocated** or **iGPU Memory** if the BIOS offers it. Then run `wsm gpu reset`.
+
+The log markers and the "restart once, then switch" rule come from [WSM](https://github.com/mxhm11cr/WSM) (Apache-2.0).
 
 ## Without reims-vgpu (the default)
 
-Without `reims-vgpu`, QEMU gives macOS a `vmware-svga` display adapter with 256 MB of video memory. macOS has no Metal acceleration on it, so apps that need Metal may run slowly or refuse to start, and heavy UI animation costs CPU time. `wsm doctor` reports this as:
+Without `reims-vgpu` (or with basic graphics chosen), QEMU gives macOS a `vmware-svga` display adapter with 256 MB of video memory. macOS has no Metal acceleration on it, so apps that need Metal may run slowly or refuse to start, and heavy UI animation costs CPU time. `wsm doctor` reports this as:
 
 ```text
-  reims-vgpu Metal3:  FALLBACK (vmware-svga) (ReimsGraphics.rom not installed)
+  reims-vgpu:         not installed (ReimsGraphics.rom missing)
+  Graphics:           basic (vmware-svga) ([gpu] backend = "auto": reims-vgpu is not installed (or the VM runs in WSL2))
 ```
 
 Some things help on a software-rendered display:
@@ -48,21 +81,25 @@ On Windows, if `reims-vgpu` is not installed, Orchard runs QEMU inside WSL 2 wit
 ![wsm gpu info](media/gpu-info.png)
 
 ```bash
-wsm doctor     # hypervisor, Vulkan loader, reims-vgpu status, QEMU
-wsm gpu info   # Vulkan loader only
+wsm doctor     # hypervisor, GPU check, reims-vgpu, graphics choice, QEMU
+wsm gpu info   # every GPU Vulkan reports, the GPU check, and the graphics choice
 ```
 
 `wsm gpu info` prints:
 
 ```text
-=== WSM-RS Metal-to-Vulkan vGPU Probe ===
-  Vulkan Loader:     vulkan-1.dll
-  Loader Found:      true
-  Instance API Ver:  1.4.341
-  HW Accel Ready:    true
+=== Orchard host GPU check ===
+  Vulkan loader:     vulkan-1.dll [found]
+  Instance API:      1.4.341
+  GPU 0*:            NVIDIA GeForce RTX 5080 (NVIDIA, discrete, id 10de:2c02)
+                     Vulkan 1.4.351, driver 617.14.0.0, shaderInt64 yes, reims-vgpu floor OK
+  GPU 1 :            AMD Radeon(TM) Graphics (AMD, integrated, id 1002:13c0)
+                     Vulkan 1.3.302, driver 2.0.331, shaderInt64 yes, reims-vgpu floor OK
+  GPU check:         PASS (Vulkan 1.3 + shaderInt64)
+  Graphics:           reims-vgpu (GPU acceleration) ([gpu] backend = "auto": GPU check passed)
 ```
 
-It loads the Vulkan loader (`vulkan-1.dll` on Windows, `libvulkan.so.1` on Linux) and asks for the instance API version. "HW Accel Ready" only means the loader loaded; it does not enumerate GPUs or check a driver. A missing loader usually means the GPU driver is not installed or (on Linux) the `libvulkan1` / `vulkan-loader` package is missing.
+It loads the Vulkan loader (`vulkan-1.dll` on Windows, `libvulkan.so.1` on Linux) without linking against it, creates an instance, and reads each physical GPU's name, vendor, type, Vulkan version, driver version and `shaderInt64`. The `*` marks the GPU `reims-vgpu` most likely uses (the first discrete GPU). A failed check names the reason, for example `FAIL: Intel(R) Iris(R) Xe Graphics (Intel): no shaderInt64`. A missing loader usually means the GPU driver is not installed or (on Linux) the `libvulkan1` / `vulkan-loader` package is missing.
 
 ## Benchmark: `wsm gpu bench`
 
@@ -92,6 +129,7 @@ For package inspection and Orchard's frame pipeline there is also `wsm bench-app
 |---|---|
 | Metal acceleration in macOS | Only with the third-party `reims-vgpu` device installed |
 | Default display adapter | `vmware-svga`, no Metal acceleration |
+| Graphics choice | `[gpu] backend`: `auto` (GPU check + automatic fallback), `reims`, `basic` |
 | Host drawing of Orchard windows | Direct3D 11 + DirectComposition (Windows), `wl_shm` / `softbuffer` (Linux) |
 | `wsm-gpu` MSL to SPIR-V step | Reflection and module skeleton only; shader bodies are not translated |
 | `wsm gpu info` | Checks the Vulkan loader, not a specific GPU |

@@ -66,6 +66,11 @@ impl VgpuEngine {
         }
     }
 
+    /// The host Vulkan probe taken when the engine started.
+    pub fn vulkan(&self) -> &VulkanProbeInfo {
+        &self.vulkan
+    }
+
     pub fn shader_cache(&self) -> &Arc<ShaderCache> {
         &self.shader_cache
     }
