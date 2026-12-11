@@ -578,6 +578,11 @@ pub async fn cmd_import(name: &str, install_dir: &Path, file: &Path, in_place: b
     };
     cfg.vm.name = name.to_string();
     cfg.vm.disk_image = disk;
+    // The instance's own install-time files (`wsm -d <name> install-os` keeps its recovery
+    // image, setup state and account there), never the built-in instance's data folder.
+    std::fs::create_dir_all(install_dir)
+        .with_context(|| format!("cannot create {}", install_dir.display()))?;
+    cfg.vm.data_dir = Some(absolute(install_dir)?);
     cfg.vm.install_media = None;
     cfg.daemon = DaemonConfig::for_instance(next_instance_index()?);
     // Copy the firmware the default instance boots from (it may have been customized with

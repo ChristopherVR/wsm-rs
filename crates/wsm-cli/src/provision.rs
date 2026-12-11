@@ -735,11 +735,14 @@ pub struct LiveGuest {
     started: std::time::Instant,
     /// Spawns `wsm view` for the guided fallback.
     exe: Option<PathBuf>,
+    /// This instance's `wsm.toml`, so `wsm view` opens this instance's screen.
+    config_path: PathBuf,
 }
 
 impl LiveGuest {
     pub fn new(
         config: wsm_core::WsmConfig,
+        config_path: &Path,
         rt: tokio::runtime::Handle,
         agent_token: String,
     ) -> Self {
@@ -754,6 +757,7 @@ impl LiveGuest {
             agent,
             started: std::time::Instant::now(),
             exe: std::env::current_exe().ok(),
+            config_path: config_path.to_path_buf(),
         }
     }
 
@@ -911,6 +915,8 @@ impl GuestIo for LiveGuest {
     fn show_screen(&mut self) {
         if let Some(exe) = &self.exe {
             let _ = std::process::Command::new(exe)
+                .arg("--config")
+                .arg(&self.config_path)
                 .args(["view", "--no-wait"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())

@@ -111,6 +111,7 @@ Every key the current code defines. "Required" keys must be present in the file;
 | `vcpus` | integer | Half the host's logical CPUs, between 2 and 16 | Virtual CPUs. QEMU gets an even count (an odd value is rounded down). Required. |
 | `memory_mb` | integer | `8192` | Guest RAM in MiB. Required. |
 | `disk_image` | path | `<data>/images/macos.qcow2` | The macOS disk. See [Manage disk space](disk-space.md). Required. |
+| `data_dir` | path | Not set (the shared data folder) | Where this instance keeps its install-time files: `runtime/recovery`, `runtime/setup-state.json`, `runtime/macos-account.json`, the setup stick and `logs/provision.log`. `wsm --import` sets it to the instance's install folder. See [Instances](instances.md). |
 | `install_media` | path | none | macOS installer or recovery image (`.dmg`, `.iso` or raw `.img`) to boot while the disk is still empty (smaller than 2 GiB). Ignored once macOS is installed. Optional. |
 | `work_disk` | path | none | Extra qcow2 disk attached as a VirtIO disk while it exists. `wsm macos27 build` sets it for its temporary work disk and removes it when the build is done ([macOS 27 (experimental)](install/macos-27.md)). Optional. |
 | `opencore_image` | path | `OpenCore.qcow2` in the firmware folder; `wsm install-os` and `wsm setup` set it to the image they build, `<data>/runtime/firmware/OpenCore.img` | OpenCore boot disk. An existing image you configure (for example the `reims-vgpu` one) is kept. See [The OpenCore boot image](install/install.md#the-opencore-boot-image). Required. |
@@ -301,7 +302,7 @@ sync_time_zone = true
 
 ## Files `wsm install-os` keeps
 
-All in the data folder:
+All in the instance's data folder (the shared data folder for the built-in `macOS` instance, `data_dir` for an imported one):
 
 | File | Contents |
 |---|---|

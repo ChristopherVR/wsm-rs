@@ -99,7 +99,9 @@ What import does:
 |---|---|
 | `.tar` from `wsm --export` | Unpacked into the install folder. The disk is the `.qcow2` file found there. From the exported `wsm.toml` it keeps `vcpus`, `memory_mb`, `display_resolution`, `network_mode` and the whole `[compositor]` section. |
 | `.qcow2` | Copied to `<install folder>/macos.qcow2`. All settings start from the defaults. |
-| `.qcow2` with `--in-place` | Registered at its current path; nothing is copied. The install folder argument is still required but not used. |
+| `.qcow2` with `--in-place` | Registered at its current path; nothing is copied. The install folder still becomes the instance's data folder (see below). |
+
+The install folder is also the instance's data folder (`data_dir` in its `wsm.toml`): `wsm -d <name> install-os` keeps that instance's recovery image, setup progress, `orchard` account file and `logs/provision.log` there, so installing a second instance never touches the first one's files.
 
 Every other setting of the new instance starts from the defaults, including `[[shared_folders]]`, `[devices]`, `[interop]`, `[automount]` and the idle times. Set them again in the new instance's `wsm.toml` if you had changed them.
 

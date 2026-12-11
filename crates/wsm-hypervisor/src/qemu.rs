@@ -468,7 +468,7 @@ pub fn build_macos_qemu_command_with_graphics(
     // 9c. Read-only setup stick (`wsm install-os` / `wsm repair`): carries the scripts, and for
     // the first-boot setup the account and orchard-agent, into macOS Recovery. External USB, so
     // the disk selection in Recovery (`diskutil list internal physical`) never sees it.
-    let stick = wsm_core::setup_state::setup_stick_path(&wsm_core::default_data_dir());
+    let stick = wsm_core::setup_state::setup_stick_path(&config.data_dir());
     if stick.is_file() {
         args.extend(setup_stick_args(&fmt_path(&stick)));
     }
@@ -520,7 +520,7 @@ fn work_disk_args(config: &WsmConfig, fmt_path: &dyn Fn(&std::path::Path) -> Str
 /// Installer media to attach, if macOS has not been installed onto the disk yet: the configured
 /// `vm.install_media`, else the recovery image fetched by `wsm setup --download`.
 fn select_install_media(config: &WsmConfig) -> Option<PathBuf> {
-    select_install_media_in(config, &wsm_core::default_data_dir())
+    select_install_media_in(config, &config.data_dir())
 }
 
 /// [`select_install_media`] with an explicit data folder. While `wsm install-os` keeps a setup

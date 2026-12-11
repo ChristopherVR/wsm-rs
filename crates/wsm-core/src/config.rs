@@ -102,6 +102,12 @@ pub struct VmConfig {
     /// missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_disk: Option<PathBuf>,
+    /// Folder for this instance's install-time files (`runtime/recovery`, the setup state, the
+    /// setup stick, the account file, `logs/provision.log`). Unset means the shared data folder,
+    /// which only the built-in `macOS` instance should use; `wsm --import` sets it for every
+    /// other instance so a second install never shares state with the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<PathBuf>,
     pub opencore_image: PathBuf,
     pub ovmf_code: PathBuf,
     pub ovmf_vars: PathBuf,
@@ -602,6 +608,7 @@ impl Default for WsmConfig {
                 disk_image: base_dir.join("images").join("macos.qcow2"),
                 install_media: None,
                 work_disk: None,
+                data_dir: None,
                 opencore_image: reims_oc.unwrap_or_else(|| fw_dir.join("OpenCore.qcow2")),
                 ovmf_code: reims_ovmf_code.unwrap_or_else(|| {
                     let bundled = fw_dir.join("OVMF_CODE.fd");
@@ -721,6 +728,13 @@ pub fn default_config_path() -> PathBuf {
         dirs.config_dir().join("wsm.toml")
     } else {
         PathBuf::from("wsm.toml")
+    }
+}
+
+impl WsmConfig {
+    /// This instance's data folder: `vm.data_dir`, else the shared [`default_data_dir`].
+    pub fn data_dir(&self) -> PathBuf {
+        self.vm.data_dir.clone().unwrap_or_else(default_data_dir)
     }
 }
 

@@ -37,6 +37,8 @@ into its GitHub release notes.
 - Host drives: the bridge's temporary files are never listed in Finder.
 - Host drives: a `Range` header with several ranges, or with a `+` sign, is ignored and the whole file is sent.
 - `wsm view` and `wsm start --gui` talked to the default instance's agent port (47901) even for another instance.
+- `wsm -d <instance> install-os`, `wsm repair` and `wsm setup --download` kept their files (recovery image, setup state, `orchard` account, setup stick, `provision.log`) in the shared data folder, so installing a second instance resumed or reused the first one's state, and QEMU attached the setup stick to every instance. Each instance now has its own data folder (`data_dir` in its `wsm.toml`, set by `wsm --import` to the install folder).
+- When the unattended install falls back to Apple's installer window, the `wsm view` it opens shows the instance being installed, not the default one.
 
 ### Security
 - QEMU's QMP monitor no longer listens on TCP `127.0.0.1:47902`. QMP has no authentication and can run host commands, and a web page could reach a loopback TCP port. It is now an AF_UNIX socket in a folder only your account can open (`run/qmp-<port>.sock` in the data folder). With the WSL 2 KVM backend the socket is in your WSL home and `wsmd` reaches it through `wsl.exe` with `socat` or `python3`. On Windows this needs Windows 10 1803 or later and QEMU 7.2 or later. `qmp_addr = "tcp:..."` restores the old behavior.

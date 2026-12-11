@@ -923,9 +923,8 @@ impl WsmDaemon {
                         !viewer_active && now.saturating_sub(last_act) >= idle_pause_secs;
                     // `wsm install-os` / `wsm repair` drive the VM themselves: never pause it
                     // behind them (the setup state file says when one is running).
-                    let setup_running = wsm_core::setup_state::setup_in_progress(
-                        &wsm_core::default_data_dir(),
-                    );
+                    let setup_running =
+                        wsm_core::setup_state::setup_in_progress(&watchdog.config.data_dir());
                     if setup_running {
                         paused_at = None;
                     } else if st == VmState::Running && host_idle {

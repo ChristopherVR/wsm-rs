@@ -937,7 +937,7 @@ async fn run() -> Result<()> {
             let opts = InstallOsOptions { headless, force, manual, accept_macos_license };
             cmd_install_os(config, &cfg_path, &macos, disk_gb, opts).await
         }
-        Commands::Repair => cmd_repair(config).await,
+        Commands::Repair => cmd_repair(config, &cfg_path).await,
         Commands::Setup {
             macos,
             download,
@@ -1035,7 +1035,7 @@ async fn run() -> Result<()> {
         }
         Commands::Status { json } => {
             if !json
-                && let Ok(Some(setup)) = wsm_core::setup_state::load(&wsm_core::default_data_dir())
+                && let Ok(Some(setup)) = wsm_core::setup_state::load(&config.data_dir())
                 && !setup.is_ready()
             {
                 print_setup_status(&setup);
@@ -1879,7 +1879,7 @@ async fn cmd_install_os(
     opts: InstallOsOptions,
 ) -> Result<()> {
     use wsm_core::setup_state::{self, SetupMode, SetupStage, SetupState};
-    let data_dir = wsm_core::default_data_dir();
+    let data_dir = config.data_dir();
     let existing = setup_state::load(&data_dir).unwrap_or(None);
     if !opts.manual
         && let Some(st) = existing.as_ref().filter(|s| s.is_ready() && s.mode != SetupMode::Repair)
@@ -2036,7 +2036,7 @@ async fn cmd_install_os(
     }
     state.enter(from.max(SetupStage::CreatingDisk), now);
     setup_state::save(&data_dir, &state)?;
-    run_unattended(config, state, from, disk_gb, opts.headless).await
+    run_unattended(config, cfg_path, state, from, disk_gb, opts.headless).await
 }
 
 /// A disk image this large already holds a system (an empty qcow2 is under 1 MiB; Recovery's
@@ -2065,12 +2065,13 @@ fn parse_virtual_gb(json: &[u8]) -> Option<u32> {
 /// Run the VM-driven stages of the unattended install (or repair) in a blocking thread.
 async fn run_unattended(
     config: WsmConfig,
+    cfg_path: &Path,
     state: wsm_core::setup_state::SetupState,
     from: wsm_core::setup_state::SetupStage,
     disk_gb: u32,
     headless: bool,
 ) -> Result<()> {
-    let data_dir = wsm_core::default_data_dir();
+    let data_dir = config.data_dir();
     let token = wsm_integration::agent::load_or_create_agent_token()?;
     let agent = prebuilt_agent(&data_dir).await;
     // wsmd must be up: it starts and stops QEMU.
@@ -2102,8 +2103,9 @@ async fn run_unattended(
         println!("Watch the screen any time with `wsm view` (do not type into it while Orchard is typing).");
     }
     let rt = tokio::runtime::Handle::current();
+    let cfg_path = cfg_path.to_path_buf();
     let result = tokio::task::spawn_blocking(move || {
-        let io = provision::LiveGuest::new(config, rt, token);
+        let io = provision::LiveGuest::new(config, &cfg_path, rt, token);
         let mut p = provision::Provisioner::new(io, state, opts);
         let r = p.run(from);
         (r, p.state.account_user.clone())
@@ -2193,9 +2195,9 @@ fn ensure_macos_license_accepted(data_dir: &Path, macos: &str, flag: bool) -> Re
 }
 
 /// `wsm repair`: only the first-boot setup, on a disk that already holds macOS.
-async fn cmd_repair(config: WsmConfig) -> Result<()> {
+async fn cmd_repair(config: WsmConfig, cfg_path: &Path) -> Result<()> {
     use wsm_core::setup_state::{self, SetupMode, SetupStage, SetupState};
-    let data_dir = wsm_core::default_data_dir();
+    let data_dir = config.data_dir();
     let disk = std::fs::metadata(&config.vm.disk_image).map(|m| m.len()).unwrap_or(0);
     if disk < INSTALLED_DISK_BYTES {
         anyhow::bail!(
@@ -2214,7 +2216,7 @@ async fn cmd_repair(config: WsmConfig) -> Result<()> {
     setup_state::save(&data_dir, &state)?;
     println!("Repairing the macOS first-boot setup (account, automatic login, Setup Assistant, orchard-agent).");
     println!("macOS restarts into Recovery for a few minutes; save your work in macOS first.");
-    run_unattended(config, state, from, 0, true).await
+    run_unattended(config, cfg_path, state, from, 0, true).await
 }
 
 /// Setup progress for `wsm status`.
@@ -2258,7 +2260,7 @@ async fn cmd_setup(
 ");
     }
     let caps = detect_host_capabilities();
-    let runtime_dir = wsm_core::default_data_dir().join("runtime");
+    let runtime_dir = config.data_dir().join("runtime");
     let recovery_dir = runtime_dir.join("recovery");
     std::fs::create_dir_all(&recovery_dir)?;
 
