@@ -160,8 +160,8 @@ pub fn lit_fraction(frame: &Frame) -> f64 {
 }
 
 /// Recovery's Terminal window: its background over more than 5 % of the screen. That is a
-/// dark slate (about 38,44,56) in older Recoveries, and the flat dark grey 30,30,30 of the
-/// dark appearance in macOS 26 Tahoe's Recovery, whose desktop is a darker gradient (15 to 26)
+/// dark slate (about 38,44,56) in some Recoveries, and the flat dark grey 30,30,30 of the
+/// dark appearance in macOS 15.4's Recovery, whose desktop is a darker gradient (15 to 26)
 /// and whose language list uses the same grey over less than 3 %. Recovery's own windows are
 /// lighter (50,50,50 and up), so nothing is ever typed into them (where Return would start an
 /// action).
@@ -427,11 +427,11 @@ mod tests {
         assert!(!terminal_visible(&Frame::solid(1024, 768, [255, 255, 255])));
     }
 
-    /// macOS 26 Tahoe's Recovery (measured on a live VM): Terminal is a small flat 30,30,30
+    /// macOS 15.4's Recovery (measured on a live VM): Terminal is a small flat 30,30,30
     /// window on a 15..26 gradient; the language picker is a 50,50,50 card whose list also uses
     /// 30,30,30.
     #[test]
-    fn finds_tahoe_recoverys_dark_terminal() {
+    fn finds_the_dark_recovery_terminal() {
         let desktop = || {
             let mut f = Frame::solid(1920, 1080, [15, 15, 15]);
             for (i, v) in (16..=26u8).enumerate() {

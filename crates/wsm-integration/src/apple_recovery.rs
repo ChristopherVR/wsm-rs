@@ -108,6 +108,16 @@ impl MacOsRelease {
             Self::Monterey => ("Mac-E43C1C25D4880AD6", "00000000000000000"),
         }
     }
+
+    /// The `os` value of the recovery request. For Tahoe's board ID, `default` answers with
+    /// macOS 15 Sequoia's Recovery (15.4.1 in December 2026, seen in a live install) and only
+    /// `latest` gives macOS 26, as in OpenCore's `macrecovery.py -os latest` instructions.
+    pub fn recovery_os(self) -> &'static str {
+        match self {
+            Self::Tahoe => "latest",
+            _ => "default",
+        }
+    }
 }
 
 /// Resolved Apple CDN URLs and hashes for a macOS Recovery BaseSystem image.
@@ -466,7 +476,8 @@ async fn resolve_with_scheme(release: MacOsRelease, scheme: &str) -> Result<Reco
     let fg = generate_hex_token(64);
 
     let body = format!(
-        "cid={cid}\nsn={mlb}\nbid={board_id}\nk={k}\nfg={fg}\nos=default\n"
+        "cid={cid}\nsn={mlb}\nbid={board_id}\nk={k}\nfg={fg}\nos={}\n",
+        release.recovery_os()
     );
 
     let mut headers = HeaderMap::new();
@@ -896,6 +907,14 @@ mod apple_silicon_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tahoe_asks_for_the_latest_recovery() {
+        assert_eq!(MacOsRelease::Tahoe.recovery_os(), "latest");
+        for r in [MacOsRelease::Sequoia, MacOsRelease::Sonoma, MacOsRelease::Ventura, MacOsRelease::Monterey] {
+            assert_eq!(r.recovery_os(), "default");
+        }
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
