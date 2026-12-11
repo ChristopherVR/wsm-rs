@@ -34,6 +34,14 @@ This installs `wsm` and `wsmd` into `~/.local/bin` and adds that folder to your 
 curl -fsSL https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.sh | bash -s -- --version=v0.1.2 --dir="$HOME/bin"
 ```
 
+With [Homebrew on Linux](https://docs.brew.sh/Homebrew-on-Linux), install and update Orchard with `brew` instead:
+
+```bash
+brew install ChristopherVR/orchard/orchard
+```
+
+The formula installs Homebrew's `qemu` as a dependency, which `wsm` uses when Homebrew's `bin` folder comes first on your `PATH`. The OVMF firmware and `/dev/kvm` access still come from the steps below. See [Install with a package manager](install.md#install-with-a-package-manager).
+
 ## Install QEMU and OVMF
 
 The Linux release does not include QEMU or OVMF. A QEMU binary copied from another system does not run reliably, so Orchard uses your distribution's packages. The installer prints the right command if they are missing:

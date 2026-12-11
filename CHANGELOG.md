@@ -6,6 +6,46 @@ into its GitHub release notes.
 ## [Unreleased]
 
 ### Added
+- Showcase demo (`docs/media/showcase-apps`): VS Code for macOS, a SwiftUI app, Safari and Calculator side by side as Windows windows, in the README and the GUI apps page.
+
+### Changed
+- After submitting a new version to winget, the release workflow closes older open `ChristopherVR.Orchard` pull requests in microsoft/winget-pkgs, unless someone other than a bot or the author has commented on or reviewed them (`scripts/close-superseded-winget-prs.ps1`, which also takes `-DryRun`).
+
+### Fixed
+- `wsm -d <instance> install-os`, `wsm repair` and `wsm setup --download` kept their files (recovery image, setup state, `orchard` account, setup stick, `provision.log`) in the shared data folder, so installing a second instance resumed or reused the first one's state, and QEMU attached the setup stick to every instance. Each instance now has its own data folder (`data_dir` in its `wsm.toml`, set by `wsm --import` to the install folder).
+- When the unattended install falls back to Apple's installer window, the `wsm view` it opens shows the instance being installed, not the default one.
+- `wsm install-os --macos tahoe` (the default) downloaded macOS 15.4.1 Sequoia's Recovery: Apple answers Tahoe's board ID with Sequoia unless the request asks for the latest release. It now asks for it and gets macOS 26.6.2 (25G83).
+- `wsm install-os`: it now recognises macOS 15.4 Recovery's Terminal (flat 30,30,30 grey; macOS 26's is slate), so it no longer gives up with "could not open Terminal in macOS Recovery" after the Terminal opened. That grey only counts where Terminal's window opens, because macOS 26's own Recovery windows use it too.
+- `wsm install-os`: the end of the install is now recognised on macOS 15.4, whose Setup Assistant card is light grey (236,236,236) rather than white; before, the install stage waited at Setup Assistant until its 4 hour limit.
+- `wsm install-os`: Setup Assistant's own log writes (a few KiB a minute) no longer count as the installer still writing, which kept the install stage from ever ending.
+- `wsm stop`, `wsm --shutdown` and the repair's restart killed QEMU after 90 s on a signed-in macOS, which ignores the ACPI power button. wsmd now first asks macOS to shut down through orchard-agent (passwordless `sudo`, as `wsm install-os` sets up): a live stop took 15 s and closed the disk cleanly.
+- `wsm repair` hung for 5 minutes and failed on an account that had already signed in: `dscl` asked for the old password on Recovery's Terminal. The setup script now passes the host's copy of it.
+- A failed first-boot setup (`wsm install-os` or `wsm repair`) left the setup stick, which holds the account password and agent token, in the data folder: Windows does not delete a file QEMU has open. The VM is now stopped before the stick is removed.
+- `wsm install-os`: macOS 15.4's Recovery lists the setup stick but does not mount it (`diskutil mount` fails for FAT there), so the account and orchard-agent setup could never run. The stick check now mounts it read-only with the kernel's msdos file system when it is missing.
+
+## [0.1.5] - 2026-12-11
+
+**Upgrading from 0.1.4:** run `wsm --shutdown` once so the new `wsmd` replaces the old one (the control plane now requires a signed request), then `wsm agent install` so macOS gets `orchard-agent` 2.1.3.
+
+### Added
+- iPhone and iPad passthrough for Xcode and Finder: while macOS runs, `wsmd` attaches Apple devices in normal mode (`05ac:1290` to `05ac:12af`) automatically. QEMU matches them by vendor and product ID, so it follows a phone through "Trust This Computer", unlock prompts and mode switches. Identical models are told apart by USB port. Attach attempts are bounded per device (reset by replugging) and start over when QEMU restarts. New `[devices]` keys: `auto_attach_ios` (default on), `auto_attach_ios_recovery` (default off) and `keep_on_host`; `wsm devices enable ios` / `disable ios`.
+- `wsm devices attach` and `detach` change the running VM right away over QMP (`device_add` / `device_del`) and still save the setting for the next start. `attach --no-save` attaches for this session only; `detach` keeps the device on the host until it is unplugged, and `detach --keep-on-host` never attaches it automatically again. Both reject malformed IDs.
+- `wsm devices list` shows the USB devices QEMU can see while macOS runs, which are attached, and what is missing on the host.
+- WSL2 backend: `wsmd` forwards shared iPhones, iPads and configured USB devices into WSL with `usbipd attach --wsl --auto-attach`, explains the one-time `usbipd bind`, gives devices back to Windows when macOS stops, and keeps their `/dev/bus/usb` nodes open to QEMU inside WSL.
+- Linux: udev rule `99-orchard-usb.rules` (in the Linux download and printed by `wsm devices udev-rule`) so QEMU can open Apple devices.
+- `wsm doctor` checks USB passthrough prerequisites: UsbDk (Windows), usbipd-win (WSL2 backend), the Apple Mobile Device Service, the Linux udev rule, a host `usbmuxd` holding the phone, and access to plugged-in Apple devices. Attach errors say what to check on each host.
+- Docker: documented `/dev/bus/usb` and `device_cgroup_rules: ["c 189:* rmw"]` for phones in the container.
+- Mouse wheel and touchpad scroll like on Windows and Linux: Orchard turns off macOS natural scrolling once. New `[input] natural_scrolling` setting (default `false`).
+- macOS follows the host's time zone (Windows zones are mapped to IANA names), when macOS starts and whenever the host's zone changes. New `[guest] sync_time_zone` setting (default `true`). Needs passwordless `sudo` in macOS, or `wsm trim --password` once.
+- Seamless windows no longer go black or locked after a while: the macOS screensaver is off and asks for no password, and `orchard-agent` keeps the display awake with a power assertion (plus `pmset displaysleep 0` and no screen lock with administrator rights).
+- Setup Assistant's screens (the `DidSee*` keys for macOS 14 to 26) are marked as seen once per macOS build, so the screens it shows after a macOS update do not cover your apps.
+- iOS Simulator devices booted from Xcode, the Simulator menu or `simctl` are tuned automatically, not only those started with `wsm ios boot`.
+- `wsm run Xcode` runs Xcode's first-launch setup again when it is needed (for example after Xcode updates) and warns when macOS has less than 8192 MiB of memory.
+- Unattended `wsm install-os`: after you accept Apple's macOS licence (prompt, or `--accept-macos-license`), it boots Recovery, types into Terminal through QEMU's keyboard and reads each command's result from the screen colour, erases the disk as APFS `Macintosh HD`, runs Apple's `startosinstall`, then sets macOS up offline from the disk's Recovery: the `orchard` account with a random password (kept in `runtime/macos-account.json`), automatic login, passwordless `sudo`, Setup Assistant skipped, and orchard-agent with its token. It waits until the agent answers from the desktop, with one cold restart when macOS does not answer within 5 minutes, one restart for a stuck screen, and Setup Assistant skipped again through the agent. The setup scripts reach Recovery on a read-only USB stick; without it the short steps are typed.
+- Resumable install: progress (stage, percent, elapsed time) is kept in `runtime/setup-state.json` and logged to `logs/provision.log`; a failure saves the screen as `logs/failure-screen.png`, and running `wsm install-os` again continues from the failed stage. `wsm status` shows the progress.
+- `wsm install-os --manual` keeps the guided install (you click through Disk Utility, the installer and Setup Assistant).
+- `wsm repair` redoes only the first-boot setup (account, automatic login, Setup Assistant, orchard-agent) on an installed disk.
+- Releases include a prebuilt x86_64 `orchard-agent-macos-x86_64`, listed in `SHA256SUMS.txt`; `wsm install-os` checks its hash before putting it on macOS. `WSM_AGENT_BINARY` points at a local build instead.
 - Windows taskbar identity for macOS app windows: each window carries its app's AppUserModelID plus relaunch properties (`wsm run "<App>"`, the app's name, and its cached `.ico`), so pinning a running Mac window pins that app instead of `wsm.exe`. Start Menu shortcuts carry the same AppUserModelID, so an app's shortcut and its windows share one taskbar button.
 - Real GPU check: the Vulkan probe creates an instance and lists every physical GPU with its name, vendor, type, Vulkan version, driver version and `shaderInt64`. `reims-vgpu` needs Vulkan 1.3 and `shaderInt64` on a real GPU; `wsm gpu info` and `wsm doctor` show the devices, the result with its reason, and the graphics macOS will start with.
 - `[gpu] backend` now works: `auto` (default), `reims` or `basic`. The older values `vulkan` and `software` still parse.
@@ -13,7 +53,8 @@ into its GitHub release notes.
 - Port preflight: before `wsmd` or the VM starts, `wsm` checks every port the instance uses (control, agent, QMP, VNC, WebDriver, host bridge), including the ranges Windows reserves for Hyper-V, WSL 2 and WinNAT. A taken port moves to a free one 100 (or a multiple) higher; `wsm` prints the move and saves it in the instance's `wsm.toml`.
 - `wsm install-os` preflight before anything is downloaded: free space on the disk image's drive (disk size plus the recovery image), memory (RAM and committable memory), hypervisor (WHPX, WSL 2 KVM, or `/dev/kvm` with permission), and `qemu-img`, each with a fix. `--force` continues anyway.
 - `wsm view --desktop` shows the whole macOS desktop, Dock and desktop icons included, and hides them again when the window closes.
-- Showcase demo (`docs/media/showcase-apps`): VS Code for macOS, a SwiftUI app, Safari and Calculator side by side as Windows windows, in the README and the GUI apps page.
+- Package managers: a Scoop bucket (`scoop bucket add orchard https://github.com/ChristopherVR/scoop-orchard`, `scoop install orchard/orchard`), a Homebrew tap for Linux (`brew install ChristopherVR/orchard/orchard`) and a Chocolatey package (`choco install orchard`, pending moderation). The release workflow regenerates the Scoop manifest and Homebrew formula with `scripts/new-scoop-manifest.ps1` and `scripts/new-homebrew-formula.ps1` and pushes them for each stable release, and builds the Chocolatey package with `scripts/new-chocolatey-package.ps1` (pushed when a `CHOCO_API_KEY` secret is set). Prerelease tags are published as GitHub prereleases and leave the package managers alone.
+- `wsm` finds QEMU installed with Scoop (`%USERPROFILE%\scoop\apps\qemu\current`, `$env:SCOOP`, and the global Scoop folder) even before a new shell picks up the `PATH` change, uses the `qemu-img.exe` and UEFI firmware next to it, and `wsm self install` no longer installs a second QEMU with winget when Scoop's is present.
 
 ### Changed
 - `wsm stop --force` pauses macOS and lets QEMU quit (closing the disk image cleanly), and kills QEMU only when it has not exited after 30 seconds.
@@ -37,16 +78,6 @@ into its GitHub release notes.
 - Host drives: the bridge's temporary files are never listed in Finder.
 - Host drives: a `Range` header with several ranges, or with a `+` sign, is ignored and the whole file is sent.
 - `wsm view` and `wsm start --gui` talked to the default instance's agent port (47901) even for another instance.
-- `wsm -d <instance> install-os`, `wsm repair` and `wsm setup --download` kept their files (recovery image, setup state, `orchard` account, setup stick, `provision.log`) in the shared data folder, so installing a second instance resumed or reused the first one's state, and QEMU attached the setup stick to every instance. Each instance now has its own data folder (`data_dir` in its `wsm.toml`, set by `wsm --import` to the install folder).
-- When the unattended install falls back to Apple's installer window, the `wsm view` it opens shows the instance being installed, not the default one.
-- `wsm install-os --macos tahoe` (the default) downloaded macOS 15.4.1 Sequoia's Recovery: Apple answers Tahoe's board ID with Sequoia unless the request asks for the latest release. It now asks for it and gets macOS 26.6.2 (25G83).
-- `wsm install-os`: it now recognises macOS 15.4 Recovery's Terminal (flat 30,30,30 grey; macOS 26's is slate), so it no longer gives up with "could not open Terminal in macOS Recovery" after the Terminal opened. That grey only counts where Terminal's window opens, because macOS 26's own Recovery windows use it too.
-- `wsm install-os`: the end of the install is now recognised on macOS 15.4, whose Setup Assistant card is light grey (236,236,236) rather than white; before, the install stage waited at Setup Assistant until its 4 hour limit.
-- `wsm install-os`: Setup Assistant's own log writes (a few KiB a minute) no longer count as the installer still writing, which kept the install stage from ever ending.
-- `wsm stop`, `wsm --shutdown` and the repair's restart killed QEMU after 90 s on a signed-in macOS, which ignores the ACPI power button. wsmd now first asks macOS to shut down through orchard-agent (passwordless `sudo`, as `wsm install-os` sets up): a live stop took 15 s and closed the disk cleanly.
-- `wsm repair` hung for 5 minutes and failed on an account that had already signed in: `dscl` asked for the old password on Recovery's Terminal. The setup script now passes the host's copy of it.
-- A failed first-boot setup (`wsm install-os` or `wsm repair`) left the setup stick, which holds the account password and agent token, in the data folder: Windows does not delete a file QEMU has open. The VM is now stopped before the stick is removed.
-- `wsm install-os`: macOS 15.4's Recovery lists the setup stick but does not mount it (`diskutil mount` fails for FAT there), so the account and orchard-agent setup could never run. The stick check now mounts it read-only with the kernel's msdos file system when it is missing.
 
 ### Security
 - QEMU's QMP monitor no longer listens on TCP `127.0.0.1:47902`. QMP has no authentication and can run host commands, and a web page could reach a loopback TCP port. It is now an AF_UNIX socket in a folder only your account can open (`run/qmp-<port>.sock` in the data folder). With the WSL 2 KVM backend the socket is in your WSL home and `wsmd` reaches it through `wsl.exe` with `socat` or `python3`. On Windows this needs Windows 10 1803 or later and QEMU 7.2 or later. `qmp_addr = "tcp:..."` restores the old behavior.

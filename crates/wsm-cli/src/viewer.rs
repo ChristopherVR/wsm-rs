@@ -741,20 +741,19 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 did_work = true;
                 match ev {
                     InputEv::Pointer { mask, x, y } => {
-                        if let Some((pm, px, py)) = latest_ptr {
-                            if pm != mask {
-                                if write_ptr(&mut writer_stream, pm, px, py).is_err() {
-                                    return;
-                                }
-                            }
+                        if let Some((pm, px, py)) = latest_ptr
+                            && pm != mask
+                            && write_ptr(&mut writer_stream, pm, px, py).is_err()
+                        {
+                            return;
                         }
                         latest_ptr = Some((mask, x, y));
                     }
                     InputEv::Key { down, keysym } => {
-                        if let Some((m, px, py)) = latest_ptr.take() {
-                            if write_ptr(&mut writer_stream, m, px, py).is_err() {
-                                return;
-                            }
+                        if let Some((m, px, py)) = latest_ptr.take()
+                            && write_ptr(&mut writer_stream, m, px, py).is_err()
+                        {
+                            return;
                         }
                         let mut pkt = [0u8; 8];
                         pkt[0] = 4;
@@ -765,19 +764,19 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         }
                     }
                     InputEv::DelayMs(ms) => {
-                        if let Some((m, px, py)) = latest_ptr.take() {
-                            if write_ptr(&mut writer_stream, m, px, py).is_err() {
-                                return;
-                            }
+                        if let Some((m, px, py)) = latest_ptr.take()
+                            && write_ptr(&mut writer_stream, m, px, py).is_err()
+                        {
+                            return;
                         }
                         std::thread::sleep(Duration::from_millis(ms));
                     }
                 }
             }
-            if let Some((m, px, py)) = latest_ptr {
-                if write_ptr(&mut writer_stream, m, px, py).is_err() {
-                    return;
-                }
+            if let Some((m, px, py)) = latest_ptr
+                && write_ptr(&mut writer_stream, m, px, py).is_err()
+            {
+                return;
             }
 
             let mut req_inc: Option<bool> = None;
@@ -1010,10 +1009,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                     }
                                     if ink && start.is_none() {
                                         start = Some(x);
-                                    } else if !ink {
-                                        if let Some(sx) = start.take() {
-                                            runs.push((sx, x - 1));
-                                        }
+                                    } else if !ink && let Some(sx) = start.take() {
+                                        runs.push((sx, x - 1));
                                     }
                                 }
                                 if runs.len() >= 2 && runs[0].0 < 60 {
@@ -1480,6 +1477,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     }
 
     // Helper: present a rectangular macOS framebuffer crop to an overlay HWND (menu bar or dropdown)
+    // Crop rect and render targets are independent inputs; bundling them only adds noise.
+    #[allow(clippy::too_many_arguments)]
     fn present_overlay_crop(
         hwnd: HWND,
         dcomp_dev: Option<&DCompDevice>,
@@ -1525,10 +1524,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             if dcomp_surf.is_none() {
                 *dcomp_surf = dev.create_surface(hwnd, cw as u32, ch as u32);
             }
-            if let Some(surf) = dcomp_surf.as_mut() {
-                if surf.present_bgra(dev, cw as u32, ch as u32, scratch, 0.0, 0.0, 1.0, 1.0) {
-                    return;
-                }
+            if let Some(surf) = dcomp_surf.as_mut()
+                && surf.present_bgra(dev, cw as u32, ch as u32, scratch, 0.0, 0.0, 1.0, 1.0)
+            {
+                return;
             }
         }
 
@@ -1662,7 +1661,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                     scratch[off..off + span]
                                         .copy_from_slice(&g.clean_px[off..off + span]);
                                 } else {
-                                    for px in scratch[off..off + span].chunks_exact_mut(4) {
+                                    for px in scratch[off..off + span].as_chunks_mut::<4>().0 {
                                         px.copy_from_slice(&fill);
                                     }
                                 }
@@ -1776,8 +1775,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             if dcomp_surf.is_none() {
                 *dcomp_surf = dev.create_surface(hwnd, src_w as u32, src_h as u32);
             }
-            if let Some(surf) = dcomp_surf.as_mut() {
-                if surf.present_bgra(
+            if let Some(surf) = dcomp_surf.as_mut()
+                && surf.present_bgra(
                     dev,
                     src_w as u32,
                     src_h as u32,
@@ -1786,14 +1785,14 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     offset_y,
                     scale_x,
                     scale_y,
-                ) {
-                    // Full desktop: opaque backdrop so letterbox bars (maximized / snapped)
-                    // are solid black instead of transparent holes in the window.
-                    if !shared.is_seamless {
-                        surf.set_backdrop(dev, Some((dst_w as u32, dst_h as u32)));
-                    }
-                    return true;
+                )
+            {
+                // Full desktop: opaque backdrop so letterbox bars (maximized / snapped)
+                // are solid black instead of transparent holes in the window.
+                if !shared.is_seamless {
+                    surf.set_backdrop(dev, Some((dst_w as u32, dst_h as u32)));
                 }
+                return true;
             }
         }
 
@@ -1916,7 +1915,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     static PROG_RESIZE_W: AtomicI32 = AtomicI32::new(0);
     static PROG_RESIZE_H: AtomicI32 = AtomicI32::new(0);
     static ACTIVE_VIEWER: Mutex<Option<Arc<ViewerShared>>> = Mutex::new(None);
-    static MODAL_PAINT_FN: Mutex<Option<Box<dyn Fn(HWND, bool) + Send>>> = Mutex::new(None);
+    // Paint callback run from wnd_proc during modal size/move loops: (hwnd, resizing).
+    type ModalPaintFn = Box<dyn Fn(HWND, bool) + Send>;
+    static MODAL_PAINT_FN: Mutex<Option<ModalPaintFn>> = Mutex::new(None);
 
     CLOSED_FLAG.store(false, Ordering::SeqCst);
     WINDOW_SHOWN_FLAG.store(false, Ordering::SeqCst);
@@ -1969,10 +1970,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             let mut mask = s.held_buttons.load(Ordering::Relaxed);
                             if msg == WM_LBUTTONDOWN {
                                 mask |= 1;
-                                if is_menubar {
-                                    if let Ok(mut t) = s.menubar_click_at.lock() {
-                                        *t = Some(Instant::now());
-                                    }
+                                if is_menubar && let Ok(mut t) = s.menubar_click_at.lock() {
+                                    *t = Some(Instant::now());
                                 }
                             } else if msg == WM_LBUTTONUP {
                                 mask &= !1;
@@ -2031,21 +2030,21 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         mmi.ptMaxSize.y = work.bottom - work.top;
                         mmi.ptMinTrackSize.x = 320;
                         mmi.ptMinTrackSize.y = 200;
-                        if let Some(s) = &shared_opt {
-                            if s.is_seamless {
-                                // Always constrain the track size (maximize, snap, drag) to the
-                                // guest display: wait briefly for the lock, then fall back to the
-                                // lock-free dimensions with the default menu bar height.
-                                let (gw, gh, mb_h) = match lock_within(&s.fb, UI_LOCK_BUDGET) {
-                                    Some(g) => (g.width, g.height, g.menubar_h),
-                                    None => {
-                                        let (w, h) = unpack_dims(s.fb_dims.load(Ordering::Relaxed));
-                                        (w, h, 25)
-                                    }
-                                };
-                                mmi.ptMaxTrackSize.x = (gw as i32).max(640);
-                                mmi.ptMaxTrackSize.y = (gh.saturating_sub(mb_h) as i32).max(480);
-                            }
+                        if let Some(s) = &shared_opt
+                            && s.is_seamless
+                        {
+                            // Always constrain the track size (maximize, snap, drag) to the
+                            // guest display: wait briefly for the lock, then fall back to the
+                            // lock-free dimensions with the default menu bar height.
+                            let (gw, gh, mb_h) = match lock_within(&s.fb, UI_LOCK_BUDGET) {
+                                Some(g) => (g.width, g.height, g.menubar_h),
+                                None => {
+                                    let (w, h) = unpack_dims(s.fb_dims.load(Ordering::Relaxed));
+                                    (w, h, 25)
+                                }
+                            };
+                            mmi.ptMaxTrackSize.x = (gw as i32).max(640);
+                            mmi.ptMaxTrackSize.y = (gh.saturating_sub(mb_h) as i32).max(480);
                         }
                         return LRESULT(0);
                     }
@@ -2199,11 +2198,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     HTTOPRIGHT | HTBOTTOMLEFT => Some(IDC_SIZENESW),
                     _ => None,
                 };
-                if let Some(id) = cur_id {
-                    if let Ok(cur) = unsafe { LoadCursorW(None, id) } {
-                        unsafe { SetCursor(Some(cur)) };
-                        return LRESULT(1);
-                    }
+                if let Some(id) = cur_id
+                    && let Ok(cur) = unsafe { LoadCursorW(None, id) }
+                {
+                    unsafe { SetCursor(Some(cur)) };
+                    return LRESULT(1);
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
@@ -2225,57 +2224,53 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         s.send_ptr(0, gx, gy);
                     }
                 }
-                if ht == HTLEFT
+                if (ht == HTLEFT
                     || ht == HTRIGHT
                     || ht == HTTOP
                     || ht == HTTOPLEFT
                     || ht == HTTOPRIGHT
                     || ht == HTBOTTOM
                     || ht == HTBOTTOMLEFT
-                    || ht == HTBOTTOMRIGHT
+                    || ht == HTBOTTOMRIGHT)
+                    && let Some(s) = &shared_opt
+                    && s.is_seamless
                 {
-                    if let Some(s) = &shared_opt {
-                        if s.is_seamless {
-                            let hover_pt = if let Ok(mut g) = s.fb.try_lock() {
-                                if !g.in_size_move
-                                    && g.last_nc_hover_at.elapsed() >= Duration::from_millis(40)
-                                {
-                                    g.last_nc_hover_at = Instant::now();
-                                    g.crop.map(|c| {
-                                        let is_l = ht == HTLEFT || ht == HTBOTTOMLEFT;
-                                        let is_r = ht == HTRIGHT || ht == HTBOTTOMRIGHT;
-                                        let is_b = ht == HTBOTTOM
-                                            || ht == HTBOTTOMLEFT
-                                            || ht == HTBOTTOMRIGHT;
-                                        let gx = if is_l {
-                                            c.x as i32 + if is_b { 2 } else { 0 }
-                                        } else if is_r {
-                                            (c.x + c.w).saturating_sub(if is_b { 2 } else { 1 }) as i32
-                                        } else {
-                                            (c.x + c.w / 2) as i32
-                                        };
-                                        let gy = if is_b {
-                                            (c.y + c.h)
-                                                .saturating_sub(if is_l || is_r { 2 } else { 1 })
-                                                as i32
-                                        } else {
-                                            (c.y + c.h / 2) as i32
-                                        };
-                                        (
-                                            gx.clamp(0, g.width as i32 - 1) as u16,
-                                            gy.clamp(25, g.height as i32 - 1) as u16,
-                                        )
-                                    })
+                    let hover_pt = if let Ok(mut g) = s.fb.try_lock() {
+                        if !g.in_size_move
+                            && g.last_nc_hover_at.elapsed() >= Duration::from_millis(40)
+                        {
+                            g.last_nc_hover_at = Instant::now();
+                            g.crop.map(|c| {
+                                let is_l = ht == HTLEFT || ht == HTBOTTOMLEFT;
+                                let is_r = ht == HTRIGHT || ht == HTBOTTOMRIGHT;
+                                let is_b =
+                                    ht == HTBOTTOM || ht == HTBOTTOMLEFT || ht == HTBOTTOMRIGHT;
+                                let gx = if is_l {
+                                    c.x as i32 + if is_b { 2 } else { 0 }
+                                } else if is_r {
+                                    (c.x + c.w).saturating_sub(if is_b { 2 } else { 1 }) as i32
                                 } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            if let Some((gx, gy)) = hover_pt {
-                                s.send_ptr(0, gx, gy);
-                            }
+                                    (c.x + c.w / 2) as i32
+                                };
+                                let gy = if is_b {
+                                    (c.y + c.h).saturating_sub(if is_l || is_r { 2 } else { 1 })
+                                        as i32
+                                } else {
+                                    (c.y + c.h / 2) as i32
+                                };
+                                (
+                                    gx.clamp(0, g.width as i32 - 1) as u16,
+                                    gy.clamp(25, g.height as i32 - 1) as u16,
+                                )
+                            })
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+                    if let Some((gx, gy)) = hover_pt {
+                        s.send_ptr(0, gx, gy);
                     }
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2334,69 +2329,66 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     }
                     return LRESULT(0);
                 }
-                if ht == HTCAPTION {
-                    if let Some(s) = &shared_opt {
-                        // Seamless titlebars and the desktop viewer's empty menu bar stretches
-                        // (both borderless) share this handler, so a plain click there always
-                        // still reaches macOS. Letterbox bars map to no guest point: no replay.
-                        if s.borderless || s.is_seamless {
-                            // Zero-macOS-drag HTCAPTION handler:
-                            // NEVER send LBUTTONDOWN to macOS before DragDetect decides!
-                            // - Drag: macOS receives ZERO pointer events; Windows moves natively!
-                            // - Pure click (< 4px): replay crisp click (down + up) to macOS!
-                            let pt = POINT {
-                                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-                            };
-                            let dragged = unsafe { DragDetect(hwnd, pt).as_bool() };
-                            let still_down = unsafe {
-                                (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
-                            };
-                            if dragged && still_down {
-                                // Borderless WS_POPUP windows need explicit restore when dragging
-                                // from a maximized state (like native Aero drag-to-unmaximize).
-                                if unsafe { IsZoomed(hwnd).as_bool() } {
-                                    let mut cur = POINT::default();
-                                    let _ = unsafe { GetCursorPos(&mut cur) };
-                                    let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
-                                    let mut wr = RECT::default();
-                                    let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
-                                    let rw = (wr.right - wr.left).max(320);
-                                    let nx = cur.x - rw / 2;
-                                    let ny = (cur.y - 18).max(0);
-                                    let _ = unsafe {
-                                        SetWindowPos(
-                                            hwnd,
-                                            None,
-                                            nx,
-                                            ny,
-                                            0,
-                                            0,
-                                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                                        )
-                                    };
-                                    let _ = unsafe {
-                                        SendMessageW(
-                                            hwnd,
-                                            WM_SYSCOMMAND,
-                                            Some(WPARAM(0xF012)),
-                                            Some(LPARAM(0)),
-                                        )
-                                    };
-                                    return LRESULT(0);
-                                }
-                                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                if ht == HTCAPTION
+                    && let Some(s) = &shared_opt
+                {
+                    // Seamless titlebars and the desktop viewer's empty menu bar stretches
+                    // (both borderless) share this handler, so a plain click there always
+                    // still reaches macOS. Letterbox bars map to no guest point: no replay.
+                    if s.borderless || s.is_seamless {
+                        // Zero-macOS-drag HTCAPTION handler:
+                        // NEVER send LBUTTONDOWN to macOS before DragDetect decides!
+                        // - Drag: macOS receives ZERO pointer events; Windows moves natively!
+                        // - Pure click (< 4px): replay crisp click (down + up) to macOS!
+                        let pt = POINT {
+                            x: (lparam.0 & 0xFFFF) as i16 as i32,
+                            y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                        };
+                        let dragged = unsafe { DragDetect(hwnd, pt).as_bool() };
+                        let still_down =
+                            unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+                        if dragged && still_down {
+                            // Borderless WS_POPUP windows need explicit restore when dragging
+                            // from a maximized state (like native Aero drag-to-unmaximize).
+                            if unsafe { IsZoomed(hwnd).as_bool() } {
+                                let mut cur = POINT::default();
+                                let _ = unsafe { GetCursorPos(&mut cur) };
+                                let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+                                let mut wr = RECT::default();
+                                let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+                                let rw = (wr.right - wr.left).max(320);
+                                let nx = cur.x - rw / 2;
+                                let ny = (cur.y - 18).max(0);
+                                let _ = unsafe {
+                                    SetWindowPos(
+                                        hwnd,
+                                        None,
+                                        nx,
+                                        ny,
+                                        0,
+                                        0,
+                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                    )
+                                };
+                                let _ = unsafe {
+                                    SendMessageW(
+                                        hwnd,
+                                        WM_SYSCOMMAND,
+                                        Some(WPARAM(0xF012)),
+                                        Some(LPARAM(0)),
+                                    )
+                                };
+                                return LRESULT(0);
                             }
-                            let mut cpt = pt;
-                            let _ = unsafe { ScreenToClient(hwnd, &mut cpt) };
-                            if let Some((gx, gy, _, _)) =
-                                s.map_client_point(hwnd, cpt.x, cpt.y, true)
-                            {
-                                s.send_ptr(1, gx, gy);
-                                s.send_ptr(0, gx, gy);
-                            }
-                            return LRESULT(0);
+                            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
                         }
+                        let mut cpt = pt;
+                        let _ = unsafe { ScreenToClient(hwnd, &mut cpt) };
+                        if let Some((gx, gy, _, _)) = s.map_client_point(hwnd, cpt.x, cpt.y, true) {
+                            s.send_ptr(1, gx, gy);
+                            s.send_ptr(0, gx, gy);
+                        }
+                        return LRESULT(0);
                     }
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2425,11 +2417,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 let _ = unsafe { GetClientRect(hwnd, &mut cr) };
                 let cw = (cr.right - cr.left).max(1);
                 let ch = (cr.bottom - cr.top).max(1);
-                if let Some(s) = &shared_opt {
-                    if let Ok(mut g) = s.fb.lock() {
-                        g.in_size_move = true;
-                        g.pre_move_size = (cw, ch);
-                    }
+                if let Some(s) = &shared_opt
+                    && let Ok(mut g) = s.fb.lock()
+                {
+                    g.in_size_move = true;
+                    g.pre_move_size = (cw, ch);
                 }
                 let _ = unsafe { SetTimer(Some(hwnd), 1, 16, None) };
                 LRESULT(0)
@@ -2453,31 +2445,36 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
                             if let Ok(mut g) = s.fb.lock() {
                                 g.anchor_right = is_left;
-                                if g.sizing_edge == 0 {
-                                    if let Some(c) = g.crop {
-                                        let mut wr = RECT::default();
-                                        let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
-                                        let cur_w = (wr.right - wr.left).max(1);
-                                        let cur_h = (wr.bottom - wr.top).max(1);
-                                        g.sizing_edge = edge;
-                                        g.resize_start_crop = Some(c);
-                                        g.resize_start_win = (cur_w, cur_h);
-                                        let gx = if is_left {
-                                            c.x as i32 + if is_bottom { 2 } else { 0 }
-                                        } else if is_right {
-                                            (c.x + c.w).saturating_sub(if is_bottom { 2 } else { 1 }) as i32
+                                if g.sizing_edge == 0
+                                    && let Some(c) = g.crop
+                                {
+                                    let mut wr = RECT::default();
+                                    let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+                                    let cur_w = (wr.right - wr.left).max(1);
+                                    let cur_h = (wr.bottom - wr.top).max(1);
+                                    g.sizing_edge = edge;
+                                    g.resize_start_crop = Some(c);
+                                    g.resize_start_win = (cur_w, cur_h);
+                                    let gx = if is_left {
+                                        c.x as i32 + if is_bottom { 2 } else { 0 }
+                                    } else if is_right {
+                                        (c.x + c.w).saturating_sub(if is_bottom { 2 } else { 1 })
+                                            as i32
+                                    } else {
+                                        (c.x + c.w / 2) as i32
+                                    };
+                                    let gy = if is_bottom {
+                                        (c.y + c.h).saturating_sub(if is_left || is_right {
+                                            2
                                         } else {
-                                            (c.x + c.w / 2) as i32
-                                        };
-                                        let gy = if is_bottom {
-                                            (c.y + c.h).saturating_sub(if is_left || is_right { 2 } else { 1 }) as i32
-                                        } else {
-                                            (c.y + c.h / 2) as i32
-                                        };
-                                        let gxu = gx.clamp(0, g.width as i32 - 1) as u16;
-                                        let gyu = gy.clamp(25, g.height as i32 - 1) as u16;
-                                        phase0_grab = Some((gxu, gyu));
-                                    }
+                                            1
+                                        }) as i32
+                                    } else {
+                                        (c.y + c.h / 2) as i32
+                                    };
+                                    let gxu = gx.clamp(0, g.width as i32 - 1) as u16;
+                                    let gyu = gy.clamp(25, g.height as i32 - 1) as u16;
+                                    phase0_grab = Some((gxu, gyu));
                                 }
                                 if let Some(sc) = g.resize_start_crop {
                                     let dw = new_w - g.resize_start_win.0;
@@ -2541,10 +2538,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         }
                     }
                 }
-                if let Ok(guard) = MODAL_PAINT_FN.try_lock() {
-                    if let Some(paint) = guard.as_ref() {
-                        paint(hwnd, true);
-                    }
+                if let Ok(guard) = MODAL_PAINT_FN.try_lock()
+                    && let Some(paint) = guard.as_ref()
+                {
+                    paint(hwnd, true);
                 }
                 LRESULT(1)
             }
@@ -2599,20 +2596,20 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             PROG_RESIZE_W.store(nw, Ordering::SeqCst);
                             PROG_RESIZE_H.store(nh, Ordering::SeqCst);
                         }
-                        if let Ok(guard) = MODAL_PAINT_FN.try_lock() {
-                            if let Some(paint) = guard.as_ref() {
-                                paint(hwnd, true);
-                            }
+                        if let Ok(guard) = MODAL_PAINT_FN.try_lock()
+                            && let Some(paint) = guard.as_ref()
+                        {
+                            paint(hwnd, true);
                         }
                     }
                 }
                 LRESULT(0)
             }
             WM_TIMER => {
-                if let Ok(guard) = MODAL_PAINT_FN.try_lock() {
-                    if let Some(paint) = guard.as_ref() {
-                        paint(hwnd, false);
-                    }
+                if let Ok(guard) = MODAL_PAINT_FN.try_lock()
+                    && let Some(paint) = guard.as_ref()
+                {
+                    paint(hwnd, false);
                 }
                 LRESULT(0)
             }
@@ -2936,22 +2933,21 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 if want_focus {
                     FOCUS_PENDING.store(false, Ordering::SeqCst);
                 }
-                if let Some((rw, rh)) = latest_resize {
-                    if !is_child_viewer {
-                        if let Ok(Some(win)) = ag.resize_window(&app_name, rw, rh) {
-                            let mut g = fb_act.lock().unwrap_or_else(|e| e.into_inner());
-                            let fw = g.width;
-                            let fh = g.height;
-                            g.crop = Some(CropRect {
-                                x: (win.x.max(0) as u32).min(fw.saturating_sub(1)),
-                                y: (win.y.max(0) as u32).min(fh.saturating_sub(1)),
-                                w: win.w.max(120).min(fw),
-                                h: win.h.max(80).min(fh),
-                            });
-                            g.dirty = true;
-                            let _ = frame_tx_act.send(false);
-                        }
-                    }
+                if let Some((rw, rh)) = latest_resize
+                    && !is_child_viewer
+                    && let Ok(Some(win)) = ag.resize_window(&app_name, rw, rh)
+                {
+                    let mut g = fb_act.lock().unwrap_or_else(|e| e.into_inner());
+                    let fw = g.width;
+                    let fh = g.height;
+                    g.crop = Some(CropRect {
+                        x: (win.x.max(0) as u32).min(fw.saturating_sub(1)),
+                        y: (win.y.max(0) as u32).min(fh.saturating_sub(1)),
+                        w: win.w.max(120).min(fw),
+                        h: win.h.max(80).min(fh),
+                    });
+                    g.dirty = true;
+                    let _ = frame_tx_act.send(false);
                 }
             }
         });
@@ -2961,85 +2957,82 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     let clip_sync: Arc<Mutex<(u32, i64, String)>> = Arc::new(Mutex::new((0, -1, String::new())));
 
     // Background two-way Windows <-> macOS clipboard sync (text every 350ms + exported files every 3s)
-    if !is_child_viewer {
-        if let Some(ag_exp) = agent.clone() {
-            let fb_exp = Arc::clone(&fb);
-            let clip_bg = Arc::clone(&clip_sync);
-            std::thread::spawn(move || {
-                // Initial handshake: seed macOS clipboard if Windows has text, otherwise record baseline
-                let init_win_seq = windows_clipboard_seq();
-                if let Some(wtxt) = read_windows_clipboard_text() {
-                    if !wtxt.is_empty() {
-                        if let Ok(mc) = ag_exp.set_clipboard_text(&wtxt) {
-                            if let Ok(mut st) = clip_bg.lock() {
-                                *st = (init_win_seq, mc, wtxt);
-                            }
-                        }
-                    }
-                } else if let Ok((mc, mtxt)) = ag_exp.get_clipboard_text() {
-                    if let Ok(mut st) = clip_bg.lock() {
-                        *st = (init_win_seq, mc, mtxt);
-                    }
+    if !is_child_viewer && let Some(ag_exp) = agent.clone() {
+        let fb_exp = Arc::clone(&fb);
+        let clip_bg = Arc::clone(&clip_sync);
+        std::thread::spawn(move || {
+            // Initial handshake: seed macOS clipboard if Windows has text, otherwise record baseline
+            let init_win_seq = windows_clipboard_seq();
+            if let Some(wtxt) = read_windows_clipboard_text() {
+                if !wtxt.is_empty()
+                    && let Ok(mc) = ag_exp.set_clipboard_text(&wtxt)
+                    && let Ok(mut st) = clip_bg.lock()
+                {
+                    *st = (init_win_seq, mc, wtxt);
                 }
+            } else if let Ok((mc, mtxt)) = ag_exp.get_clipboard_text()
+                && let Ok(mut st) = clip_bg.lock()
+            {
+                *st = (init_win_seq, mc, mtxt);
+            }
 
-                let mut last_file_poll = Instant::now() - Duration::from_secs(5);
-                while !fb_exp.lock().unwrap_or_else(|e| e.into_inner()).closed {
-                    std::thread::sleep(Duration::from_millis(350));
+            let mut last_file_poll = Instant::now() - Duration::from_secs(5);
+            while !fb_exp.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                std::thread::sleep(Duration::from_millis(350));
 
-                    // 1. Windows -> macOS text change detection (lock-free sequence check)
-                    let cur_win_seq = windows_clipboard_seq();
-                    let (prev_win_seq, prev_mac_cnt, prev_txt) = clip_bg
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or((0, -1, String::new()));
+                // 1. Windows -> macOS text change detection (lock-free sequence check)
+                let cur_win_seq = windows_clipboard_seq();
+                let (prev_win_seq, prev_mac_cnt, prev_txt) = clip_bg
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or((0, -1, String::new()));
 
-                    if cur_win_seq != prev_win_seq {
-                        if let Some(wtxt) = read_windows_clipboard_text() {
-                            if !wtxt.is_empty() && wtxt != prev_txt {
-                                if let Ok(new_mc) = ag_exp.set_clipboard_text(&wtxt) {
-                                    if let Ok(mut st) = clip_bg.lock() {
-                                        *st = (cur_win_seq, new_mc, wtxt);
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
+                if cur_win_seq != prev_win_seq {
+                    if let Some(wtxt) = read_windows_clipboard_text()
+                        && !wtxt.is_empty()
+                        && wtxt != prev_txt
+                        && let Ok(new_mc) = ag_exp.set_clipboard_text(&wtxt)
+                    {
                         if let Ok(mut st) = clip_bg.lock() {
-                            st.0 = cur_win_seq;
+                            *st = (cur_win_seq, new_mc, wtxt);
                         }
+                        continue;
                     }
+                    if let Ok(mut st) = clip_bg.lock() {
+                        st.0 = cur_win_seq;
+                    }
+                }
 
-                    // 2. macOS -> Windows text change detection
-                    if let Ok((mc, mtxt)) = ag_exp.get_clipboard_text() {
-                        if mc != prev_mac_cnt {
-                            if !mtxt.is_empty() && mtxt != prev_txt {
-                                if write_windows_clipboard_text(&mtxt) {
-                                    let new_seq = windows_clipboard_seq();
-                                    if let Ok(mut st) = clip_bg.lock() {
-                                        *st = (new_seq, mc, mtxt);
-                                    }
-                                }
-                            } else if let Ok(mut st) = clip_bg.lock() {
-                                st.1 = mc;
+                // 2. macOS -> Windows text change detection
+                if let Ok((mc, mtxt)) = ag_exp.get_clipboard_text()
+                    && mc != prev_mac_cnt
+                {
+                    if !mtxt.is_empty() && mtxt != prev_txt {
+                        if write_windows_clipboard_text(&mtxt) {
+                            let new_seq = windows_clipboard_seq();
+                            if let Ok(mut st) = clip_bg.lock() {
+                                *st = (new_seq, mc, mtxt);
                             }
                         }
+                    } else if let Ok(mut st) = clip_bg.lock() {
+                        st.1 = mc;
                     }
+                }
 
-                    // 3. macOS -> Windows exported file clipboard (every 3s)
-                    if last_file_poll.elapsed() >= Duration::from_secs(3) {
-                        last_file_poll = Instant::now();
-                        if let Ok(files) = ag_exp.get_clipboard_files() {
-                            if !files.is_empty() {
-                                stage_macos_files_to_windows_clipboard(&files);
-                                if let Ok(mut st) = clip_bg.lock() {
-                                    st.0 = windows_clipboard_seq();
-                                }
-                            }
+                // 3. macOS -> Windows exported file clipboard (every 3s)
+                if last_file_poll.elapsed() >= Duration::from_secs(3) {
+                    last_file_poll = Instant::now();
+                    if let Ok(files) = ag_exp.get_clipboard_files()
+                        && !files.is_empty()
+                    {
+                        stage_macos_files_to_windows_clipboard(&files);
+                        if let Ok(mut st) = clip_bg.lock() {
+                            st.0 = windows_clipboard_seq();
                         }
                     }
                 }
-            });
-        }
+            }
+        });
     }
 
     // Floating Hover macOS Menu Bar Strip & Non-Activating Dropdown Popup Overlay Manager
@@ -3333,20 +3326,19 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             // ALL other double-clicks (Finder folders, drives, files, text) MUST
                             // forward straight to macOS as LBUTTONDOWN so double-clicking works on
                             // the very first try!
-                            if msg.message == WM_LBUTTONDBLCLK && is_seamless {
-                                if let Some((_, _, rx, ry)) =
+                            if msg.message == WM_LBUTTONDBLCLK
+                                && is_seamless
+                                && let Some((_, _, rx, ry)) =
                                     shared.map_client_point(hwnd, cx, cy, false)
-                                {
-                                    if shared.hit_caption(rx, ry) == HTCAPTION as i32 {
-                                        let cmd = if IsZoomed(hwnd).as_bool() {
-                                            SW_RESTORE
-                                        } else {
-                                            SW_MAXIMIZE
-                                        };
-                                        let _ = ShowWindow(hwnd, cmd);
-                                        continue;
-                                    }
-                                }
+                                && shared.hit_caption(rx, ry) == HTCAPTION as i32
+                            {
+                                let cmd = if IsZoomed(hwnd).as_bool() {
+                                    SW_RESTORE
+                                } else {
+                                    SW_MAXIMIZE
+                                };
+                                let _ = ShowWindow(hwnd, cmd);
+                                continue;
                             }
 
                             let is_button_down = matches!(
@@ -3387,101 +3379,96 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             // Layer 2: Ironclad Top-Bar Deferred-Click Shield (0 <= ry < 56) for
                             // ALL seamless HTCLIENT pixels (URL bar border, icons, margins, etc.).
                             // Guarantees macOS NEVER receives a titlebar drag from ANY pixel!
-                            if is_seamless {
-                                if let Some((gx, gy, rx, ry)) =
+                            if is_seamless
+                                && let Some((gx, gy, rx, ry)) =
                                     shared.map_client_point(hwnd, cx, cy, true)
-                                {
-                                    let crop_w = fb
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .crop
-                                        .map(|c| c.w as i32)
-                                        .unwrap_or(1200);
-                                    let in_url_text = (17..=36).contains(&ry)
-                                        && rx > (crop_w * 25 / 100)
-                                        && rx < (crop_w * 75 / 100);
+                            {
+                                let crop_w = fb
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .crop
+                                    .map(|c| c.w as i32)
+                                    .unwrap_or(1200);
+                                let in_url_text = (17..=36).contains(&ry)
+                                    && rx > (crop_w * 25 / 100)
+                                    && rx < (crop_w * 75 / 100);
 
-                                    if msg.message == WM_LBUTTONDOWN {
-                                        if ry < 56 {
-                                            let _ = SetCapture(hwnd);
-                                            pending_topbar_press =
-                                                Some((cx, cy, gx, gy, in_url_text));
+                                if msg.message == WM_LBUTTONDOWN {
+                                    if ry < 56 {
+                                        let _ = SetCapture(hwnd);
+                                        pending_topbar_press = Some((cx, cy, gx, gy, in_url_text));
+                                        continue;
+                                    } else {
+                                        pending_topbar_press = None;
+                                        url_bar_focused_at = None;
+                                    }
+                                } else if msg.message == WM_MOUSEMOVE {
+                                    if (msg.wParam.0 & 0x0001) == 0
+                                        && pending_topbar_press.is_some()
+                                    {
+                                        pending_topbar_press = None;
+                                        let _ = ReleaseCapture();
+                                    }
+                                    if let Some((sx, sy, sgx, sgy, started_in_url)) =
+                                        pending_topbar_press
+                                    {
+                                        let dx = (cx - sx).abs();
+                                        let dy = (cy - sy).abs();
+                                        let url_was_focused = url_bar_focused_at
+                                            .map(|t| t.elapsed() < Duration::from_secs(30))
+                                            .unwrap_or(false);
+                                        if started_in_url && url_was_focused && dx >= 5 && dy <= 4 {
+                                            // Pure horizontal text highlight inside focused URL bar
+                                            pending_topbar_press = None;
+                                            btn_mask |= 1;
+                                            shared.send_ptr(btn_mask, sgx, sgy);
+                                            shared.send_ptr(btn_mask, gx, gy);
+                                            continue;
+                                        } else if dx >= 4 || dy >= 4 {
+                                            // Window drag: macOS NEVER received LBUTTONDOWN ->
+                                            // start native Windows move (SC_MOVE | HTCAPTION = 0xF012)
+                                            pending_topbar_press = None;
+                                            let _ = ReleaseCapture();
+                                            if IsZoomed(hwnd).as_bool() {
+                                                let mut cur = POINT::default();
+                                                let _ = GetCursorPos(&mut cur);
+                                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                                let mut wr = RECT::default();
+                                                let _ = GetWindowRect(hwnd, &mut wr);
+                                                let rw = (wr.right - wr.left).max(320);
+                                                let _ = SetWindowPos(
+                                                    hwnd,
+                                                    None,
+                                                    cur.x - rw / 2,
+                                                    (cur.y - 18).max(0),
+                                                    0,
+                                                    0,
+                                                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                                );
+                                            }
+                                            let _ = SendMessageW(
+                                                hwnd,
+                                                WM_SYSCOMMAND,
+                                                Some(WPARAM(0xF012)),
+                                                Some(LPARAM(0)),
+                                            );
                                             continue;
                                         } else {
-                                            pending_topbar_press = None;
-                                            url_bar_focused_at = None;
-                                        }
-                                    } else if msg.message == WM_MOUSEMOVE {
-                                        if (msg.wParam.0 & 0x0001) == 0 && pending_topbar_press.is_some() {
-                                            pending_topbar_press = None;
-                                            let _ = ReleaseCapture();
-                                        }
-                                        if let Some((sx, sy, sgx, sgy, started_in_url)) =
-                                            pending_topbar_press
-                                        {
-                                            let dx = (cx - sx).abs();
-                                            let dy = (cy - sy).abs();
-                                            let url_was_focused = url_bar_focused_at
-                                                .map(|t| t.elapsed() < Duration::from_secs(30))
-                                                .unwrap_or(false);
-                                            if started_in_url
-                                                && url_was_focused
-                                                && dx >= 5
-                                                && dy <= 4
-                                            {
-                                                // Pure horizontal text highlight inside focused URL bar
-                                                pending_topbar_press = None;
-                                                btn_mask |= 1;
-                                                shared.send_ptr(btn_mask, sgx, sgy);
-                                                shared.send_ptr(btn_mask, gx, gy);
-                                                continue;
-                                            } else if dx >= 4 || dy >= 4 {
-                                                // Window drag: macOS NEVER received LBUTTONDOWN ->
-                                                // start native Windows move (SC_MOVE | HTCAPTION = 0xF012)
-                                                pending_topbar_press = None;
-                                                let _ = ReleaseCapture();
-                                                if IsZoomed(hwnd).as_bool() {
-                                                    let mut cur = POINT::default();
-                                                    let _ = GetCursorPos(&mut cur);
-                                                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                                                    let mut wr = RECT::default();
-                                                    let _ = GetWindowRect(hwnd, &mut wr);
-                                                    let rw = (wr.right - wr.left).max(320);
-                                                    let _ = SetWindowPos(
-                                                        hwnd,
-                                                        None,
-                                                        cur.x - rw / 2,
-                                                        (cur.y - 18).max(0),
-                                                        0,
-                                                        0,
-                                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                                                    );
-                                                }
-                                                let _ = SendMessageW(
-                                                    hwnd,
-                                                    WM_SYSCOMMAND,
-                                                    Some(WPARAM(0xF012)),
-                                                    Some(LPARAM(0)),
-                                                );
-                                                continue;
-                                            } else {
-                                                // Still inside 4px click deadzone: hold
-                                                continue;
-                                            }
-                                        }
-                                    } else if msg.message == WM_LBUTTONUP {
-                                        if let Some((_, _, sgx, sgy, was_url)) =
-                                            pending_topbar_press.take()
-                                        {
-                                            let _ = ReleaseCapture();
-                                            if was_url {
-                                                url_bar_focused_at = Some(Instant::now());
-                                            }
-                                            shared.send_ptr(btn_mask | 1, sgx, sgy);
-                                            shared.send_ptr(btn_mask & !1, sgx, sgy);
+                                            // Still inside 4px click deadzone: hold
                                             continue;
                                         }
                                     }
+                                } else if msg.message == WM_LBUTTONUP
+                                    && let Some((_, _, sgx, sgy, was_url)) =
+                                        pending_topbar_press.take()
+                                {
+                                    let _ = ReleaseCapture();
+                                    if was_url {
+                                        url_bar_focused_at = Some(Instant::now());
+                                    }
+                                    shared.send_ptr(btn_mask | 1, sgx, sgy);
+                                    shared.send_ptr(btn_mask & !1, sgx, sgy);
+                                    continue;
                                 }
                             }
 
@@ -3540,17 +3527,17 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 let _ = GetClientRect(hwnd, &mut cr);
                                 let cw = cr.right - cr.left;
                                 let ch = cr.bottom - cr.top;
-                                if cx < -6 || cy < -6 || cx > cw + 6 || cy > ch + 6 {
-                                    if let Some(ag) = agent.clone() {
-                                        drag_out_gen += 1;
-                                        let gesture = drag_out_gen;
-                                        drag_out = DragOut::Pending(gesture);
-                                        let tx = drag_out_tx.clone();
-                                        std::thread::spawn(move || {
-                                            let files = ag.export_drag_files().unwrap_or_default();
-                                            let _ = tx.send((gesture, files));
-                                        });
-                                    }
+                                if (cx < -6 || cy < -6 || cx > cw + 6 || cy > ch + 6)
+                                    && let Some(ag) = agent.clone()
+                                {
+                                    drag_out_gen += 1;
+                                    let gesture = drag_out_gen;
+                                    drag_out = DragOut::Pending(gesture);
+                                    let tx = drag_out_tx.clone();
+                                    std::thread::spawn(move || {
+                                        let files = ag.export_drag_files().unwrap_or_default();
+                                        let _ = tx.send((gesture, files));
+                                    });
                                 }
                             }
 
@@ -3713,21 +3700,21 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                     let lower = (vk as u8).to_ascii_lowercase() as u32;
                                     // Instant pre-paste sync on Ctrl+V so Windows clipboard is ALWAYS
                                     // inside macOS NSPasteboard BEFORE Cmd+V arrives!
-                                    if lower == b'v' as u32 {
-                                        if let Some(ag) = &agent {
-                                            let seq = windows_clipboard_seq();
-                                            if let Some(wtxt) = read_windows_clipboard_text() {
-                                                let need_push = clip_sync
-                                                    .lock()
-                                                    .map(|g| g.0 != seq || g.2 != wtxt)
-                                                    .unwrap_or(true);
-                                                if need_push && !wtxt.is_empty() {
-                                                    if let Ok(new_mc) = ag.set_clipboard_text(&wtxt) {
-                                                        if let Ok(mut st) = clip_sync.lock() {
-                                                            *st = (seq, new_mc, wtxt);
-                                                        }
-                                                    }
-                                                }
+                                    if lower == b'v' as u32
+                                        && let Some(ag) = &agent
+                                    {
+                                        let seq = windows_clipboard_seq();
+                                        if let Some(wtxt) = read_windows_clipboard_text() {
+                                            let need_push = clip_sync
+                                                .lock()
+                                                .map(|g| g.0 != seq || g.2 != wtxt)
+                                                .unwrap_or(true);
+                                            if need_push
+                                                && !wtxt.is_empty()
+                                                && let Ok(new_mc) = ag.set_clipboard_text(&wtxt)
+                                                && let Ok(mut st) = clip_sync.lock()
+                                            {
+                                                *st = (seq, new_mc, wtxt);
                                             }
                                         }
                                     }
@@ -3740,30 +3727,34 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
                                     // Instant post-copy sync on Ctrl+C / Ctrl+X so macOS clipboard
                                     // lands in Windows clipboard within ~90ms!
-                                    if lower == b'c' as u32 || lower == b'x' as u32 {
-                                        if let Some(ag_c) = agent.clone() {
-                                            let clip_c = Arc::clone(&clip_sync);
-                                            std::thread::spawn(move || {
-                                                for delay_ms in [90u64, 180u64] {
-                                                    std::thread::sleep(Duration::from_millis(delay_ms));
-                                                    if let Ok((mc, mtxt)) = ag_c.get_clipboard_text() {
-                                                        let changed = clip_c
-                                                            .lock()
-                                                            .map(|g| g.1 != mc && !mtxt.is_empty() && g.2 != mtxt)
-                                                            .unwrap_or(false);
-                                                        if changed {
-                                                            if write_windows_clipboard_text(&mtxt) {
-                                                                let new_seq = windows_clipboard_seq();
-                                                                if let Ok(mut st) = clip_c.lock() {
-                                                                    *st = (new_seq, mc, mtxt);
-                                                                }
+                                    if (lower == b'c' as u32 || lower == b'x' as u32)
+                                        && let Some(ag_c) = agent.clone()
+                                    {
+                                        let clip_c = Arc::clone(&clip_sync);
+                                        std::thread::spawn(move || {
+                                            for delay_ms in [90u64, 180u64] {
+                                                std::thread::sleep(Duration::from_millis(delay_ms));
+                                                if let Ok((mc, mtxt)) = ag_c.get_clipboard_text() {
+                                                    let changed = clip_c
+                                                        .lock()
+                                                        .map(|g| {
+                                                            g.1 != mc
+                                                                && !mtxt.is_empty()
+                                                                && g.2 != mtxt
+                                                        })
+                                                        .unwrap_or(false);
+                                                    if changed {
+                                                        if write_windows_clipboard_text(&mtxt) {
+                                                            let new_seq = windows_clipboard_seq();
+                                                            if let Ok(mut st) = clip_c.lock() {
+                                                                *st = (new_seq, mc, mtxt);
                                                             }
-                                                            break;
                                                         }
+                                                        break;
                                                     }
                                                 }
-                                            });
-                                        }
+                                            }
+                                        });
                                     }
                                 }
                                 continue 'pump;
@@ -3789,19 +3780,18 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             let unit = msg.wParam.0 as u32;
                             let ctrl_down =
                                 (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                            if syschar_should_type(unit, altgr_active, ctrl_down) {
-                                if let Some(ks) = feed_utf16_unit(&mut pending_high_surrogate, unit)
+                            if syschar_should_type(unit, altgr_active, ctrl_down)
+                                && let Some(ks) = feed_utf16_unit(&mut pending_high_surrogate, unit)
                                     .and_then(unicode_to_keysym)
-                                {
-                                    let _ = input_tx.send(InputEv::Key {
-                                        down: true,
-                                        keysym: ks,
-                                    });
-                                    let _ = input_tx.send(InputEv::Key {
-                                        down: false,
-                                        keysym: ks,
-                                    });
-                                }
+                            {
+                                let _ = input_tx.send(InputEv::Key {
+                                    down: true,
+                                    keysym: ks,
+                                });
+                                let _ = input_tx.send(InputEv::Key {
+                                    down: false,
+                                    keysym: ks,
+                                });
                             }
                             continue 'pump;
                         }
@@ -3905,13 +3895,13 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
             // Hide floating menu bar immediately while the user is moving or resizing the window
             if dragging_win {
-                if let Some(ov) = menubar_ov.as_mut() {
-                    if ov.visible {
-                        unsafe {
-                            let _ = ShowWindow(ov.hwnd, SW_HIDE);
-                        }
-                        ov.visible = false;
+                if let Some(ov) = menubar_ov.as_mut()
+                    && ov.visible
+                {
+                    unsafe {
+                        let _ = ShowWindow(ov.hwnd, SW_HIDE);
                     }
+                    ov.visible = false;
                 }
                 menubar_hover_until = None;
                 continue;
@@ -3994,15 +3984,15 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 && menubar_hover_until.map(|u| now <= u).unwrap_or(false);
 
             if want_bar {
-                if menubar_ov.is_none() {
-                    if let Some(h) = create_overlay_hwnd(strip_left, strip_top, bar_w, bar_h) {
-                        menubar_ov = Some(OverlayWin {
-                            hwnd: h,
-                            surf: None,
-                            rect: (strip_left, strip_top, bar_w, bar_h),
-                            visible: false,
-                        });
-                    }
+                if menubar_ov.is_none()
+                    && let Some(h) = create_overlay_hwnd(strip_left, strip_top, bar_w, bar_h)
+                {
+                    menubar_ov = Some(OverlayWin {
+                        hwnd: h,
+                        surf: None,
+                        rect: (strip_left, strip_top, bar_w, bar_h),
+                        visible: false,
+                    });
                 }
                 if let Some(ov) = menubar_ov.as_mut() {
                     let target_rect = (strip_left, strip_top, bar_w, bar_h);
@@ -4042,13 +4032,13 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         );
                     }
                 }
-            } else if let Some(ov) = menubar_ov.as_mut() {
-                if ov.visible {
-                    unsafe {
-                        let _ = ShowWindow(ov.hwnd, SW_HIDE);
-                    }
-                    ov.visible = false;
+            } else if let Some(ov) = menubar_ov.as_mut()
+                && ov.visible
+            {
+                unsafe {
+                    let _ = ShowWindow(ov.hwnd, SW_HIDE);
                 }
+                ov.visible = false;
             }
 
             // Reconcile non-activating dropdown / context menu popups (layer >= 20)
@@ -4170,12 +4160,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     *ACTIVE_VIEWER.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
     // Terminate spawned child viewer windows IMMEDIATELY before closing macOS windows
-    if !is_child_viewer {
-        if let Ok(mut procs) = child_procs.lock() {
-            for mut p in procs.drain(..) {
-                let _ = p.kill();
-                let _ = p.wait();
-            }
+    if !is_child_viewer && let Ok(mut procs) = child_procs.lock() {
+        for mut p in procs.drain(..) {
+            let _ = p.kill();
+            let _ = p.wait();
         }
     }
 

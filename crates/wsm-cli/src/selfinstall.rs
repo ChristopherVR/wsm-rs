@@ -209,15 +209,15 @@ fn remove_from_user_path(_dir: &Path) -> Result<()> {
 
 // ---------------------------------------------------------------- QEMU and runtime checks
 
+/// QEMU from the official installer (winget, Chocolatey), Scoop, MSYS2 or PATH.
 fn find_qemu_windows() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(pf) = std::env::var_os("ProgramFiles") {
-        candidates.push(PathBuf::from(pf).join("qemu").join("qemu-system-x86_64.exe"));
-    }
+    let mut dirs = wsm_core::config::windows_qemu_dirs(|k| std::env::var_os(k));
     if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|d| d.join("qemu-system-x86_64.exe")));
+        dirs.extend(std::env::split_paths(&path));
     }
-    candidates.into_iter().find(|c| c.is_file())
+    dirs.into_iter()
+        .map(|d| d.join("qemu-system-x86_64.exe"))
+        .find(|c| c.is_file())
 }
 
 fn ensure_qemu_windows(no_qemu: bool) {

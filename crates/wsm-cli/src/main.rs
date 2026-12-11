@@ -1747,7 +1747,21 @@ fn qemu_img_path() -> PathBuf {
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("runtime").join("qemu").join("qemu-img.exe")))
             .filter(|p| p.is_file());
-        bundled.unwrap_or_else(|| PathBuf::from(r"C:\Program Files\qemu\qemu-img.exe"))
+        // Next to wsm, then the QEMU install folders (official installer, Scoop, MSYS2), then
+        // PATH; the official installer's folder is the fallback the error message names.
+        let path_dirs = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let dirs = wsm_core::config::windows_qemu_dirs(|k| std::env::var_os(k));
+        let fallback = dirs[0].join("qemu-img.exe");
+        bundled
+            .or_else(|| {
+                dirs.iter()
+                    .chain(path_dirs.iter())
+                    .map(|d| d.join("qemu-img.exe"))
+                    .find(|p| p.is_file())
+            })
+            .unwrap_or(fallback)
     } else {
         PathBuf::from("qemu-img")
     }

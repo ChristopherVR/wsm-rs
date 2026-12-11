@@ -469,17 +469,47 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Folders a Windows QEMU install keeps `qemu-system-x86_64.exe` and `qemu-img.exe` in,
+/// most likely first: the official QEMU for Windows installer (also what winget and the
+/// Chocolatey `qemu` package run), Scoop's `qemu` app (per user and global), then MSYS2.
+/// `env` reads an environment variable, so tests can pass a fake environment.
+pub fn windows_qemu_dirs(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let program_files = env("ProgramFiles").map(PathBuf::from);
+    dirs.push(
+        program_files
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+            .join("qemu"),
+    );
+    let scoop_app = |root: PathBuf| root.join("apps").join("qemu").join("current");
+    if let Some(root) = env("SCOOP") {
+        dirs.push(scoop_app(PathBuf::from(root)));
+    }
+    if let Some(home) = env("USERPROFILE") {
+        dirs.push(scoop_app(PathBuf::from(home).join("scoop")));
+    }
+    if let Some(root) = env("SCOOP_GLOBAL") {
+        dirs.push(scoop_app(PathBuf::from(root)));
+    }
+    if let Some(data) = env("ProgramData") {
+        dirs.push(scoop_app(PathBuf::from(data).join("scoop")));
+    }
+    dirs.push(PathBuf::from(r"C:\msys64\ucrt64\bin"));
+    dirs.push(PathBuf::from(r"C:\msys64\mingw64\bin"));
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
+    dirs
+}
+
 /// UEFI firmware installed with QEMU, as (code, variable-store template).
 /// Windows: the firmware that ships with the official QEMU for Windows build
-/// (`<QEMU dir>\share\edk2-x86_64-code.fd` and `edk2-i386-vars.fd`).
+/// (`<QEMU dir>\share\edk2-x86_64-code.fd` and `edk2-i386-vars.fd`; Scoop's `qemu` app has
+/// the same layout).
 /// Linux: Debian/Ubuntu `ovmf`, Fedora `edk2-ovmf` and Arch `edk2-ovmf` paths, newest layouts
 /// first. Code and variable store must come from the same pair (4 MB and 2 MB layouts differ).
 pub fn system_ovmf() -> Option<(PathBuf, PathBuf)> {
     if cfg!(target_os = "windows") {
-        let mut qemu_dirs: Vec<PathBuf> = Vec::new();
-        if let Some(pf) = std::env::var_os("ProgramFiles") {
-            qemu_dirs.push(PathBuf::from(pf).join("qemu"));
-        }
+        let mut qemu_dirs = windows_qemu_dirs(|k| std::env::var_os(k));
         if let Some(path) = std::env::var_os("PATH") {
             qemu_dirs.extend(
                 std::env::split_paths(&path).filter(|d| d.join("qemu-system-x86_64.exe").is_file()),
@@ -857,5 +887,34 @@ mod interop_default_tests {
         assert!(!set.guest.sync_time_zone);
         let empty: GuestConfig = toml::from_str("").unwrap();
         assert!(empty.sync_time_zone);
+    }
+
+    #[test]
+    fn windows_qemu_dirs_cover_installer_scoop_and_chocolatey() {
+        let env = |k: &str| -> Option<std::ffi::OsString> {
+            match k {
+                "ProgramFiles" => Some(r"D:\PF".into()),
+                "USERPROFILE" => Some(r"C:\Users\me".into()),
+                "SCOOP" => Some(r"E:\scoop".into()),
+                "ProgramData" => Some(r"C:\ProgramData".into()),
+                _ => None,
+            }
+        };
+        let dirs = windows_qemu_dirs(env);
+        // Built with join so the test also holds where `\` is not a separator.
+        let scoop = |root: PathBuf| root.join("apps").join("qemu").join("current");
+        let want = |p: PathBuf| assert!(dirs.contains(&p), "{p:?} missing from {dirs:?}");
+        // Official installer, which the winget and Chocolatey `qemu` packages run.
+        assert_eq!(dirs[0], PathBuf::from(r"D:\PF").join("qemu"));
+        // Scoop: custom root, default per-user root, default global root.
+        want(scoop(PathBuf::from(r"E:\scoop")));
+        want(scoop(PathBuf::from(r"C:\Users\me").join("scoop")));
+        want(scoop(PathBuf::from(r"C:\ProgramData").join("scoop")));
+
+        // With no environment at all the default install folder is still searched.
+        let bare = windows_qemu_dirs(|_| None);
+        assert_eq!(bare[0], PathBuf::from(r"C:\Program Files").join("qemu"));
+        let unique: std::collections::HashSet<_> = bare.iter().collect();
+        assert_eq!(unique.len(), bare.len());
     }
 }

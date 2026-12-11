@@ -12,6 +12,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # `wsm` embeds the in-guest agent sources (orchard-agent.swift, install-agent.sh, wsmhost.py)
 COPY scripts ./scripts
+# `wsm-hypervisor` embeds the Linux USB udev rule (packaging/linux/99-orchard-usb.rules)
+COPY packaging ./packaging
 
 RUN cargo build --locked --bin wsm --bin wsmd --release
 
