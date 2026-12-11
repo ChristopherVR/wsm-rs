@@ -9,6 +9,10 @@ Orchard shows macOS apps as ordinary windows on your Windows or Linux desktop. Y
 
 [![Start Menu shortcuts and macOS app windows](media/start-menu-shortcuts.gif)](media/start-menu-shortcuts.mp4)
 
+Several apps at once: VS Code for macOS on a folder from drive D:, a SwiftUI app built in macOS, Safari showing a page from a Windows dev server, and Calculator, each as its own Windows window.
+
+[![VS Code, a SwiftUI app, Safari and Calculator as Windows windows](media/showcase-apps.gif)](media/showcase-apps.mp4)
+
 ## Before you start
 
 - macOS must be set up and `orchard-agent` installed (see [Install Orchard](install/install.md)). The agent reports where each macOS window is, so seamless windows need it.

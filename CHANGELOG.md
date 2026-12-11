@@ -13,6 +13,7 @@ into its GitHub release notes.
 - Port preflight: before `wsmd` or the VM starts, `wsm` checks every port the instance uses (control, agent, QMP, VNC, WebDriver, host bridge), including the ranges Windows reserves for Hyper-V, WSL 2 and WinNAT. A taken port moves to a free one 100 (or a multiple) higher; `wsm` prints the move and saves it in the instance's `wsm.toml`.
 - `wsm install-os` preflight before anything is downloaded: free space on the disk image's drive (disk size plus the recovery image), memory (RAM and committable memory), hypervisor (WHPX, WSL 2 KVM, or `/dev/kvm` with permission), and `qemu-img`, each with a fix. `--force` continues anyway.
 - `wsm view --desktop` shows the whole macOS desktop, Dock and desktop icons included, and hides them again when the window closes.
+- Showcase demo (`docs/media/showcase-apps`): VS Code for macOS, a SwiftUI app, Safari and Calculator side by side as Windows windows, in the README and the GUI apps page.
 
 ### Changed
 - `wsm stop --force` pauses macOS and lets QEMU quit (closing the disk image cleanly), and kills QEMU only when it has not exited after 30 seconds.

@@ -60,6 +60,12 @@ Inspired by WSL/WSLg and [mxhm11cr/WSM](https://github.com/mxhm11cr/WSM), **Orch
 
 Recorded on Windows 11 with the macOS 15 VM running under WHPX. The previews play at 1.5x speed; click one for the full-length video.
 
+### Several macOS apps side by side, VS Code included
+
+VS Code for macOS on a folder from drive D:, a SwiftUI app built with the macOS compiler, Safari reloading a page from a dev server on Windows, and Calculator, each in its own Windows window.
+
+[![VS Code, a SwiftUI app, Safari and Calculator as Windows windows](docs/media/showcase-apps.gif)](docs/media/showcase-apps.mp4)
+
 ### macOS apps in the Start Menu, as their own Windows windows
 
 `wsm apps --sync-shortcuts` adds every macOS app to the Start Menu with its real icon. Opening one shows just that app as a normal Windows window (no macOS desktop around it) that moves, stacks and Alt+Tabs like any other; `wsm run` does the same from the command line.
