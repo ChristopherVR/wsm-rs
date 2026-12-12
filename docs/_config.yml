@@ -5,6 +5,7 @@ plugins:
   - jekyll-remote-theme
   - jekyll-relative-links
   - jekyll-seo-tag
+  - jekyll-octicons
 relative_links:
   enabled: true
   collections: false
@@ -27,7 +28,7 @@ gh_edit_view_mode: edit
 footer_content: >-
   Orchard is an independent open source project. It is not affiliated with, endorsed by or
   sponsored by Apple Inc. or Microsoft Corporation. macOS, Safari, Xcode and Finder are
-  trademarks of Apple Inc.; Windows and WSL are trademarks of Microsoft Corporation.
+  trademarks of Apple Inc. Windows and WSL are trademarks of Microsoft Corporation.
 callouts:
   note:
     title: Note

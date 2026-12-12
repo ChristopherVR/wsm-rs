@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#100d2b">
+  <title>Orchard | macOS subsystem for Windows and Linux</title>
+  {% seo title=false %}
+  <link rel="icon" href="{{ '/assets/apple.svg' | relative_url }}">
+  <link rel="stylesheet" href="{{ '/assets/home.css' | relative_url }}">
+  <script defer src="{{ '/assets/home.js' | relative_url }}"></script>
+</head>
+<body>
+  <a class="skip" href="#where-to-start">Skip to documentation</a>
+  <header class="hero">
+    <div class="sky" aria-hidden="true"></div>
+    <nav aria-label="Main">
+      <a class="brand" href="{{ '/' | relative_url }}"><img src="{{ '/assets/apple.svg' | relative_url }}" width="36" height="36" alt="">Orchard</a>
+      <button class="menu" aria-label="Menu" aria-expanded="false" aria-controls="navigation" hidden>
+        <svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg>
+      </button>
+      <div class="links" id="navigation">
+        <a href="{{ '/about/' | relative_url }}">Documentation</a>
+        <a href="#demos">Demos</a>
+        <a href="{{ '/release-notes/' | relative_url }}">Releases</a>
+      </div>
+      <a class="github" href="{{ site.gh_edit_repository }}" aria-label="Orchard on GitHub">
+        {% octicon mark-github height:21 %}
+        <span>GitHub</span>
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M2 12 12 2H3m9 0v9"/></svg>
+      </a>
+    </nav>
+    <div class="intro">
+      <h1><img src="{{ '/assets/orchard-title.svg' | relative_url }}" width="760" height="180" alt="Orchard"></h1>
+      <p>Run macOS apps on Windows and Linux.</p>
+      <div class="actions">
+        <a class="pixel-button install" href="{{ '/install/install/' | relative_url }}">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M9 1h2v8h2V7h2V5h2v3h-2v2h-2v2h-2v2H9v-2H7v-2H5V8H3V5h2v2h2v2h2zM1 13h2v4h14v-4h2v6H1z"/></svg>
+          Install Orchard
+        </a>
+        <a class="pixel-button watch" href="#player">
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><path d="M3 1h2v1h2v1h2v2h2v1h2v1h2v1h2v2h-2v1h-2v1h-2v1H9v2H7v1H5v1H3z"/></svg>
+          Watch demo
+        </a>
+      </div>
+    </div>
+    <a href="#demos" class="down" aria-label="Scroll to demos">
+      <svg width="28" height="24" viewBox="0 0 14 12" fill="currentColor" aria-hidden="true"><path id="arrow" d="M1 0h3v2h2v1h2V2h2V0h3v2h-2v2H9v2H5V4H3V2H1z"/><use href="#arrow" y="6"/></svg>
+    </a>
+    <button class="motion" hidden aria-label="Pause animations">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path class="pause" d="M2 1h4v14H2zM10 1h4v14h-4z"/>
+        <path class="play" d="M3 1v14L15 8z"/>
+      </svg>
+    </button>
+  </header>
+  <main>
+    <section id="demos" aria-labelledby="demo-title">
+      <h2 id="demo-title">Orchard in action</h2>
+      <p>Orchard keeps macOS running in the background. Open Safari from your terminal, launch apps from the Start menu or drag files between windows.</p>
+      <div class="playlist" id="player" aria-label="Demo videos" role="group">
+        <a href="{{ '/media/showcase-apps.mp4' | relative_url }}" aria-current="true">Native windows</a>
+        <a href="{{ '/media/start-menu-shortcuts.mp4' | relative_url }}">Start menu</a>
+        <a href="{{ '/media/safari-webdriver.mp4' | relative_url }}">Safari testing</a>
+        <a href="{{ '/media/drag-and-drop.mp4' | relative_url }}">Drag and drop</a>
+      </div>
+      <video controls playsinline preload="none" aria-label="Native windows"
+             poster="{{ '/assets/showcase.webp' | relative_url }}"
+             src="{{ '/media/showcase-apps.mp4' | relative_url }}"></video>
+      <p class="caption">Recorded on Windows 11 with macOS 15. Orchard is experimental. <a href="{{ '/about/#project-status' | relative_url }}">Check platform support</a>.</p>
+    </section>
+    <section class="guides" aria-labelledby="where-to-start">
+      {{ content }}
+    </section>
+  </main>
+  <footer>
+    <a class="brand" href="{{ '/' | relative_url }}"><img src="{{ '/assets/apple.svg' | relative_url }}" alt="" width="30" height="30">Orchard</a>
+    <a href="{{ site.gh_edit_repository }}/releases/latest">Downloads</a>
+    <a href="{{ '/contributing/' | relative_url }}">Contribute</a>
+    <a href="{{ '/legal/' | relative_url }}">Licensing</a>
+    <p>{{ site.footer_content }}</p>
+  </footer>
+</body>
+</html>

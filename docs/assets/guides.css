@@ -1,0 +1,27 @@
+/* Keep the Just the Docs layout, navigation and search. */
+body, .main-header, .search-input, .search-results, .aux-nav .site-button {
+  background-color: #100d2b;
+  color: #e4def4;
+}
+.side-bar { background-color: #181436; }
+.site-header, .main-header, .side-bar { border-color: #393359; }
+.site-title { font-size: 19px !important; font-weight: 700; letter-spacing: -.03em; }
+.site-title::before {
+  content: "";
+  flex: 0 0 32px;
+  height: 32px;
+  margin-right: 10px;
+  background: url(apple.svg) center / contain no-repeat;
+}
+.site-title:hover, .aux-nav .site-button:hover, .nav-list .nav-list-item .nav-list-link:hover,
+.nav-list .nav-list-item .nav-list-link.active, .nav-list .nav-list-item .nav-list-expander:hover,
+.search-result:hover, .search-result.active { background: #302757; }
+a, .nav-list .nav-list-item .nav-list-expander, .search-input:focus + .search-label .search-icon {
+  color: #c4b9ff;
+}
+.main-content a:hover, .nav-list .nav-list-item .nav-list-link.active { color: #ffbcbc; }
+.main-content h1, .main-content h2 { letter-spacing: -.035em; color: #fff9ed; }
+.main-content img { border-radius: 8px; }
+.main-content blockquote { color: #d5cfee; border-left-color: #ff8193; }
+.main-content pre, .main-content code, .main-content .highlight, th, td { background-color: #201b40; }
+th, td { border-color: #393359; }
