@@ -6,6 +6,7 @@ into its GitHub release notes.
 ## [Unreleased]
 
 ### Changed
+- The GitHub README now has an animated Orchard banner, demos grouped by task, and separate command tables for apps, setup and development.
 - The Orchard documentation homepage now has an animated landscape, a motion toggle, and a demo player for macOS apps, Safari testing, and file transfers.
 
 ## [0.1.7] - 2026-12-11

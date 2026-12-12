@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 400 156" width="1200" height="468" role="img" aria-labelledby="heading desc">
+  <title id="heading">Orchard</title>
+  <desc id="desc">A terminal opens Safari over a pixel-art orchard at dusk. Fireflies drift above a winding river.</desc>
+  <style>
+    @media (prefers-reduced-motion: no-preference) {
+      .spark { animation: twinkle 3s steps(4) infinite alternate }
+      .flies { animation: drift 5s ease-in-out infinite alternate }
+      .late { animation-delay: -2.4s }
+      .meteor { animation: shoot 9s linear 1s infinite both }
+      .cursor { animation: blink 1.2s step-end infinite }
+    }
+    @keyframes twinkle { from { opacity: .15 } to { opacity: 1 } }
+    @keyframes drift { from { transform: translate(-2px, 2px); opacity: .45 } to { transform: translate(2px, -4px) } }
+    @keyframes shoot { 0% { opacity: 0 } 2% { opacity: 1 } 10%, 100% { transform: translate(-53px, 18px); opacity: 0 } }
+    @keyframes blink { 50% { opacity: 0 } }
+  </style>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#08063f"/><stop offset=".36" stop-color="#251195"/>
+      <stop offset=".68" stop-color="#5630d2"/><stop offset=".86" stop-color="#c355d1"/>
+      <stop offset="1" stop-color="#ffa295"/>
+    </linearGradient>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="#ff94cf"/><stop offset="1" stop-color="#7856ee"/>
+    </linearGradient>
+    <linearGradient id="tail">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#ffcfff" stop-opacity="0"/>
+    </linearGradient>
+    <path id="star" d="M0 -2h1v2h2v1H1v2H0V1h-2V0h2z"/>
+    <g id="stars">
+      <path fill="#979dff" d="M0 0h1v1H0zM11 16h1v1h-1zM35 3h1v1h-1zM60 10h1v1h-1zM28 25h1v1h-1zM47 8h1v1h-1zM15 5h1v1h-1zM55 22h1v1h-1z"/>
+      <path fill="#ffffeb" d="M43 18h1v1h-1zM6 10h1v1H6zM21 1h1v1h-1z"/>
+    </g>
+    <g id="cloud">
+      <path fill="#fb87ba" d="M0 0v-17h6v-4h10v3h4v4h9v-2h8v2h3v4h4v3h11v2h7v2h10v1h17v1H0z"/>
+      <path fill="#b655cc" d="M0 0v-15h7v-4h7v3h4v5h14v-2h5v4h4v5h13v1h5v2H0z"/>
+      <path fill="#ffb09f" d="M35 2h20v1H35zM65 2h14v1H65zM85 4h16v1H85z"/>
+    </g>
+    <path id="pine" d="M0 0h1v3h1v2h1v2H2v2h2v3H3v2h2v3H-4v-3h2v-2h-1V9h2V7h-1V5h1V3h1z"/>
+    <g id="grove">
+      <use xlink:href="#pine" y="6"/><use xlink:href="#pine" x="5" y="3"/>
+      <use xlink:href="#pine" x="9" y="7"/><use xlink:href="#pine" x="14"/>
+      <use xlink:href="#pine" x="18" y="4"/><use xlink:href="#pine" x="23" y="6"/>
+      <path d="M-3 17h30v10H-3z"/>
+    </g>
+    <g id="cottage">
+      <path fill="#4c205c" d="M0 0v-8h14V0z"/>
+      <path fill="#ab4b8a" d="M0 0v-9h7v9z"/>
+      <path fill="#26184f" d="M-2-6v-2h2v-2h2v-2h2v-1h7v2h2v2h2v3H9v-1H7v-2H5v-1H3v2H1v2z"/>
+      <path fill="#ffd278" d="M2-5h2v3H2zm6 0h2v2H8zm4 0h1v2h-1z"/>
+    </g>
+    <g id="leaves">
+      <path fill="#100d41" d="M0 6V1h4v-5h5v-4h9v2h7v4h5v4h3v6h-2v5h-5v4h-7v-2h-4v4H8v-3H4v-4H0z"/>
+      <path fill="#202667" d="M0 7V1h4v-5h5v-4h9v2h7v4h5v5h3v3h-6v5h-4V8h-4V5h-3v6h-4v3H8v-4H4V6z"/>
+      <path fill="#255592" d="M4 1v-5h5v-4h9v2h7v4h5v5h-3v2h-2V1h-4v-3h-5v3h-3v3H9V1zm12 2h4v3h-4zM6 7h4v3H6z"/>
+      <path fill="#568cbb" d="M10-6v-2h8v2zm12 2h4v3h-4zm7 4h2v3h-2zM7-2h4v2H7z"/>
+      <path fill="#fd93a1" d="M25-3h2v2h-2zm6 6h2v2h-2z"/>
+    </g>
+    <g id="fruit">
+      <path fill="#160e3c" d="M-1 3h2V0h3v-3h1v3h4v2h2v6H9v2H7v1H2v-1H0V8h-1z"/>
+      <path fill="#aa104e" d="M0 3h1V1h3v1h2V1h3v2h1v4H9v2H7v1H3V9H1V7H0z"/>
+      <path fill="#fa254e" d="M1 2h3v1h2V1h3v2h1v3H8v2H4V7H2V5H1z"/>
+      <path fill="#ffb881" d="M6 2h2v1h1v2H7V4H6z"/>
+      <path fill="#4ac5a1" d="M5 0v-2h2v-1h3v2H7v1z"/>
+    </g>
+    <g id="tree">
+      <path fill="#110e36" d="M0 0h32v29h17v9H27v9H17v14h16v-2h13v-6h8v12H36v4H19v4h-6v12H9v17h4v12h7v9h7v6h11v7h8v20H0z"/>
+      <path fill="#452169" d="M0 109h5v8h4v7h4v4h-2v-2H7v-5H4v-7H0zm4-22v-9h3v-6h3v-5h5v-5h6v3h-4v4h-5v5H9v5H7v8z"/>
+      <path fill="#ce5789" d="M9 87h2v15H9zm2 15h2v10h-2zm2 10h3v5h-3zm3 5h4v5h-4zm4 5h4v3h-4zm4 3h5v4h-5zM12 74h2v7h-2zm2-3h5v3h-5zm5-3h7v3h-7z"/>
+      <use xlink:href="#leaves" x="14" y="50"/><use xlink:href="#leaves" x="38" y="47"/>
+      <use xlink:href="#leaves" x="24" y="33"/><use xlink:href="#leaves" x="1" y="34"/>
+      <use xlink:href="#fruit" x="25" y="53"/><use xlink:href="#fruit" x="54" y="56"/>
+      <use xlink:href="#leaves" x="46" y="32"/><use xlink:href="#leaves" x="32" y="20"/>
+      <use xlink:href="#fruit" x="43" y="35"/><use xlink:href="#fruit" x="66" y="39"/>
+      <use xlink:href="#leaves" x="59" y="9"/><use xlink:href="#leaves" x="77" y="-6"/>
+      <use xlink:href="#fruit" x="71" y="14"/><use xlink:href="#leaves" x="43" y="-1"/>
+      <use xlink:href="#leaves" x="14" y="11"/><use xlink:href="#leaves" x="-8" y="19"/>
+      <use xlink:href="#fruit" x="18" y="28"/><use xlink:href="#fruit" x="44" y="11"/>
+      <use xlink:href="#leaves" x="-5" y="-6"/><use xlink:href="#fruit" x="7" y="4"/>
+    </g>
+    <g id="meadow">
+      <path fill="#201655" d="M0 0v-12h15v3h8v-2h8v4h10v-2h9v9z"/>
+      <path fill="#0c1036" d="M0 0v-8h6v3h8v-5h3v4h9v-3h5v4h3v-2h8v2h8v5z"/>
+      <path fill="#28608c" d="M6-2v-6H4v-3h2v2h2v3h1v4zm17 1v-5h2v-3h2v5h-2v3zm12 0v-4h-2v-4h2v2h2v6z"/>
+      <path fill="#ff759d" d="M3-10v-3h4v3zm23-1h2v3h-2zm6 1h4v2h-4zm11 2h2v2h-2z"/>
+    </g>
+    <g id="lights">
+      <path fill="#ff8b43" opacity=".35" d="M0 0h4v4H0zM26-4h4v4h-4zM45 4h4v4h-4z"/>
+      <path fill="#ffdd78" d="M1 1h2v2H1zM27-3h2v2h-2zM46 5h2v2h-2zM17 7h1v1h-1z"/>
+    </g>
+  </defs>
+
+  <g shape-rendering="crispEdges">
+    <path fill="url(#sky)" d="M0 0h400v104H0z"/>
+    <g fill="#fff4d4">
+      <use xlink:href="#stars" x="77" y="6"/><use xlink:href="#stars" x="145" y="2"/>
+      <use xlink:href="#stars" x="225" y="5"/><use xlink:href="#stars" x="279" y="1"/>
+      <use xlink:href="#stars" x="36" y="36"/><use xlink:href="#stars" x="305" y="38"/>
+      <g class="spark">
+        <use xlink:href="#star" x="108" y="17"/><use xlink:href="#star" x="249" y="9"/>
+        <use xlink:href="#star" x="317" y="47"/><use xlink:href="#star" x="88" y="63"/>
+      </g>
+      <g class="spark late">
+        <use xlink:href="#star" x="89" y="30"/><use xlink:href="#star" x="173" y="12"/>
+        <use xlink:href="#star" x="292" y="21"/><use xlink:href="#star" x="305" y="69"/>
+      </g>
+      <g class="meteor" opacity="0"><path fill="url(#tail)" transform="translate(268 5) rotate(-19)" d="M0 0h28v1H0z"/></g>
+    </g>
+    <use xlink:href="#cloud" x="17" y="91"/><use xlink:href="#cloud" transform="translate(81 96) scale(.65)"/>
+    <use xlink:href="#cloud" transform="translate(388 89) scale(-1.2 1)"/>
+    <use xlink:href="#cloud" transform="translate(332 94) scale(-1 .65)"/>
+    <path fill="#8f4cc3" d="M0 90h80v4h14v3h19v-2h18v3h14v3h19v-2h14v3h35v-2h16v-3h14v-2h15v3h21v-4h20v-3h27v-2h74v67H0z"/>
+    <path fill="#5838ab" d="M0 86h36v4h13v3h6v2h8v3h15v2h15v-3h13v3h12v3h26v3h15v2h34v3h21v-4h26v-2h21v-3h17v-3h19v-3h10v-3h8v-3h9v-3h9v-2h9v5h58v66H0z"/>
+    <path fill="#342879" d="M0 104h101v3h29v4h34v4h46v-1h38v-4h32v-3h40v-6h80v55H0z"/>
+    <path fill="url(#water)" d="M196 109h21v1h10v2h7v2h-6v2h-15v2h-12v2h-12v3h23v2h19v2h12v3h9v6h-10v3h-20v4h-21v6h-49v-7h17v-3h18v-3h24v-3h-15v-2h-16v-2h-11v-3h-8v-4h10v-2h12v-2h12v-2h16v-2h11v-2h-8v-2h-18z"/>
+    <path fill="#ffafbf" d="M183 123h11v1h-11zm21 4h18v1h-18zm17 5h13v1h-13zm-33 8h24v1h-24zm12-22h7v1h-7z"/>
+    <g fill="#221754">
+      <use xlink:href="#grove" x="21" y="89"/><use xlink:href="#grove" x="50" y="94"/>
+      <use xlink:href="#grove" x="77" y="100"/><use xlink:href="#grove" x="104" y="104"/>
+      <use xlink:href="#grove" x="278" y="102"/><use xlink:href="#grove" x="304" y="98"/>
+      <use xlink:href="#grove" x="331" y="95"/><use xlink:href="#grove" x="358" y="90"/>
+    </g>
+    <path fill="#28205f" d="M0 107h65v6h22v4h31v3h17v3h10v3h9v4h12v4h13v4h-19v13h76v-9h19v-6h14v-6h10v-4h11v-4h20v-6h39v-6h51v46H0z"/>
+    <use xlink:href="#cottage" x="92" y="123"/><use xlink:href="#cottage" transform="translate(114 125) scale(.7)"/>
+    <use xlink:href="#cottage" x="316" y="120"/>
+    <path fill="#171544" d="M0 108h25v6h23v5h14v4h31v4h30v4h18v4h10v4h10v6h88v-5h13v-4h25v-5h21v-4h23v-7h30v-5h39v41H0z"/>
+    <use xlink:href="#tree"/><use xlink:href="#tree" transform="translate(400 -3) scale(-.95 1.1)"/>
+    <path fill="#0c1036" d="M0 134h67v5h60v5h37v6h77v-5h47v-6h40v-5h72v22H0z"/>
+    <use xlink:href="#meadow" y="142"/><use xlink:href="#meadow" x="50" y="149"/>
+    <use xlink:href="#meadow" x="100" y="153"/><use xlink:href="#meadow" x="150" y="158"/>
+    <use xlink:href="#meadow" x="200" y="159"/><use xlink:href="#meadow" x="250" y="155"/>
+    <use xlink:href="#meadow" x="300" y="149"/><use xlink:href="#meadow" x="350" y="142"/>
+    <g class="flies"><use xlink:href="#lights" x="19" y="125"/><use xlink:href="#lights" x="138" y="136"/><use xlink:href="#lights" x="327" y="128"/></g>
+    <g class="flies late"><use xlink:href="#lights" x="71" y="134"/><use xlink:href="#lights" x="260" y="139"/></g>
+  </g>
+
+  <!-- Wordmark from docs/assets/orchard-title.svg -->
+  <svg x="105" y="23" width="190" height="45" viewBox="-1 -1 76 18">
+  <defs>
+    <linearGradient id="face" x2="0" y2="1">
+      <stop stop-color="#fffefa"/>
+      <stop offset=".68" stop-color="#fff6e7"/>
+      <stop offset=".68" stop-color="#ffefdf"/>
+      <stop offset=".9" stop-color="#ffeada"/>
+      <stop offset=".9" stop-color="#ffcfce"/>
+    </linearGradient>
+    <path id="r" d="M0 4h3v2h1V5h1V4h4v3H5v1H4v1H3v5H0z"/>
+    <g id="letters" fill-rule="evenodd">
+      <path d="M2 0h8v1h1v1h1v10h-1v1h-1v1H2v-1H1v-1H0V2h1V1h1zm2 3v1H3v6h1v1h4v-1h1V4H8V3z"/>
+      <use xlink:href="#r" x="13.5"/>
+      <path transform="translate(23.5)" d="M2 4h5v1h1v1h1v2H6V7H3v4h3v-1h3v2H8v1H7v1H2v-1H1v-1H0V6h1V5h1z"/>
+      <path transform="translate(34)" d="M0 0h3v5h1V4h3v1h1v1h1v8H6V7H4v1H3v6H0z"/>
+      <path transform="translate(44.5)" d="M1 4h6v1h1v1h1v8H6v-1H5v1H1v-1H0V9h1V8h5V7H1zm2 6v2h2v-1h1v-1z"/>
+      <use xlink:href="#r" x="55"/>
+      <path transform="translate(65)" d="M6 0h3v14H6v-1H5v1H2v-1H1v-1H0V6h1V5h1V4h3v1h1zM3 7v4h3V8H5V7z"/>
+    </g>
+  </defs>
+  <g fill="#200e4d" stroke="#200e4d" stroke-width="1.25">
+    <use xlink:href="#letters" y="2"/>
+    <use xlink:href="#letters" y="1"/>
+    <use xlink:href="#letters"/>
+  </g>
+  <use xlink:href="#letters" fill="#72367e" y="2"/>
+  <use xlink:href="#letters" fill="#ed829c" y="1"/>
+  <use xlink:href="#letters" fill="url(#face)"/>
+</svg>
+  <rect x="126" y="71" width="148" height="18" rx="3" fill="#100c3e" stroke="#9878fc"/>
+  <path fill="none" stroke="#ff9da6" stroke-width="1.5" d="m133 77 3 3-3 3"/>
+  <text x="141" y="82.5" font-family="Consolas, monospace" font-size="7.4" fill="#fff8ed" textLength="119" lengthAdjust="spacingAndGlyphs">wsm safari http://localhost:3000</text>
+  <path class="cursor" fill="#ff9da6" d="M263 77h4v7h-4z"/>
+</svg>

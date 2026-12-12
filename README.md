@@ -1,187 +1,125 @@
-<div align="center">
+<h1 align="center">
+  <a href="https://christophervr.github.io/wsm-rs/"><img src=".github/readme/orchard.svg" width="100%" alt="Orchard"></a>
+</h1>
 
-# Orchard (`wsm-rs`)
-
-### macOS Subsystem for Windows and Linux
-
-**Run macOS applications directly on your Windows or Linux desktop with hardware-accelerated Metal 3 (`reims-vgpu`) and seamless native app windows.**
-
-[![CI](https://github.com/ChristopherVR/wsm-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/ChristopherVR/wsm-rs/actions/workflows/ci.yml)
-[![Release](https://github.com/ChristopherVR/wsm-rs/actions/workflows/release.yml/badge.svg)](https://github.com/ChristopherVR/wsm-rs/actions/workflows/release.yml)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B%20(2024)-orange.svg)](https://www.rust-lang.org)
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue.svg)](#requirements)
-[![Hypervisor](https://img.shields.io/badge/hypervisor-WHPX%20%7C%20KVM-green.svg)](#architecture)
-[![GPU](https://img.shields.io/badge/vGPU-Metal%203%20%2F%20Vulkan-red.svg)](#benchmarks)
-[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-lightgrey.svg)](#license)
-
-<p>
-<a href="https://christophervr.github.io/wsm-rs/"><b>Documentation</b></a> ·
-<a href="#quick-start"><b>Install</b></a> ·
-<a href="#see-it-in-action"><b>Demos</b></a> ·
-<a href="#project-status"><b>Status</b></a> ·
-<a href="#requirements"><b>Requirements</b></a> ·
-<a href="#cli-reference"><b>CLI Reference</b></a> ·
-<a href="https://github.com/ChristopherVR/wsm-rs/releases/latest"><b>Download</b></a> ·
-<a href="CHANGELOG.md"><b>Changelog</b></a>
+<p align="center">
+  <strong>Run macOS apps on Windows and Linux.</strong><br>
+  Open Safari beside your editor, build SwiftUI apps from a host folder, or run macOS commands in your terminal.
 </p>
 
-</div>
+<p align="center">
+  <a href="#quick-start"><img src=".github/readme/install.svg" alt="Install Orchard"></a>
+  <a href="https://christophervr.github.io/wsm-rs/"><img src=".github/readme/docs.svg" alt="Read the docs"></a>
+</p>
 
-> [!WARNING]
-> **Active Early Development:** Orchard (`wsm-rs`) is still in active development and should be considered experimental. You may encounter bugs, missing features, or compatibility issues across different Windows, Linux, and macOS versions.
+<p align="center">
+  <a href="https://github.com/ChristopherVR/wsm-rs/releases/latest">Downloads</a> ·
+  <a href="#see-it-in-action">Demos</a> ·
+  <a href="#project-status">Platform&nbsp;support</a> ·
+  <a href="#cli-reference">CLI&nbsp;reference</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+**Orchard** (`wsm-rs`) is a macOS subsystem written in Rust. Like WSL and WSLg, it keeps the guest operating system in the background. Launch a macOS app from the Start menu or your Linux app launcher, switch to its window with Alt+Tab and drag files into it.
 
 > [!IMPORTANT]
-> **Not affiliated with Apple.** Orchard does not include macOS. `wsm install-os` fetches macOS directly from Apple's public recovery servers on your behalf. Apple's macOS license agreement only permits running macOS on Apple-branded hardware; you are responsible for complying with the license terms that apply to you. Apple, macOS, Safari, Xcode, Metal, and Finder are trademarks of Apple Inc.
+> Orchard is experimental. Check [requirements](#requirements) and [known limitations](#project-status) before installing. Orchard is independent of Apple and does not include macOS. Apple's macOS license restricts use to Apple-branded hardware. Review the [licensing notes](https://christophervr.github.io/wsm-rs/legal/) and follow the terms that apply to you.
 
----
+<details>
+<summary><a name="contents"></a><b>Contents</b></summary>
 
-Inspired by WSL/WSLg and [mxhm11cr/WSM](https://github.com/mxhm11cr/WSM), **Orchard (`wsm-rs`)** is a **macOS Subsystem** built in Rust for **Windows** and **Linux**. Rather than trapping macOS inside a full-screen VM viewer, Orchard runs macOS silently in the background and streams individual macOS applications (Safari, Xcode, Zed, VS Code, Terminal, App Store, and third-party `.app` bundles) directly onto your Windows (Win32/DWM DirectComposition) or Linux (Wayland/X11) desktop as native windows.
+| Task | Reference |
+| --- | --- |
+| Get started | [Demos](#see-it-in-action) · [Quick start](#quick-start) · [Features](#features) · [Platform support](#project-status) |
+| Work in the terminal | [WSL equivalents](#using-wsm-like-wsl) · [CLI reference](#cli-reference) |
+| Build and test | [iOS Simulator](#ios-simulator-wsm-ios) · [Safari MCP](#ai-agents-driving-safari-wsm-mcp) · [Docker and CI](#docker-and-ci-support) |
+| Explore the project | [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Releases](#releases-and-ci) · [License](#license) |
 
-## Contents
+</details>
 
-- [See It in Action](#see-it-in-action): Demo videos
-- [Features](#features): What Orchard does
-- [Project Status](#project-status): What works on each host today
-- [Requirements](#requirements): What your machine needs
-- [Quick Start](#quick-start): Install, set up macOS, launch apps
-- [Using wsm Like wsl](#using-wsm-like-wsl): Command mapping for WSL users
-- [iOS Simulator (wsm ios)](#ios-simulator-wsm-ios): Run iPhone and iPad simulators
-- [AI Agents Driving Safari (wsm mcp)](#ai-agents-driving-safari-wsm-mcp): MCP server for real Safari
-- [CLI Reference](#cli-reference): Every command
-- [Docker and CI Support](#docker-and-ci-support): Containers and headless CI
-- [Architecture](#architecture): How it fits together
-- [Benchmarks](#benchmarks): Performance numbers
-- [Releases and CI](#releases-and-ci): How releases are built
-- [License](#license): Licensing
+## See it in action
 
----
+[![VS Code for macOS, a SwiftUI app, Safari and Calculator running side by side on Windows](docs/media/showcase-apps.gif)](docs/media/showcase-apps.mp4)
 
-## See It in Action
+In this [desktop recording](docs/media/showcase-apps.mp4), VS Code edits a project on drive D: and Safari reloads a page served by Windows. Each app runs in macOS 15 under WHPX and appears in its own Windows 11 window. Select any 1.5x preview for the full recording.
 
-Recorded on Windows 11 with the macOS 15 VM running under WHPX. The previews play at 1.5x speed; click one for the full-length video.
-
-### Several macOS apps side by side, VS Code included
-
-VS Code for macOS on a folder from drive D:, a SwiftUI app built with the macOS compiler, Safari reloading a page from a dev server on Windows, and Calculator, each in its own Windows window.
-
-[![VS Code, a SwiftUI app, Safari and Calculator as Windows windows](docs/media/showcase-apps.gif)](docs/media/showcase-apps.mp4)
-
-### macOS apps in the Start Menu, as their own Windows windows
-
-`wsm apps --sync-shortcuts` adds every macOS app to the Start Menu with its real icon. Opening one shows just that app as a normal Windows window (no macOS desktop around it) that moves, stacks and Alt+Tabs like any other; `wsm run` does the same from the command line.
-
-[![Start Menu shortcuts and app windows](docs/media/start-menu-shortcuts.gif)](docs/media/start-menu-shortcuts.mp4)
-
-### Drag and drop between Windows and macOS
-
-Drop a file from Explorer onto a macOS app and it opens there; drag a file out of Finder and it lands in Explorer.
-
-[![Drag and drop](docs/media/drag-and-drop.gif)](docs/media/drag-and-drop.mp4)
-
-### WSL-style CLI
-
-Status, host drives mounted in macOS, path translation, running Windows programs from macOS, and localhost forwarding.
-
-[![WSL-style CLI](docs/media/wsl-style-cli.gif)](docs/media/wsl-style-cli.mp4)
-
-### A macOS shell in your terminal
-
-Plain `wsm` opens zsh inside macOS: run Windows programs from it, Ctrl+C works, and the terminal size follows the window.
-
-[![macOS shell](docs/media/macos-shell.gif)](docs/media/macos-shell.mp4)
-
-### Build a SwiftUI app from a Windows folder
-
-The source stays on Windows; macOS compiles it and the app opens as a native window on the Windows desktop ([example](examples/hello-swiftui)).
-
-[![Build a SwiftUI app](docs/media/build-swiftui-app.gif)](docs/media/build-swiftui-app.mp4)
-
-### Install a `.dmg` from Windows
-
-`wsm install` copies the disk image into macOS, installs the app, and `wsm run` opens it seamlessly.
-
-[![Install a dmg](docs/media/install-dmg.gif)](docs/media/install-dmg.mp4)
+<details>
+<summary><b>Test a local site in Safari with WebDriver or an AI agent</b></summary>
 
 ### Test a Windows dev server in real Safari with WebDriver
 
-`wsm safari http://localhost:3000 --webdriver` opens your local site in Safari and exposes `safaridriver` at `http://127.0.0.1:4444`, so Selenium or WebdriverIO tests run from Windows.
+```bash
+wsm safari http://localhost:3000 --webdriver
+```
 
-[![Safari WebDriver](docs/media/safari-webdriver.gif)](docs/media/safari-webdriver.mp4)
+Orchard forwards the host server into macOS and exposes `safaridriver` at `http://127.0.0.1:4444`. Run Selenium or WebdriverIO on the host. [Follow the Safari tutorial](https://christophervr.github.io/wsm-rs/tutorials/safari-webdriver/).
+
+[![Safari loading a local site under WebDriver control](docs/media/safari-webdriver.gif)](docs/media/safari-webdriver.mp4)
 
 ### Let an AI agent drive real Safari
 
-`wsm mcp` is an MCP server with the playwright-mcp tool set, backed by Safari in macOS ([example](examples/mcp-safari)).
+Connect an MCP client to [`wsm mcp`](#ai-agents-driving-safari-wsm-mcp) to inspect and interact with the page. [Try the example](examples/mcp-safari).
 
-[![MCP Safari](docs/media/mcp-safari.gif)](docs/media/mcp-safari.mp4)
+[![An MCP client controlling Safari](docs/media/mcp-safari.gif)](docs/media/mcp-safari.mp4)
 
----
+</details>
 
-## Features
+<details>
+<summary><b>Launch apps, drag files between systems and install a disk image</b></summary>
 
-- **True Subsystem Experience (Windows)**: Individual macOS app windows stream directly to Windows (Win32 / D3D11 / DirectComposition) with rounded corners, native move/resize, and a hover macOS menu bar strip. On Linux, the same seamless windows run on Wayland and X11 (see [Project Status](#project-status) for the remaining differences).
-- **Native WHPX + `reims-vgpu` Metal 3 (60 Hz)**: When the third-party `reims-vgpu` QEMU device is installed, macOS gets hardware-accelerated Metal 3 over host Vulkan GPUs (e.g. NVIDIA RTX / AMD Radeon) with 60 Hz display refresh, native audio (`virtio-sound-pci`), and GPU-accelerated Safari, Zed (GPUI Metal 3), and VS Code.
-- **Native Launcher & Explorer Integration**: Extracts `.icns` artwork into Windows `.ico` Start Menu launchers and Linux `.desktop` entries, plus HKCU Explorer context menus (`wsm register-shell`).
-- **First-Class Apple Package Support**: Inspects and installs `.dmg` (UDIF `koly` verified), `.pkg` (XAR verified), `.app`, `.zip`, and `.xip` packages with quarantine stripping, `lipo` architecture checks, and automated Xcode first-launch setup (`wsm install`).
-- **Seamless Safari & WebKit Testing + Built-in MCP Server**: Dedicated `wsm safari <url> [--webdriver]` command AND a native `wsm mcp` stdio server with 50 `@playwright/mcp`-compatible tools driving real Apple Safari 18.6+ via `safaridriver`.
-- **Host Drives & `wslpath`-Style Paths**: `wsmd` serves every host drive (Windows `C:`, `D:`, ... or Linux `/`) plus configured shared folders over a loopback-only, token-protected WebDAV bridge that macOS mounts at `/Volumes/Host` (`/Volumes/Host/C/Users/...`). `wsm path` translates paths both ways, and two-way drag and drop plus loop-free clipboard sync are built in.
-- **Idle Auto-Pause**: Pauses the background macOS VM only when nothing is using it: no open app windows, viewer, shell, running command, or WebDriver session. It never pauses while macOS is still booting or installing, so it stops consuming host CPU without freezing your work.
-- **Docker & CI Support**: Linux container image ([Dockerfile](Dockerfile) + [docker-compose.yml](docker-compose.yml)) that packages `wsm`, `wsmd`, QEMU, and OVMF. The default compose service runs the simulator backend as a smoke test; see [Docker and CI Support](#docker-and-ci-support).
+### Launch apps from the Start menu
 
----
+`wsm apps --sync-shortcuts` creates shortcuts with each app's original icon. Use `wsm run Calculator` to launch one directly.
 
-## Project Status
+[![Start menu shortcuts and app windows](docs/media/start-menu-shortcuts.gif)](docs/media/start-menu-shortcuts.mp4)
 
-What works today, and what does not yet, so you know what to expect:
+### Drag and drop between Windows and macOS
 
-| Area | Windows host | Linux host |
-|---|---|---|
-| Background macOS VM, start / stop / pause / resume | Working: QEMU in WSL 2 with KVM, or the `reims-vgpu` runtime on WHPX. Stock QEMU on WHPX does not boot macOS | Working (QEMU + KVM) |
-| Fresh install (`wsm install-os`): recovery download, disk, OpenCore boot image built from the official OpenCorePkg release | Working (macOS 15 verified booting from the generated image) | Working |
-| Seamless per-app macOS windows (`wsm run`, `wsm safari`) | Working (Win32 + DirectComposition, rounded corners) | Working (Wayland and X11 via winit). Rounded corners on Wayland, and on X11 when a compositing manager runs; menus and context menus are their own surfaces and can extend past the window at any output scale (Wayland: integer scales via buffer scale, fractional scales via `wp_viewporter`; compositors without those protocols clip them to the window); dropping files in and dragging files out of macOS work on Wayland and X11 (X11 drag-out offers `text/uri-list` over XDND; no drag preview image on either) |
-| Full desktop viewer (`wsm view`) | Working | Working |
-| Inline macOS shell (`wsm shell`, plain `wsm`) | Working (raw mode, resize, Ctrl+C) | Working (raw mode, resize, Ctrl+C) |
-| Start Menu / XDG launchers with app icons (`wsm apps --sync-shortcuts`, `wsm shortcut`) | Working | Working |
-| Safari WebDriver + MCP server (`wsm safari --webdriver`, `wsm mcp`) | Working | Working |
-| Host drives at `/Volumes/Host` (mounted automatically), `wsm install` file transfer, drag and drop | Working (host bridge built into `wsmd`); edits made on the host are visible in macOS right away | Working |
-| Building macOS apps (Swift, SwiftUI, Command Line Tools) | Working (`examples/hello-swiftui`: about 3 s per build from a host folder) | Same |
-| Full Xcode | `wsm install Xcode_<version>.xip` installs it and runs its first-launch setup; Xcode itself needs an Apple ID to download and has not been verified end to end yet | Same |
-| iOS Simulator (`wsm ios`) | Built in: boot a device as a native window, open URLs in Mobile Safari, install and launch simulator builds, screenshots. Needs full Xcode plus an iOS runtime (`wsm ios setup`); not yet verified end to end because Xcode needs an Apple ID download | Same |
-| macOS versions | 12 Monterey through 26 Tahoe. **macOS 27 and later cannot be installed directly**: they require Apple silicon, and Orchard runs an Intel (x86_64) Mac (an [experimental conversion](https://christophervr.github.io/wsm-rs/install/macos-27/) exists on Windows with reims-vgpu) | Same |
-| WSL-style CLI (`wsm <cmd>`, `-d`, `-u`, `--cd`, `--list`, `--export/--import`, `--shutdown`) | Working | Working |
-| Localhost forwarding (macOS servers on host `localhost`) | Working | Working |
-| Interop (run host programs from macOS) | Working, on by default like WSL (`[interop] enabled = false` turns it off) | Same |
-| Idle auto-pause | Pauses vCPUs only when macOS is idle (no windows, shells, commands, or WebDriver sessions); memory is **not** reclaimed (macOS has no VirtIO balloon driver) | Same |
-| Metal acceleration | Provided by the third-party `reims-vgpu` QEMU device when installed | Same |
+Drop a file from Explorer onto a macOS app or drag a file from Finder into Explorer.
 
----
+[![Moving files between Explorer and Finder](docs/media/drag-and-drop.gif)](docs/media/drag-and-drop.mp4)
 
-## Requirements
+### Install a `.dmg` from Windows
 
-### Both Hosts
-- **Apple SMC key**, saved locally (read from any Intel Mac, or see the guide for other sources) (see [docs/apple-smc-key.md](docs/apple-smc-key.md))
+`wsm install` transfers the disk image and installs the app in macOS. Open it with `wsm run`.
 
-### Windows Requirements
-- **OS**: 64-bit Windows 10 (21H2 or newer) or Windows 11
-- **Virtualization**: Intel VT-x / AMD-V enabled in BIOS
-- **Memory**: 8 GB RAM minimum (16 GB+ recommended for Xcode / multi-app workflows)
-- **Graphics**: Vulkan-capable GPU with current drivers (`vulkan-1.dll`)
-- **macOS runtime**, one of:
-  - **WSL 2 with QEMU and KVM** (free): `wsl --install`, then `sudo apt install qemu-system-x86` inside WSL. Orchard runs QEMU in the default WSL distribution.
-  - the third-party **`reims-vgpu`** runtime (its own QEMU on Windows Hypervisor Platform, with Metal 3 GPU acceleration), installed separately.
-  - Stock QEMU on Windows Hypervisor Platform does not boot macOS, so it is not an option on its own.
-- **QEMU for Windows** (installed by the installer with `winget`): still needed for `qemu-img` and the UEFI firmware. Orchard does not include QEMU.
+[![Installing an app from a disk image](docs/media/install-dmg.gif)](docs/media/install-dmg.mp4)
 
-### Linux Requirements
-- **OS**: 64-bit Linux kernel with **KVM** (`/dev/kvm`) and optional `vhost-vsock` (`/dev/vhost-vsock`)
-- **Distribution**: glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+ and similar)
-- **Display & Audio**: Wayland (`xdg-shell`) or X11, plus PipeWire or PulseAudio
-- **Memory**: 8 GB RAM minimum (16 GB+ recommended)
-- **Graphics**: Vulkan-capable GPU (`libvulkan.so.1` / Mesa or vendor ICD)
-- **Runtime**: QEMU x86_64 (`qemu-system-x86_64`) and OVMF firmware from your distribution (see [Install](#1-install-wsm-onto-your-path))
+</details>
 
----
+<details>
+<summary><b>Use the macOS shell, share host files and build a SwiftUI app</b></summary>
 
-## Quick Start
+### WSL-style CLI
+
+Check status, translate paths with `wsm path`, access host drives and forward local ports. [Compare commands with WSL](#using-wsm-like-wsl).
+
+[![Host drives, path translation and localhost forwarding](docs/media/wsl-style-cli.gif)](docs/media/wsl-style-cli.mp4)
+
+### A macOS shell in your terminal
+
+Run `wsm` to enter zsh. The shell follows your terminal size, handles Ctrl+C and can run host programs.
+
+[![An interactive macOS shell on Windows](docs/media/macos-shell.gif)](docs/media/macos-shell.mp4)
+
+### Build a SwiftUI app from a Windows folder
+
+Keep the source on Windows, compile it with the macOS toolchain and launch the app on your desktop. [Try the SwiftUI example](examples/hello-swiftui).
+
+[![Building and running a SwiftUI app](docs/media/build-swiftui-app.gif)](docs/media/build-swiftui-app.mp4)
+
+</details>
+
+## Quick start
+
+### Requirements
+
+Both hosts need an x86-64 CPU with virtualization enabled, a Vulkan GPU with current drivers, at least 8 GB of RAM (16 GB recommended) and room for the macOS disk. The default 80 GiB sparse disk grows as you use it. You'll also need an [Apple SMC key](docs/apple-smc-key.md).
+
+| Host | Runtime and desktop |
+| --- | --- |
+| [Windows 10 21H2 or newer, or Windows 11](#windows-powershell) | QEMU in WSL 2 with KVM, or the optional `reims-vgpu` runtime on WHPX. The installer also installs QEMU for Windows for `qemu-img` and UEFI firmware. Stock QEMU on WHPX alone cannot boot macOS. |
+| [Linux with glibc 2.35 or newer](#linux-bash) | KVM (`/dev/kvm`), QEMU x86_64 and OVMF. Use Wayland or X11 with PipeWire or PulseAudio. See the [Linux host guide](https://christophervr.github.io/wsm-rs/install/linux-hosts/) for device permissions. |
 
 ### 1. Install `wsm` onto your `PATH`
 
@@ -191,22 +129,16 @@ What works today, and what does not yet, so you know what to expect:
 irm https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.ps1 | iex
 ```
 
-Installs `wsm` and `wsmd` into `%LOCALAPPDATA%\wsm-rs\bin` and adds that folder to your user `PATH`. If QEMU is not installed yet, it installs the official [QEMU for Windows](https://qemu.weilnetz.de/w64/) build with `winget` (Windows asks for permission once); its UEFI firmware comes with it. Orchard itself does not include QEMU. To skip the QEMU step, add `-NoQemu`:
+The installer puts `wsm` and `wsmd` in `%LOCALAPPDATA%\wsm-rs\bin` and installs [QEMU for Windows](https://qemu.weilnetz.de/w64/) with `winget` if needed. Without `reims-vgpu`, run `wsl --install`, restart if prompted, then run `sudo apt install qemu-system-x86` in your Ubuntu WSL distribution.
+
+<details>
+<summary>Skip the QEMU step on Windows</summary>
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.ps1))) -NoQemu
 ```
 
-macOS itself runs through QEMU inside WSL 2 with KVM, or through the optional `reims-vgpu` runtime. Stock QEMU on Windows Hypervisor Platform does not boot macOS. Without `reims-vgpu`, set up WSL 2 once:
-
-```powershell
-wsl --install
-wsl -e sudo apt install qemu-system-x86
-```
-
-Orchard enables `kvm.ignore_msrs` and `/dev/kvm` access in WSL itself. The installer prints this guidance when neither runtime is present.
-
-No script needed: download `orchard-windows-x64.zip` from the [latest release](https://github.com/ChristopherVR/wsm-rs/releases/latest), extract it and **double-click `wsm.exe`** (or run `.\wsm.exe self install`). It does the same steps with the files you downloaded. `install.ps1` is in the zip too.
+</details>
 
 #### Linux (Bash)
 
@@ -214,7 +146,7 @@ No script needed: download `orchard-windows-x64.zip` from the [latest release](h
 curl -fsSL https://raw.githubusercontent.com/ChristopherVR/wsm-rs/main/scripts/install.sh | bash
 ```
 
-Installs `wsm` and `wsmd` into `~/.local/bin` and adds it to your shell `PATH`. QEMU and the OVMF UEFI firmware come from your distribution; the installer prints the exact command if they are missing:
+The installer puts `wsm` and `wsmd` in `~/.local/bin`. Install QEMU and OVMF using your distribution's packages.
 
 | Distribution | Command |
 |---|---|
@@ -222,6 +154,9 @@ Installs `wsm` and `wsmd` into `~/.local/bin` and adds it to your shell `PATH`. 
 | Fedora | `sudo dnf install qemu-system-x86 qemu-img edk2-ovmf` |
 | Arch | `sudo pacman -S qemu-desktop edk2-ovmf` |
 | openSUSE | `sudo zypper install qemu-x86 qemu-tools qemu-ovmf-x86_64` |
+
+<details>
+<summary>Package managers, manual downloads and building from source</summary>
 
 #### Package managers
 
@@ -232,20 +167,20 @@ Installs `wsm` and `wsmd` into `~/.local/bin` and adds it to your shell `PATH`. 
 | Chocolatey | Windows | `choco install orchard` (pending the first moderated publish on community.chocolatey.org) |
 | Homebrew | Linux | `brew install ChristopherVR/orchard/orchard` (OVMF still comes from your distribution, see the table above) |
 
-winget and Chocolatey install QEMU for Windows as a dependency, Homebrew installs its own `qemu`. Details: [Install with a package manager](https://christophervr.github.io/wsm-rs/install/install/#install-with-a-package-manager).
+winget and Chocolatey install QEMU for Windows as a dependency, Homebrew installs its own `qemu`. See [Install with a package manager](https://christophervr.github.io/wsm-rs/install/install/#install-with-a-package-manager).
 
 #### Manual download
 
-Every [release](https://github.com/ChristopherVR/wsm-rs/releases/latest) has one archive per platform; its notes explain which file is which:
+Every [release](https://github.com/ChristopherVR/wsm-rs/releases/latest) has one archive per platform.
 
 | File | Contents |
 |---|---|
 | `orchard-windows-x64.zip` | Windows x64: `wsm.exe`, `wsmd.exe` and `install.ps1`. Double-click `wsm.exe` to install. Needs [QEMU for Windows](https://qemu.weilnetz.de/w64/) installed to its default folder (`winget install SoftwareFreedomConservancy.QEMU`). |
 | `orchard-linux-x64.tar.gz` | Linux x86_64, `wsm` and `wsmd`. Install with `./wsm self install`. |
 
-#### Install from Source with Cargo (Windows or Linux)
+#### Install from source with Cargo (Windows or Linux)
 
-If you have the [Rust toolchain](https://rustup.rs/) installed, `cargo install` puts `wsm` and `wsmd` straight into `~/.cargo/bin` (already on your `PATH`):
+If you have the [Rust toolchain](https://rustup.rs/) installed, `cargo install` puts `wsm` and `wsmd` in `~/.cargo/bin`.
 
 ```bash
 git clone https://github.com/ChristopherVR/wsm-rs.git
@@ -254,106 +189,120 @@ cargo install --path crates/wsm-cli
 cargo install --path crates/wsm-daemon
 ```
 
-Verify `wsm` is on your `PATH`:
+</details>
+
+### 2. Check host readiness
+
+Open a new terminal. Save the [Apple SMC key](docs/apple-smc-key.md) next to `wsm.toml` in `apple-smc-key.txt`, or set `WSM_APPLE_SMC_KEY`. Orchard does not include the key.
 
 ```bash
 wsm --version
-```
-
----
-
-### 2. Check Host Readiness
-
-```bash
 wsm doctor
 ```
 
-Verifies Windows Hypervisor Platform (`WHPX`) or Linux `KVM`, Vulkan GPU loader and API version, `reims-vgpu` Metal 3 readiness, QEMU discovery, display server, audio backend, and recommended vCPU/RAM allocation.
+Check the hypervisor, QEMU, Vulkan and SMC key results. [Troubleshoot missing prerequisites](https://christophervr.github.io/wsm-rs/troubleshooting/) before continuing.
 
----
+### 3. Set up macOS
 
-### 3. Set Up macOS (One-Step Managed Setup)
-
-macOS only boots when the virtual SMC returns Apple's 64-character SMC key. Orchard does not ship it: get it once (from any Intel Mac, or from the public sources the guide lists if you have no Mac) and save it in `apple-smc-key.txt` next to `wsm.toml` (or set `WSM_APPLE_SMC_KEY`). [docs/apple-smc-key.md](docs/apple-smc-key.md) shows where to find it and where to put it; `wsm doctor` confirms it is right.
-
-Orchard includes a built-in Apple Recovery downloader (`osrecovery.apple.com`). The OpenCore boot loader is downloaded from the official [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) release and its boot image is built on your machine:
+> [!WARNING]
+> A fresh install erases the target **virtual disk**. Back up anything you need on that disk first.
 
 ```bash
-# Download macOS Tahoe from Apple and install it unattended: erases the virtual disk, runs
-# Apple's installer, creates the `orchard` account (automatic login) and orchard-agent.
-# It asks you to accept Apple's macOS licence first; takes about 1 to 2 hours.
 wsm install-os
-
-# Or pick a release and disk size; --accept-macos-license for scripts, --manual to click through it yourself
-wsm install-os --macos sequoia --disk-gb 120
-
-# Watch it from another terminal, or redo only the account and agent setup later
-wsm status
-wsm repair
-
-# Optional: disable background macOS bloat daemons and Spotlight indexing for lower idle CPU
-wsm trim
 ```
 
-Power users can also bring their own recovery DMG, disk image, QEMU binary, or firmware:
+After you accept Apple's license, Orchard downloads macOS Tahoe from Apple and builds a boot image from [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg). Allow about one to two hours. Run `wsm status` in another terminal to follow progress.
+
+The managed installer creates the `orchard` account with automatic login and installs `orchard-agent`. Check it with `wsm agent status`. For guided installs and development builds without a prebuilt agent, follow the [manual agent steps](#manual-agent-setup) before launching apps.
+
+<details>
+<summary>Choose a macOS release, use a custom disk or repair an existing install</summary>
+
+To install Sequoia with a 120 GiB virtual disk, use this command instead of the default install.
+
+```bash
+wsm install-os --macos sequoia --disk-gb 120
+```
+
+Use `--manual` for guided installation or `--accept-macos-license` for unattended scripts. To supply your own recovery image, disk or QEMU binary, configure the paths with `wsm setup`.
 
 ```bash
 wsm setup --recovery-dmg ./MyRecovery.dmg --disk-image ./macos.qcow2 --qemu /usr/bin/qemu-system-x86_64
 ```
 
----
+If macOS is already installed but account or agent setup failed, save your work before running `wsm repair`. It restarts macOS and repeats the account and agent setup. See the [installation guide](https://christophervr.github.io/wsm-rs/install/install/) for recovery options.
 
-### 4. Start macOS & Launch Apps Seamlessly
+</details>
+
+<details>
+<summary><a name="manual-agent-setup"></a>Install or update <code>orchard-agent</code> inside macOS</summary>
+
+The agent runs commands, reports app windows and mounts host drives. If `wsm agent status` already answers, setup is complete.
+
+For a manual install, run `xcode-select --install` in macOS Terminal. Then run the following command on the host and paste the printed command into macOS Terminal.
 
 ```bash
-# Boot macOS in the background (auto-starts wsmd if needed)
-wsm start
-
-# Open Safari seamlessly on your Windows/Linux desktop pointed at your local dev server
-wsm run safari http://localhost:3000
-# Or use the dedicated Safari command (supports --webdriver for Selenium/WebDriver on :4444)
-wsm safari http://localhost:3000 --webdriver
-
-# Open an inline macOS zsh shell right inside your current terminal (WSL-style)
-wsm shell
-
-# List installed macOS apps and sync native Windows Start Menu / Linux .desktop shortcuts
-wsm apps --sync-shortcuts
-
-# Install any .dmg, .pkg, .app, .zip, or .xip directly into macOS from your host
-wsm install ./MyApp.dmg
-
-# Register right-click Explorer context menus on Windows for .dmg, .pkg, and .app
-wsm register-shell
-
-# Manage VM resources, compact disk space, or upgrade macOS in-place (e.g. macOS 26 Tahoe)
-wsm resources --cpus 8 --memory 16384 --resolution 1920x1080
-wsm compact
-wsm upgrade-macos --version 26.7.3 --fetch
+wsm agent bootstrap
 ```
 
-When nothing is using macOS (no app windows, shells, commands, or WebDriver sessions), `wsmd` automatically pauses the VM so it stops using host CPU. Any `wsm` command that needs macOS wakes it back up. (Paused guest memory stays allocated: macOS ships no VirtIO balloon driver, so RAM cannot be returned to the host while macOS is running.)
-
-### 5. Install the In-Guest Agent (`orchard-agent`)
-
-`orchard-agent` is the small helper inside macOS that runs commands, reports windows, and mounts your host drives. It needs the Xcode Command Line Tools (`xcode-select --install` in macOS Terminal).
+Allow the requested folder access in macOS. To update the agent later, run these commands on the host.
 
 ```bash
-# First install: stage the agent on the host bridge, then paste the printed one-liner into macOS Terminal
-wsm agent bootstrap
-
-# Later updates (after upgrading wsm), done entirely from the host:
-wsm agent install          # same as `wsm --update`
+wsm agent install
 wsm agent status
 ```
 
-Right after installing, macOS asks whether the agent may use your host drives and your Desktop, Documents and Downloads folders. `wsm agent install` opens the macOS desktop for you; click **Allow** on each prompt. The agent is signed with a certificate created on (and never leaving) your Mac, so macOS remembers the answers across agent updates and asks only once.
+</details>
 
----
+### 4. Open your first app
 
-## Using `wsm` Like `wsl`
+```bash
+wsm run Safari
+```
 
-`wsm` accepts the same command shapes as `wsl.exe`, so scripts and muscle memory carry over:
+For a site running on port 3000 on your host, open the URL directly.
+
+```bash
+wsm safari http://localhost:3000
+```
+
+Orchard starts or resumes macOS when needed. After the last app, shell, command and WebDriver session close, `wsmd` pauses the idle guest. Guest memory stays allocated while paused.
+
+## Features
+
+| On your desktop | In your terminal |
+| --- | --- |
+| Open an interactive macOS shell | `wsm` |
+| Add macOS apps to Start or the Linux application menu | `wsm apps --sync-shortcuts` |
+| Install a `.dmg`, `.pkg`, `.app`, `.zip` or `.xip` from the host | `wsm install ./MyApp.dmg` |
+| Translate a host path into a path under `/Volumes/Host` | `wsm path C:\src` |
+| Register Windows Explorer actions for Apple packages | `wsm register-shell` |
+| Run [Safari WebDriver tests](https://christophervr.github.io/wsm-rs/tutorials/safari-webdriver/) | `wsm safari http://localhost:3000 --webdriver` |
+| Check the background runtime | `wsm status` |
+
+[Host files and clipboard](https://christophervr.github.io/wsm-rs/filesystems/) · [Swift and Xcode](https://christophervr.github.io/wsm-rs/tutorials/xcode-and-swift/) · [Docker and CI](#docker-and-ci-support) · [Benchmarks](#benchmarks)
+
+## Project status
+
+| Capability | Windows | Linux |
+| --- | --- | --- |
+| Background macOS runtime | QEMU in WSL 2 with KVM, or `reims-vgpu` on WHPX | QEMU with KVM |
+| Individual app windows | Win32 and DirectComposition | Wayland and X11 |
+| App shortcuts and icons | Start menu | XDG `.desktop` entries |
+| Drag and drop | Both directions | Both directions, without a drag preview when dragging out of macOS |
+| Safari, WebDriver and MCP | Working | Working |
+| Host drives, clipboard and localhost forwarding | Working | Working |
+| Swift and SwiftUI with Command Line Tools | Working | Working |
+| Metal 3 acceleration | Optional `reims-vgpu` | Optional `reims-vgpu` |
+| Full Xcode and iOS Simulator | Awaiting end-to-end verification | Awaiting end-to-end verification |
+
+**macOS versions.** Orchard runs an Intel Mac guest from macOS 12 Monterey through 26 Tahoe. macOS 27 requires Apple silicon and cannot be installed directly. An [experimental conversion](https://christophervr.github.io/wsm-rs/install/macos-27/) is available on Windows with `reims-vgpu`.
+
+**Desktop differences.** On X11, rounded corners need a compositing manager. On Wayland, menus can extend past the app window at integer and fractional scales on compositors with the necessary scaling protocols. See [Linux host setup](https://christophervr.github.io/wsm-rs/install/linux-hosts/) and [GPU acceleration](https://christophervr.github.io/wsm-rs/gpu/).
+
+## Using `wsm` like `wsl`
+
+`wsm` accepts the same command shapes as `wsl.exe`, so scripts and muscle memory carry over.
 
 | WSL | Orchard | What it does |
 |---|---|---|
@@ -375,8 +324,6 @@ Right after installing, macOS asks whether the agent may use your host drives an
 
 Each imported instance gets its own disk, `wsm.toml`, and block of loopback ports, so several macOS instances can run side by side.
 
----
-
 ## iOS Simulator (`wsm ios`)
 
 Test iPhone and iPad apps and Mobile Safari from Windows or Linux. The Simulator ships with full Xcode, so install Xcode first (`wsm install Xcode_<version>.xip`, downloaded from [developer.apple.com](https://developer.apple.com/download/all/) with your Apple ID).
@@ -395,19 +342,17 @@ wsm ios shutdown
 
 `wsm ios boot` also applies `wsm sim-tune` (no bezel, reduced motion and transparency), which keeps the Simulator responsive on a virtual GPU.
 
----
+## AI agents driving Safari (`wsm mcp`)
 
-## AI Agents Driving Safari (`wsm mcp`)
+`wsm mcp` starts a stdio MCP server with 50 `@playwright/mcp`-compatible tools. It wakes macOS, starts `safaridriver` and forwards your local dev server to Safari.
 
-Orchard includes a built-in, zero-dependency stdio MCP server (`wsm mcp`) with **50 `@playwright/mcp`-compatible tools** driving **real Apple `Safari.app`** via `safaridriver` (automatically waking macOS, bootstrapping `safaridriver` + port forwarding, and exposing `localhost:<port>` dev servers).
-
-Add Orchard to any MCP client (Claude Code, Cursor, VS Code, Antigravity). For Claude Code:
+Add Orchard to any MCP client (Claude Code, Cursor, VS Code, Antigravity). For Claude Code, run the following command.
 
 ```bash
 claude mcp add orchard-safari -- wsm mcp
 ```
 
-Or add it to the client's JSON configuration:
+Or add it to the client's JSON configuration.
 
 ```json
 {
@@ -420,100 +365,109 @@ Or add it to the client's JSON configuration:
 }
 ```
 
-One-time macOS setup inside Safari: open **Safari -> Settings -> Developer** and enable **Allow remote automation**.
+In Safari, open **Safari -> Settings -> Developer** and enable **Allow remote automation**.
 
-Server options:
+### Server options
+
 - `--webdriver-url <URL>`: WebDriver endpoint (default `http://127.0.0.1:4444`, forwarded from macOS `safaridriver`).
 - `--output-dir <DIR>`: where screenshots, PDFs, and saved snapshots go (default `<temp>/wsm-mcp-output`). File names requested by the MCP client are confined to this directory, so a page under test cannot steer the agent into writing elsewhere on the host.
 - `browser_file_upload` accepts host paths: each file is copied into macOS (via the host bridge) before it is handed to Safari.
 
 The first tool call boots or resumes macOS if needed, which can take a few minutes from a cold start. Start the VM ahead of time with `wsm start` if your MCP client has a short tool timeout.
 
-Supported tool groups:
+<details>
+<summary>Supported tool groups</summary>
+
 - **Navigation & Tabs**: `browser_navigate`, `browser_navigate_back`, `browser_tabs`, `browser_resize`, `browser_wait_for`, `browser_close`
 - **Accessibility Snapshots & Media**: `browser_snapshot` (YAML ARIA tree with `[ref=eN]` handles and optional `[box=x,y,w,h]`), `browser_take_screenshot` (inline PNG), `browser_pdf_save`, `browser_console_messages`, `browser_network_requests`, `browser_evaluate`
 - **Interaction**: `browser_click`, `browser_type`, `browser_fill_form`, `browser_select_option`, `browser_hover`, `browser_drag`, `browser_press_key`, `browser_handle_dialog`, `browser_file_upload`
 - **Vision / Coordinate Mouse**: `browser_mouse_move_xy`, `browser_mouse_click_xy`, `browser_mouse_down`, `browser_mouse_up`, `browser_mouse_drag_xy`, `browser_mouse_wheel`
 - **Storage & Verification**: `browser_cookie_*`, `browser_localstorage_*`, `browser_sessionstorage_*`, `browser_verify_element_visible`, `browser_verify_text_visible`, `browser_verify_value`, `browser_verify_list_visible`, `browser_highlight`, `browser_hide_highlight`, `browser_generate_locator`, `browser_emulate_media`
 
----
+</details>
 
-## CLI Reference
+## CLI reference
 
-```text
-wsm doctor                                       Diagnose WHPX/KVM, Vulkan, reims-vgpu Metal 3, and QEMU readiness
-wsm install-os [--macos tahoe|sequoia|...]       First install: download macOS from Apple, create the disk, build OpenCore, boot the installer
-wsm setup [--download] [--rebuild-opencore]      Write wsm.toml, download the recovery image only, or rebuild the OpenCore image
-wsm start | stop | pause | resume                Manage the background macOS runtime via wsmd
-wsm status [--json]                              VM state, resources, agent and integration settings (`wsm --status`)
-wsm list | shutdown | export | import            WSL-style instance management (`-l -v`, `--shutdown`, `--export`, `--import`)
-wsm unregister <i> [--yes] | set-default <i>     Delete an instance / make it the default (`--unregister`, `-s`)
-wsm agent install | status | bootstrap           Install, inspect or first-time bootstrap orchard-agent (`wsm --update`)
-wsm mount-host                                   Mount host drives at /Volumes/Host now (normally automatic)
-wsm view                                         Open the full macOS desktop viewer
-wsm run <app|dmg|pkg|bundle-id> [args...]        Launch a macOS app seamlessly (auto-resumes & waits past boot)
-wsm safari [url] [--webdriver]                   Launch Safari for WebKit testing (+ optional safaridriver :4444)
-wsm mcp [--webdriver-url URL] [--output-dir DIR] Start Playwright-MCP-compatible stdio MCP server for real Safari
-wsm shell [--gui]                                Open an inline macOS zsh shell (or seamless Terminal.app with --gui)
-wsm apps [--sync-shortcuts]                      List installed macOS apps & sync Start Menu / .desktop launchers
-wsm install <file.dmg|pkg|app|zip|xip>           Install Apple packages into macOS (incl. Xcode first-launch)
-wsm exec [-u USER] [--cd DIR] -- <cmd> [args]    Execute a command inside macOS (also plain `wsm <cmd>`)
-wsm path <path> [--to-host]                      Translate Windows/Linux <-> macOS paths (wslpath-style)
-wsm resources [--cpus N] [--memory MiB] [--resolution WxH] [--ui-scale S]
-                                                 Inspect or update VM vCPUs, RAM, display resolution, and UI scale
-wsm trim [--force]                               Disable background macOS bloat daemons & Spotlight
-wsm ios setup | list | boot [device] | open <url> | install <app> | launch <id> | screenshot [file] | shutdown
-                                                 Run the iOS Simulator (needs full Xcode) as a native window
-wsm sim-tune                                     Optimize iOS Simulator / CoreSimulator for vGPU
-wsm autologin --user <u> --password <p>          Configure hands-free macOS automatic login (kcpassword)
-wsm register-shell                               Register Windows Explorer context menus for .dmg/.pkg/.app
-wsm compact                                      Reclaim unused blocks from macos.qcow2
-wsm upgrade-macos [--version X] [--fetch]        Upgrade macOS in-place (e.g. macOS 26 Tahoe)
-wsm vm-cmd                                       Print the exact configured QEMU WHPX/KVM command line
-wsm diagnostics                                  Generate a redacted diagnostics bundle for troubleshooting
-wsm gpu info | bench                             Inspect Vulkan vGPU & run multi-threaded benchmarks
-wsm bench-apps [dir] [--frames N]                Benchmark real .dmg/.pkg/.app packages + Safari
-```
+### Apps and files
 
----
+| Command | What it does |
+| --- | --- |
+| `wsm run <app\|dmg\|pkg\|bundle-id> [args...]` | Launch a macOS app seamlessly (auto-resumes & waits past boot) |
+| `wsm safari [url] [--webdriver]` | Launch Safari for WebKit testing (+ optional safaridriver :4444) |
+| `wsm shell [--gui]` | Open an inline macOS zsh shell (or seamless Terminal.app with --gui) |
+| `wsm apps [--sync-shortcuts]` | List installed macOS apps & sync Start Menu / .desktop launchers |
+| `wsm install <file.dmg\|pkg\|app\|zip\|xip>` | Install Apple packages into macOS (incl. Xcode first-launch) |
+| `wsm exec [-u USER] [--cd DIR] -- <cmd> [args]` | Run a command in macOS (also `wsm <cmd>`) |
+| `wsm path <path> [--to-host]` | Translate Windows/Linux <-> macOS paths (wslpath-style) |
+| `wsm mount-host` | Mount host drives at /Volumes/Host now (normally automatic) |
+| `wsm register-shell` | Register Windows Explorer context menus for .dmg/.pkg/.app |
 
-## Docker and CI Support
+### Setup and instances
 
-Docker packages the **Orchard subsystem runtime** (`wsmd`, `wsm`, QEMU x86_64, OVMF, Vulkan ICDs) for reproducible Linux desktops and CI/CD runners. The default compose service runs the in-process **simulator** backend as a smoke test of the control plane; running a real macOS guest in the container requires `/dev/kvm`, a provisioned disk image, and removing `--simulator` from the compose `command`:
+| Command | What it does |
+| --- | --- |
+| `wsm doctor` | Diagnose WHPX/KVM, Vulkan, reims-vgpu Metal 3, and QEMU readiness |
+| `wsm install-os [--macos tahoe\|sequoia\|...]` | First install: download macOS from Apple, create the disk, build OpenCore, boot the installer |
+| `wsm setup [--download] [--rebuild-opencore]` | Write wsm.toml, download the recovery image only, or rebuild the OpenCore image |
+| `wsm start \| stop \| pause \| resume` | Manage the background macOS runtime via wsmd |
+| `wsm status [--json]` | VM state, resources, agent and integration settings (`wsm --status`) |
+| `wsm list \| shutdown \| export \| import` | WSL-style instance management (`-l -v`, `--shutdown`, `--export`, `--import`) |
+| `wsm unregister <i> [--yes] \| set-default <i>` | Delete an instance / make it the default (`--unregister`, `-s`) |
+| `wsm agent install \| status \| bootstrap` | Install, inspect or first-time bootstrap orchard-agent (`wsm --update`) |
+| `wsm view` | Show the macOS desktop for setup or troubleshooting |
+| `wsm autologin --user <u> --password <p>` | Configure hands-free macOS automatic login (kcpassword) |
+
+### Development and diagnostics
+
+| Command | What it does |
+| --- | --- |
+| `wsm mcp [--webdriver-url URL] [--output-dir DIR]` | Start the Safari MCP server |
+| `wsm ios setup \| list \| boot [device] \| open <url> \| install <app> \| launch <id> \| screenshot [file] \| shutdown` | Run the iOS Simulator (needs full Xcode) as a native window |
+| `wsm sim-tune` | Optimize iOS Simulator / CoreSimulator for vGPU |
+| `wsm resources [--cpus N] [--memory MiB] [--resolution WxH] [--ui-scale S]` | Inspect or update CPUs, memory, resolution and scale |
+| `wsm trim [--force]` | Disable optional background services and Spotlight indexing |
+| `wsm compact` | Reclaim unused blocks from macos.qcow2 |
+| `wsm upgrade-macos [--version X] [--fetch]` | Upgrade macOS in-place (e.g. macOS 26 Tahoe) |
+| `wsm vm-cmd` | Print the exact configured QEMU WHPX/KVM command line |
+| `wsm diagnostics` | Generate a redacted diagnostics bundle for troubleshooting |
+| `wsm gpu info \| bench` | Inspect Vulkan vGPU & run multi-threaded benchmarks |
+| `wsm bench-apps [dir] [--frames N]` | Measure package inspection and simulated frame throughput |
+
+## Docker and CI support
+
+The [Docker image](Dockerfile) packages `wsm`, `wsmd`, QEMU, OVMF and Vulkan drivers. Run the [Compose](docker-compose.yml) smoke test with the built-in simulator.
 
 ```bash
 docker compose up --build
 ```
 
-- **Linux hosts & CI runners**: Passes `/dev/kvm`, `/dev/dri` (Vulkan GPU), and `/tmp/.X11-unix` / Wayland sockets into the container via [docker-compose.yml](docker-compose.yml).
-- **Windows hosts**: Use native `wsm.exe` / `wsmd.exe` for the lowest-latency Win32/DWM seamless desktop experience (macOS runs in WSL 2 QEMU with KVM, or on `reims-vgpu`).
-
----
+A macOS guest still needs hardware virtualization. On Linux, provide `/dev/kvm`, a provisioned disk and the relevant GPU and display sockets, then remove `--simulator` from the service command. On Windows, run `wsm.exe` and `wsmd.exe` directly for native windows. [Docker and CI guide](https://christophervr.github.io/wsm-rs/tutorials/docker-ci/)
 
 ## Architecture
 
+`wsm` sends commands to `wsmd` on the host. Inside macOS, `orchard-agent` launches apps, reports their windows and mounts host drives. The host compositor presents each app alongside your other windows.
+
 ```mermaid
-flowchart LR
-    subgraph Host["Windows (WHPX / Win32 / DirectComposition / WASAPI) or Linux (KVM / Wayland / PipeWire)"]
-        CLI["wsm CLI & Native Viewer"] -->|JSON-line RPC| Daemon["wsmd (Async Tokio Daemon)"]
-        Daemon --> Hypervisor["wsm-hypervisor (QEMU + reims-vgpu + QMP)"]
-        Daemon --> Compositor["wsm-compositor (Win32 / Wayland / X11)"]
-        Daemon --> VGPU["wsm-gpu (Rayon MSL->SPIR-V + 64x64 Tile Engine)"]
-        Daemon --> Integration["wsm-integration (Shortcuts, Clipboard, Audio, FS, .dmg/.pkg)"]
+flowchart TB
+    subgraph Host["Windows or Linux"]
+        CLI["wsm"] -->|JSON-line RPC| Daemon["wsmd"]
+        Daemon --> Runtime["QEMU with KVM or WHPX"]
+        Daemon --> Windows["Win32, Wayland or X11"]
+        Daemon --> Bridge["Files, clipboard and shortcuts"]
     end
-
-    subgraph Guest["macOS Guest Runtime (OpenCore + OVMF + reims-vgpu Metal 3)"]
-        Agent["orchard-agent / wsm-agent"]
-        Apps["Safari / Xcode / Zed / VS Code / Terminal"]
-        SafariDriver["safaridriver (:4444)"]
-        Agent <--> Apps
+    subgraph Guest["macOS"]
+        Agent["orchard-agent"] <--> Apps["Safari, Terminal and other apps"]
+        Driver["safaridriver"] --> Apps
     end
-
-    Daemon <==>|"WSM1 Binary Protocol (CRC32 + LZ4) + VNC/RFB + SHM"| Agent
-    CLI -.->|"WebDriver http://127.0.0.1:4444"| SafariDriver
+    Daemon <-->|WSM1| Agent
+    CLI -.->|WebDriver on port 4444| Driver
+    classDef host fill:#241d57,stroke:#afa2ff,color:#fff9ed
+    classDef guest fill:#541c48,stroke:#ff91a1,color:#fff9ed
+    class CLI,Daemon,Runtime,Windows,Bridge host
+    class Agent,Apps,Driver guest
 ```
 
----
+The display pipeline uses 64 × 64 tiles, CRC32 change detection and LZ4 compression. Optional `reims-vgpu` provides Metal 3 acceleration through Vulkan. See [GPU architecture](https://christophervr.github.io/wsm-rs/gpu/) for details.
 
 ## Benchmarks
 
@@ -543,24 +497,23 @@ Real `.dmg` files are inspected on the host; app launches and frames run on the 
 | **1080p Surface (510 tiles, 7.91 MiB)** | 16 (`rayon`) | **1.14 ms** | **0.13 ms diff + 0.22 ms LZ4** | **96.4%** (2,461 B wire) |
 | **4K Surface (2040 tiles, 31.64 MiB)** | 16 (`rayon`) | **3.21 ms** | **0.47 ms diff + 0.28 ms LZ4** | **99.1%** (2,461 B wire) |
 
----
-
 ## Releases and CI
 
-- **CI ([.github/workflows/ci.yml](.github/workflows/ci.yml))** runs on every push and pull request, on `windows-latest` and `ubuntu-latest`: style checks, `cargo test --workspace`, `cargo clippy --workspace --all-targets` (`-D clippy::correctness`), release builds, `wsm doctor` and `wsm gpu bench`.
-- **Release ([.github/workflows/release.yml](.github/workflows/release.yml))** runs when a `v*` tag is pushed. It builds the downloads listed under [Manual download](#manual-download), `install.ps1` / `install.sh`, `SHA256SUMS.txt`, and the GHCR Docker image. The release notes come from this version's section in [CHANGELOG.md](CHANGELOG.md) followed by the install guide in [.github/release-notes.md](.github/release-notes.md).
+[![CI](https://github.com/ChristopherVR/wsm-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/ChristopherVR/wsm-rs/actions/workflows/ci.yml)
+[![Release](https://github.com/ChristopherVR/wsm-rs/actions/workflows/release.yml/badge.svg)](https://github.com/ChristopherVR/wsm-rs/actions/workflows/release.yml)
 
-To publish a release, add a section for the version to `CHANGELOG.md`, bump `version` in `Cargo.toml`, then:
+[CI](.github/workflows/ci.yml) checks style, runs the Rust tests and builds the workspace on Windows and Linux. Building from source requires [Rust 1.88 or newer](https://rustup.rs/).
 
-```bash
-git tag v0.1.2
-git push origin v0.1.2
-```
+After CI passes on `main`, the [release workflow](.github/workflows/auto-release.yml) checks for changes that ship to users. It bumps the version, dates the [changelog](CHANGELOG.md) and tags the release. Documentation-only changes skip the release. The [packaging workflow](.github/workflows/release.yml) publishes [downloads](https://github.com/ChristopherVR/wsm-rs/releases/latest), checksums, installers and a container image.
 
----
+[Contributing](https://christophervr.github.io/wsm-rs/contributing/) · [Report an issue](https://github.com/ChristopherVR/wsm-rs/issues) · [Release notes](https://github.com/ChristopherVR/wsm-rs/releases)
 
 ## License
 
 Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
 Orchard is inspired by [mxhm11cr/WSM](https://github.com/mxhm11cr/WSM) (Apache-2.0). Release downloads contain only Orchard's own code. QEMU, the UEFI firmware and OpenCore are installed from their publishers (your distribution, the QEMU for Windows build, and the OpenCorePkg release) and are not redistributed by Orchard. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Apple, macOS, Safari, Xcode, Metal and Finder are trademarks of Apple Inc.
+
+<p align="center"><a href="https://christophervr.github.io/wsm-rs/"><img src="docs/assets/apple.svg" width="32" alt="Orchard documentation"></a></p>
