@@ -34,14 +34,20 @@ $me = gh api user --jq .login
 if ($LASTEXITCODE -ne 0 -or -not $me) { throw "Could not read the signed-in GitHub account." }
 
 $titleRe = '^' + [regex]::Escape($PackageId) + ' version (\d+(\.\d+){1,3})$'
-$open = gh pr list -R $Repo --author $me --state open --limit 100 --json number,title | ConvertFrom-Json
+$listing = gh pr list -R $Repo --author $me --state open --limit 100 --json number,title
+if ($LASTEXITCODE -ne 0) { throw "Could not list open $PackageId pull requests in $Repo." }
+$open = $listing | ConvertFrom-Json
 $mine = @($open | Where-Object { $_.title -match $titleRe } | ForEach-Object {
     $null = $_.title -match $titleRe
     [pscustomobject]@{ Number = $_.number; Version = [version]$Matches[1] }
 })
 
 $newest = $mine | Where-Object { $_.Version -eq $current } | Select-Object -First 1
-$replacement = if ($newest) { "#$($newest.Number) (version $Version)" } else { "version $Version" }
+if (-not $newest -or $newest.Number -le 0) {
+    Write-Warning "No open $PackageId pull request found for version $Version; no older pull requests were closed."
+    exit 0
+}
+$replacement = "#$($newest.Number) (version $Version)"
 
 $older = @($mine | Where-Object { $_.Version -lt $current })
 if (-not $older) { Write-Host "No older open $PackageId pull requests."; exit 0 }
