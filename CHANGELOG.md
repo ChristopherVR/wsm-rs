@@ -3,6 +3,13 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Fixed
+- On Windows without reims-vgpu, wsmd chose Windows QEMU (WHPX) whenever a single `wsl -e test -e /dev/kvm` check failed (WSL starting or busy). That QEMU cannot boot macOS: the VM stayed on the Apple logo and orchard-agent never answered. The check is now tried three times, and a disk inside Orchard's WSL distribution is never started on WHPX; wsmd says what to do instead.
+- The port check before a command moved this instance's agent, VNC and WebDriver ports (by 100) while its own VM held them, when macOS was still booting and no wsmd was watching it. Every later command then looked for orchard-agent on a port nothing listened on ("orchard-agent is not reachable at 127.0.0.1:48101"). Ports now stay put while the instance's QEMU answers on its control socket. If yours moved, set `guest_agent_addr`, `vnc_addr` and `webdriver_port` in wsm.toml back to the values in the running QEMU's command line, or run `wsm shutdown` and start again.
+- `wsm upgrade-macos` now resumes a paused VM (or starts a stopped one) and waits for orchard-agent, like other macOS commands.
+
 ## [0.1.10] - 2026-12-14
 
 **Upgrading:** a VM installed with an older release (for example `--macos sequoia`) moves to macOS 26 Tahoe with `wsm upgrade-macos`. Current App Store apps and Xcode 26 need macOS 26.

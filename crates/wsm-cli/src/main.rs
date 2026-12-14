@@ -782,6 +782,16 @@ fn may_start_vm(cmd: &Commands) -> bool {
     )
 }
 
+/// This instance's QEMU answers on its private QMP socket: the VM process is up, whatever
+/// orchard-agent says. On Windows QEMU runs natively or inside WSL 2, so both are tried.
+fn instance_qmp_alive(daemon: &wsm_core::DaemonConfig) -> bool {
+    let mut endpoints = vec![daemon.qmp_endpoint(false)];
+    if cfg!(windows) && !matches!(endpoints[0], wsm_core::QmpEndpoint::Tcp(_)) {
+        endpoints.push(daemon.qmp_endpoint(true));
+    }
+    endpoints.iter().any(|ep| wsm_hypervisor::BlockingQmp::connect(ep).is_ok())
+}
+
 /// Port preflight (like WSM's SSH port move, PR #118): every loopback port this instance uses
 /// (wsmd control, orchard-agent, QMP, VNC, WebDriver, host bridge) must be free and outside the
 /// ranges Windows reserved for Hyper-V / WSL2 / WinNAT. A taken default moves to a free port
@@ -830,7 +840,23 @@ async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<()> 
     let avoid = wsl::other_instance_ports(cfg_path);
     let old_control = config.daemon.control_addr.clone();
     let mut daemon = config.daemon.clone();
-    match plan_port_moves(&mut daemon, &excluded, &avoid, &ours, host_port_free) {
+    let plan = plan_port_moves(&mut daemon, &excluded, &avoid, &ours, host_port_free);
+    // Before moving anything, make sure the "taken" ports are not this instance's own VM: QEMU
+    // holds the agent, VNC and WebDriver forwards while macOS boots (agent not answering yet),
+    // while it is paused, and while no wsmd is watching it. Moving them then points every
+    // command at ports nothing listens on.
+    if !matches!(&plan, Ok(m) if m.is_empty()) {
+        let ours = config.daemon.clone();
+        let alive = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || instance_qmp_alive(&ours)),
+        )
+        .await;
+        if matches!(alive, Ok(Ok(true))) {
+            return Ok(());
+        }
+    }
+    match plan {
         Ok(moves) if moves.is_empty() => Ok(()),
         Ok(moves) => {
             for m in &moves {
@@ -1493,6 +1519,13 @@ async fn run() -> Result<()> {
         }
         Commands::Macos27 { action } => macos27::run(config, &cfg_path, action).await,
         Commands::UpgradeMacos { version, fetch, list, accept_macos_license } => {
+            // Wake a paused VM (or start a stopped one) and wait for orchard-agent.
+            if !ensure_guest_ready(&config).await {
+                anyhow::bail!(
+                    "orchard-agent is not reachable at {}. Sign in to macOS (`wsm view`) and try again.",
+                    config.daemon.guest_agent_addr
+                );
+            }
             parity::cmd_upgrade_macos(&config, version, fetch, list, accept_macos_license)
         }
         Commands::Exec {

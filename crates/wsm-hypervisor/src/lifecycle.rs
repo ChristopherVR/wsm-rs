@@ -99,6 +99,24 @@ impl InnerState {
 /// Make `path` usable as a QEMU AF_UNIX listening socket: its directory is created private to
 /// the current user, a stale socket file from a previous QEMU is removed, and the path must fit
 /// `sun_path`.
+/// Why `config`'s disk cannot start on `hypervisor`: a disk inside a WSL distribution
+/// (`\\wsl.localhost\...` or `\\wsl$\...`) on stock WHPX QEMU, which cannot boot macOS.
+fn wsl_disk_needs_wsl(config: &WsmConfig, hypervisor: wsm_core::HypervisorKind) -> Option<String> {
+    if hypervisor != wsm_core::HypervisorKind::Whpx || reims_runtime_installed(config, hypervisor) {
+        return None;
+    }
+    let disk = config.vm.disk_image.to_string_lossy().to_ascii_lowercase();
+    if !(disk.starts_with(r"\\wsl.localhost\") || disk.starts_with(r"\\wsl$\")) {
+        return None;
+    }
+    Some(format!(
+        "{} is inside WSL and needs the WSL2 (KVM) backend, but WSL did not answer when wsmd \
+         started, so it chose Windows QEMU (WHPX), which cannot boot macOS. Check `wsl --status`, \
+         then run `wsm shutdown` and `wsm start` again.",
+        config.vm.disk_image.display()
+    ))
+}
+
 fn prepare_unix_socket(path: &std::path::Path) -> Result<()> {
     let len = path.as_os_str().len();
     if len > wsm_core::config::MAX_UNIX_SOCKET_PATH {
@@ -290,6 +308,14 @@ impl VmLifecycleManager {
             let mut guard = self.inner.write();
             guard.state = VmState::Stopped;
             guard.last_exit = Some(e.to_string());
+            bail!("{e}");
+        }
+        // A disk in Orchard's WSL distribution was installed for WSL2/KVM. Stock QEMU on WHPX
+        // (chosen only when WSL did not answer) stops at the Apple logo with it: refuse instead.
+        if let Some(e) = wsl_disk_needs_wsl(&self.config, self.caps.hypervisor) {
+            let mut guard = self.inner.write();
+            guard.state = VmState::Stopped;
+            guard.last_exit = Some(e.clone());
             bail!("{e}");
         }
         if let Err(e) = wsm_core::config::ensure_ovmf_vars(&self.config.vm) {
@@ -580,6 +606,20 @@ impl VmLifecycleManager {
 mod tests {
     use super::*;
     use wsm_core::detect_host_capabilities;
+
+    #[test]
+    fn a_wsl_disk_is_not_started_on_stock_whpx() {
+        use wsm_core::HypervisorKind;
+        let mut cfg = WsmConfig::default();
+        cfg.vm.reims_rom = None;
+        cfg.vm.disk_image = r"\\wsl.localhost\Orchard\var\lib\orchard\images\x\macos.qcow2".into();
+        assert!(wsl_disk_needs_wsl(&cfg, HypervisorKind::Whpx).is_some());
+        assert!(wsl_disk_needs_wsl(&cfg, HypervisorKind::WslKvm).is_none());
+        cfg.vm.disk_image = r"\\wsl$\Orchard\macos.qcow2".into();
+        assert!(wsl_disk_needs_wsl(&cfg, HypervisorKind::Whpx).is_some());
+        cfg.vm.disk_image = r"D:\Orchard\macos.qcow2".into();
+        assert!(wsl_disk_needs_wsl(&cfg, HypervisorKind::Whpx).is_none());
+    }
 
     fn simulator() -> Arc<VmLifecycleManager> {
         Arc::new(VmLifecycleManager::new(

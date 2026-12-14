@@ -126,12 +126,19 @@ fn detect_hypervisor(prefer_native_reims: bool) -> (HypervisorKind, bool) {
             return (HypervisorKind::Whpx, true);
         }
 
-        // Fallback: WSL2 nested KVM (/dev/kvm) when reims-vgpu is not installed.
-        let wsl_kvm = crate::wsl::command()
-            .args(["-e", "test", "-e", "/dev/kvm"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        // Fallback: WSL2 nested KVM (/dev/kvm) when reims-vgpu is not installed. Stock QEMU on
+        // WHPX does not boot macOS (it stops at the Apple logo), so one failed probe (WSL still
+        // starting, or busy) must not pick it: try a few times first.
+        let wsl_kvm = (0..3).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            crate::wsl::command()
+                .args(["-e", "test", "-e", "/dev/kvm"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
         if wsl_kvm {
             return (HypervisorKind::WslKvm, true);
         }
