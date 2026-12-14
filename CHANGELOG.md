@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.15] - 2026-12-14
 
 ### Added
 - Setup stage names, recovery prompts and subsystem startup progress support 12 languages. Set `WSM_LANG` to override the host language.
