@@ -156,7 +156,7 @@ async fn sign_in(config: &WsmConfig, account: Option<String>, no_view: bool) -> 
     Ok(())
 }
 
-fn connect_qmp(config: &WsmConfig) -> Result<wsm_hypervisor::BlockingQmp> {
+pub(crate) fn connect_qmp(config: &WsmConfig) -> Result<wsm_hypervisor::BlockingQmp> {
     let mut eps = vec![config.daemon.qmp_endpoint(false)];
     if cfg!(windows) && !matches!(eps[0], wsm_core::QmpEndpoint::Tcp(_)) {
         eps.push(config.daemon.qmp_endpoint(true));

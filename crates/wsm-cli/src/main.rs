@@ -1532,7 +1532,7 @@ async fn run() -> Result<()> {
                     config.daemon.guest_agent_addr
                 );
             }
-            parity::cmd_upgrade_macos(&config, version, fetch, list, accept_macos_license)
+            parity::cmd_upgrade_macos(&config, version, fetch, list, accept_macos_license).await
         }
         Commands::Exec {
             user,
@@ -1988,17 +1988,17 @@ struct InstallOsOptions {
 }
 
 /// Where downloaded full installers are kept: shared by every instance.
-fn installer_cache_dir() -> PathBuf {
+pub(crate) fn installer_cache_dir() -> PathBuf {
     wsm_core::default_data_dir().join("cache").join("macos-installers")
 }
 
 /// Find or download Apple's full installer for `release` on the host, and record it for the
 /// install (see `setup_state::installer_link`). Every problem (offline, no space, Apple's
 /// servers) is reported and leaves the install to download macOS inside Recovery as before.
-async fn prepare_full_installer(release: MacOsRelease) -> Option<(PathBuf, u64)> {
+pub(crate) async fn prepare_full_installer(release: MacOsRelease) -> Option<(PathBuf, u64)> {
     use wsm_integration::apple_installer;
     let dir = installer_cache_dir();
-    println!("[4/4] Apple's full {} installer (downloaded once on this PC, then reused)...", release.display_name());
+    println!("Apple's full {} installer (downloaded once on this PC, then reused)...", release.display_name());
     let inst = match apple_installer::latest(release).await {
         Ok(i) => i,
         Err(e) => {
@@ -2302,7 +2302,10 @@ async fn cmd_install_os(
         let pkg = match supplied {
             Some(pkg) => Some(pkg),
             None if opts.no_installer_cache => None,
-            None => prepare_full_installer(release).await,
+            None => {
+                print!("[4/4] ");
+                prepare_full_installer(release).await
+            }
         };
         setup_state::set_installer_link(&data_dir, pkg.as_ref().map(|(p, n)| (p.as_path(), *n)))?;
     }
