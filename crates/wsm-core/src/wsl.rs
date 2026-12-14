@@ -125,6 +125,12 @@ pub fn qmp_command(socket: &str) -> std::process::Command {
     c
 }
 
+/// Shell script (run as root) that makes `/dev/kvm` exist and exits 0 when it does. WSL kernels
+/// from 6.18 build KVM as modules and load neither `kvm_amd` nor `kvm_intel` at boot, so
+/// `/dev/kvm` is missing until one is loaded, though nested virtualization works.
+pub const LOAD_KVM_SCRIPT: &str =
+    "[ -e /dev/kvm ] || modprobe kvm_amd 2>/dev/null || modprobe kvm_intel 2>/dev/null; [ -e /dev/kvm ]";
+
 /// `wsl` with the distribution selected.
 pub fn command() -> std::process::Command {
     let mut c = std::process::Command::new("wsl");

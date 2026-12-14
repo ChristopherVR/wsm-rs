@@ -3,6 +3,12 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Fixed
+- macOS could not start on the WSL2 backend with WSL kernel 6.18 (WSL 3.0.5): that kernel builds KVM as a module and loads neither `kvm_amd` nor `kvm_intel`, so `/dev/kvm` was missing although nested virtualization works. Orchard now loads the module before it checks for `/dev/kvm` and before it starts QEMU.
+- `wsm upgrade-macos` failed at the download with "invalid timeout_secs": it asked orchard-agent for more than its 2-hour limit.
+
 ## [0.1.11] - 2026-12-14
 
 ### Fixed

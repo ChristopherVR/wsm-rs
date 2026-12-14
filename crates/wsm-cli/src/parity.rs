@@ -816,7 +816,7 @@ pub fn cmd_upgrade_macos(
             "softwareupdate --fetch-full-installer --full-installer-version '{}' 2>&1",
             target.replace('\'', "")
         );
-        let (code, stdout, stderr) = exec_agent_long(&agent, &cmd, Duration::from_secs(3 * 3600))?;
+        let (code, stdout, stderr) = exec_agent_long(&agent, &cmd, Duration::from_secs(7200))?; // the agent's longest timeout
         print!("{stdout}");
         if !stderr.is_empty() {
             eprint!("{stderr}");

@@ -344,7 +344,7 @@ impl VmLifecycleManager {
         );
 
         let child = if backend == VmBackendKind::QemuWslKvm {
-            // Enable kvm.ignore_msrs=1 (macOS reads MSRs KVM does not emulate) and, only if the
+            // Load the KVM module when WSL's kernel has not (see `LOAD_KVM_SCRIPT`), enable kvm.ignore_msrs=1 (macOS reads MSRs KVM does not emulate) and, only if the
             // default WSL user cannot open /dev/kvm yet, grant it access. The check reads the mode
             // bits: `[ -w ]` runs as root here and is always true, which left /dev/kvm at 0660
             // (root:kvm) and QEMU failing with "Permission denied". Never kill other QEMUs: this
@@ -355,7 +355,10 @@ impl VmLifecycleManager {
                     "root",
                     "bash",
                     "-c",
-                    "echo 1 > /sys/module/kvm/parameters/ignore_msrs; [ \"$(stat -c %a /dev/kvm)\" = 666 ] || chmod 666 /dev/kvm",
+                    &format!(
+                        "{}; echo 1 > /sys/module/kvm/parameters/ignore_msrs; [ \"$(stat -c %a /dev/kvm)\" = 666 ] || chmod 666 /dev/kvm",
+                        wsm_core::wsl::LOAD_KVM_SCRIPT
+                    ),
                 ])
                 .status()
                 .await;

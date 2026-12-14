@@ -134,7 +134,7 @@ fn detect_hypervisor(prefer_native_reims: bool) -> (HypervisorKind, bool) {
                 std::thread::sleep(std::time::Duration::from_secs(3));
             }
             crate::wsl::command()
-                .args(["-e", "test", "-e", "/dev/kvm"])
+                .args(["-u", "root", "-e", "sh", "-c", crate::wsl::LOAD_KVM_SCRIPT])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)

@@ -262,7 +262,8 @@ fn check_windows_runtime() {
         return;
     }
     let wsl_ok = Command::new("wsl.exe")
-        .args(["-e", "sh", "-c", "command -v qemu-system-x86_64 >/dev/null && test -e /dev/kvm"])
+        .args(["-u", "root", "-e", "sh", "-c"])
+        .arg(format!("command -v qemu-system-x86_64 >/dev/null && {{ {}; }}", wsm_core::wsl::LOAD_KVM_SCRIPT))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
