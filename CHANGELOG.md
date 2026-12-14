@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.14] - 2026-12-14
 
 ### Changed
 - `wsm upgrade-macos` gets Apple's macOS 26 installer on the host, the way `wsm install-os` does (several connections, checked against Apple's integrity data, cached for later installs and instances), and plugs it into the running VM as a read-only USB disk instead of downloading about 17.5 GB through the VM's network. That network measured 7.7 MB/s (about 38 minutes for the installer); the host download ran at 52 MiB/s on a test PC. If the disk cannot be used, macOS downloads the installer as before.
