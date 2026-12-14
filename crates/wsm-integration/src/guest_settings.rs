@@ -170,6 +170,10 @@ defaults write com.apple.screensaver askForPassword -int 0
 if (( admin )); then
   ds=$(pmset -g 2>/dev/null | awk '$1 == "displaysleep" {{ print $2; exit }}')
   [[ "$ds" == 0 ]] || S pmset -a displaysleep 0 >/dev/null 2>&1
+  # Hibernation off: OpenCore's patch makes kern.hv_vmm_present read the hibernation count,
+  # which must stay 0 for Apple Account sign-in (see opencore::hide_vmm_patches).
+  hm=$(pmset -g 2>/dev/null | awk '$1 == "hibernatemode" {{ print $2; exit }}')
+  [[ "$hm" == 0 ]] || S pmset -a hibernatemode 0 >/dev/null 2>&1
   S defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true >/dev/null 2>&1
 fi
 

@@ -3,6 +3,14 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+**Upgrading:** to sign in to an Apple Account in an existing VM, shut macOS down and run `wsm setup --rebuild-opencore` once. The machine keeps its serial number, board serial, UUID and ROM.
+
+### Fixed
+- Signing in to an Apple Account (System Settings, Messages, FaceTime, the App Store, `wsm apple-id sign-in`) failed with "An unknown error occurred" before the password was checked: macOS 14 and later refuse to provision a machine that reports a hypervisor (`AKAnisetteError -8008` in the log). Orchard's OpenCore image now makes `kern.hv_vmm_present` read 0, and orchard-agent turns hibernation off, which that relies on. Turn it off with `[vm] hide_hypervisor = false` and `wsm setup --rebuild-opencore`.
+- `wsm apple-id sign-in` typed the account into nothing on macOS 15: System Settings opens the sign-in pane without focusing the email field. It now clicks the field first.
+
 ## [0.1.8] - 2026-12-14
 
 **Upgrading:** to use iMessage or FaceTime in an existing VM, shut macOS down and run `wsm setup --rebuild-opencore` once. The machine keeps its UUID and ROM and gets a real serial number and board serial.

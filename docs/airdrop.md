@@ -24,6 +24,8 @@ wsm apple-id sign-in
 
 It starts macOS if needed, opens **System Settings > Sign in with your Apple Account**, opens the macOS window (`wsm view --desktop`) and types the account. Type your password in that window, then the verification code Apple sends to your other devices. Orchard never stores the password. To have it typed as well, set `WSM_APPLE_ID_PASSWORD` for that one command (it is read from the environment only, never from `wsm.toml`).
 
+If sign-in says **An unknown error occurred** right after the password, the VM is from Orchard 0.1.8 or earlier: macOS refuses Apple Account sign-in on a machine that reports a hypervisor. Shut macOS down, run `wsm setup --rebuild-opencore` once and start it again. The new OpenCore image makes `kern.hv_vmm_present` read 0 (check with `wsm exec sysctl kern.hv_vmm_present`); the machine keeps its serial number and other identifiers.
+
 If macOS asks for this Mac's own password, it is in `runtime/macos-account.json` in Orchard's data folder.
 
 `wsm apple-id status` shows the account macOS is signed in to. Messages and FaceTime sign in with the same account the first time you open them.

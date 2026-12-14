@@ -2530,7 +2530,7 @@ async fn cmd_init(config: &WsmConfig, cfg_path: &Path, write_opencore: bool) -> 
         // The config.plist a new boot image would get (SMBIOS identity of the current image
         // when it is one Orchard built). Needs the OpenCorePkg release, so offline is not fatal.
         use wsm_integration::opencore::{opencore_cache_dir, render_config_plist};
-        match render_config_plist(&config.vm.opencore_image, &opencore_cache_dir()).await {
+        match render_config_plist(&config.vm.opencore_image, &opencore_cache_dir(), config.vm.hide_hypervisor).await {
             Ok(plist_xml) => {
                 std::fs::write(&oc_path, plist_xml)?;
                 println!("Generated OpenCore profile at {}", oc_path.display());
@@ -2559,7 +2559,7 @@ async fn provision_opencore(config: &mut WsmConfig, rebuild: bool) -> Result<()>
             "Building the OpenCore boot image from OpenCorePkg {OPENCORE_VERSION} (acidanthera, BSD-3-Clause)..."
         );
     }
-    let status = ensure_opencore_image(&configured, &opencore_cache_dir(), rebuild)
+    let status = ensure_opencore_image(&configured, &opencore_cache_dir(), rebuild, config.vm.hide_hypervisor)
         .await
         .context("could not provision the OpenCore boot image")?;
     if status.built {

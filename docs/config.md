@@ -124,6 +124,7 @@ Every key the current code defines. "Required" keys must be present in the file;
 | `idle_pause_secs` | integer | `300` | Pause the idle VM after this many seconds. `0` disables auto-pause. Required. |
 | `idle_shutdown_secs` | integer | `0` | Shut down a VM that has been auto-paused this many seconds. `0` disables. Optional. |
 | `localhost_forwarding` | boolean | `true` | Forward TCP servers listening in macOS to the same port on host `127.0.0.1`. See [Networking](networking.md#reach-macos-servers-from-the-host). Optional. |
+| `hide_hypervisor` | boolean | `true` | Make `kern.hv_vmm_present` read 0 in macOS with a kernel patch in the OpenCore image. macOS 14 and later refuse Apple Account sign-in (iCloud, Messages, FaceTime, App Store) on a machine that reports a hypervisor. Changes take effect after `wsm setup --rebuild-opencore`. Optional. |
 | `enable_iothreads` | boolean | `true` | Give the disk its own QEMU I/O thread. Not applied with `reims-vgpu`. Required. |
 | `pin_vcpus` | boolean | `true` | Not used. Required. |
 
@@ -288,6 +289,7 @@ memory_mb = 16384
 idle_pause_secs = 600
 idle_shutdown_secs = 3600
 localhost_forwarding = true
+hide_hypervisor = true
 
 [compositor]
 keyboard_remap = "swap-cmd-ctrl"

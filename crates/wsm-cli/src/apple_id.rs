@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use wsm_core::WsmConfig;
-use wsm_integration::agent::AgentClient;
+use wsm_integration::agent::{AgentClient, GuestWindowInfo};
 
 /// System Settings, Apple Account pane (macOS 13 and later).
 const APPLE_ACCOUNT_PANE: &str = "x-apple.systempreferences:com.apple.systempreferences.AppleIDSettings";
@@ -117,12 +117,20 @@ async fn sign_in(config: &WsmConfig, account: Option<String>, no_view: bool) -> 
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 
-    // The sheet opens with the email field focused: type the account, then Return.
+    // macOS 15 opens the pane without focusing the email field (typing went nowhere): click it.
+    let field = email_field(&agent);
+    if field.is_none() {
+        eprintln!("warning: could not find the System Settings window; click the email field if the account does not appear");
+    }
     let cfg = config.clone();
     let acct = account.clone();
     let pw = password.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut q = connect_qmp(&cfg)?;
+        if let Some((fx, fy)) = field {
+            q.click(fx, fy)?;
+            std::thread::sleep(Duration::from_millis(400));
+        }
         let pace = wsm_hypervisor::keys::TypingPace::default().slower(2);
         q.type_text(&acct, pace)?;
         q.key_chord(&["ret"], Duration::from_millis(60))?;
@@ -163,9 +171,57 @@ fn connect_qmp(config: &WsmConfig) -> Result<wsm_hypervisor::BlockingQmp> {
     bail!("could not reach the VM's keyboard (QMP): {last}")
 }
 
+/// Where the email field of the sign-in pane is, as fractions of the screen for a QMP click.
+fn email_field(agent: &AgentClient) -> Option<(f64, f64)> {
+    let screen = agent
+        .exec_shell(
+            "/usr/bin/osascript -l JavaScript -e 'ObjC.import(\"AppKit\"); var f=$.NSScreen.mainScreen.frame; f.size.width+\"x\"+f.size.height'",
+            Duration::from_secs(20),
+        )
+        .ok()?;
+    let (w, h) = screen.stdout.trim().split_once('x')?;
+    let (w, h): (f64, f64) = (w.parse().ok()?, h.parse().ok()?);
+    let windows = agent.list_all_windows().ok()?;
+    let win = windows
+        .iter()
+        .filter(|x| x.owner == "System Settings" && x.layer == 0)
+        .max_by_key(|x| u64::from(x.w) * u64::from(x.h))?;
+    email_field_point(win, w, h)
+}
+
+/// The field is centred in the pane right of System Settings' 216-point sidebar, 85 points below
+/// the window's middle (measured on macOS 15.8 in a 715x625 window at (282, 64): the field's
+/// centre is (747, 461)).
+fn email_field_point(win: &GuestWindowInfo, screen_w: f64, screen_h: f64) -> Option<(f64, f64)> {
+    if screen_w <= 0.0 || screen_h <= 0.0 || win.w <= 216 {
+        return None;
+    }
+    let x = f64::from(win.x) + (216.0 + f64::from(win.w)) / 2.0;
+    let y = f64::from(win.y) + f64::from(win.h) / 2.0 + 85.0;
+    Some(((x / screen_w).clamp(0.0, 1.0), (y / screen_h).clamp(0.0, 1.0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn email_field_is_centred_in_the_sign_in_pane() {
+        let win = GuestWindowInfo {
+            id: 1,
+            owner: "System Settings".into(),
+            title: "Sign in".into(),
+            x: 282,
+            y: 64,
+            w: 715,
+            h: 625,
+            layer: 0,
+        };
+        let (fx, fy) = email_field_point(&win, 1280.0, 800.0).unwrap();
+        assert!((fx * 1280.0 - 747.0).abs() < 2.0, "{}", fx * 1280.0);
+        assert!((fy * 800.0 - 461.0).abs() < 2.0, "{}", fy * 800.0);
+        assert_eq!(email_field_point(&win, 0.0, 800.0), None);
+    }
 
     #[test]
     fn account_comes_from_flag_then_env_then_config() {

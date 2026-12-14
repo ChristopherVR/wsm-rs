@@ -238,12 +238,26 @@ pub fn generate_opencore_config_plist_with(
     identity: &MachineIdentity,
     macos27: bool,
 ) -> Result<Vec<u8>> {
+    generate_opencore_config_plist_opts(sample_plist, identity, macos27, true)
+}
+
+/// [`generate_opencore_config_plist_with`]; `hide_hypervisor` adds [`hide_vmm_patches`]
+/// (`vm.hide_hypervisor`).
+pub fn generate_opencore_config_plist_opts(
+    sample_plist: &[u8],
+    identity: &MachineIdentity,
+    macos27: bool,
+    hide_hypervisor: bool,
+) -> Result<Vec<u8>> {
     let mut root = Value::from_reader(Cursor::new(sample_plist))
         .context("OpenCorePkg Sample.plist is not a valid property list")?;
     let dict = root
         .as_dictionary_mut()
         .context("OpenCorePkg Sample.plist root is not a dictionary")?;
     apply_orchard_config(dict, identity)?;
+    if !hide_hypervisor {
+        set_kernel_patches(dict, Vec::new())?;
+    }
     if macos27 {
         apply_macos27_boot_config(dict)?;
     }
@@ -292,12 +306,13 @@ fn apply_orchard_config(root: &mut Dictionary, id: &MachineIdentity) -> Result<(
         q.insert("ResizeAppleGpuBars".into(), i(-1));
     }
 
-    // Kernel: no kexts, CPUID spoof for the virtual CPU.
+    // Kernel: no kexts, CPUID spoof for the virtual CPU, `kern.hv_vmm_present` hidden.
     {
         let kernel = dict(root, "Kernel")?;
-        for k in ["Add", "Block", "Force", "Patch"] {
+        for k in ["Add", "Block", "Force"] {
             kernel.insert(k.into(), Value::Array(vec![]));
         }
+        kernel.insert("Patch".into(), Value::Array(hide_vmm_patches()));
         let emulate = dict(kernel, "Emulate")?;
         emulate.insert(
             "Cpuid1Data".into(),
@@ -564,6 +579,57 @@ pub fn apply_macos27_sip(root: &mut Dictionary) -> Result<()> {
     Ok(())
 }
 
+fn set_kernel_patches(root: &mut Dictionary, patches: Vec<Value>) -> Result<()> {
+    dict(root, "Kernel")?.insert("Patch".into(), Value::Array(patches));
+    Ok(())
+}
+
+/// Kernel patches that make `kern.hv_vmm_present` read 0.
+///
+/// Since macOS 14 the Apple Account service (akd) refuses to provision a machine that reports a
+/// hypervisor: sign-in fails with "An unknown error occurred" and the log shows
+/// `Provisioning failed. No Anisette for you today! AKAnisetteError -8008` before the password
+/// is checked. These swap the names of the `hv_vmm_present` and `hibernatecount` sysctls in the
+/// kernel's string table (both 14 bytes), so the first reads the hibernation count: 0 while
+/// hibernation is off, which orchard-agent's guest settings keep. The kernel itself still sees
+/// the hypervisor CPUID bit. A point release that moves these strings only stops the patch from
+/// matching; OpenCore then boots unpatched. From the Proxmox community (forum.proxmox.com
+/// thread 153301, post 697832).
+fn hide_vmm_patches() -> Vec<Value> {
+    let patch = |comment: &str, min_kernel: &str, find: &[u8], replace: &[u8]| {
+        entry(&[
+            ("Arch", s("x86_64")),
+            ("Base", s("")),
+            ("Comment", s(comment)),
+            ("Count", i(1)),
+            ("Enabled", b(true)),
+            ("Find", data(find)),
+            ("Identifier", s("kernel")),
+            ("Limit", i(0)),
+            ("Mask", data(&[])),
+            ("MaxKernel", s("")),
+            ("MinKernel", s(min_kernel)),
+            ("Replace", data(replace)),
+            ("ReplaceMask", data(&[])),
+            ("Skip", i(0)),
+        ])
+    };
+    vec![
+        patch(
+            "Orchard: kern.hv_vmm_present reads 0 (1 of 2)",
+            "20.4.0",
+            b"hibernatehidready\0hibernatecount\0",
+            b"hibernatehidready\0hv_vmm_present\0",
+        ),
+        patch(
+            "Orchard: kern.hv_vmm_present reads 0 (2 of 2)",
+            "22.0.0",
+            b"boot session UUID\0hv_vmm_present\0",
+            b"boot session UUID\0hibernatecount\0",
+        ),
+    ]
+}
+
 /// Child dictionary `key` of `parent`, created when missing.
 fn dict<'a>(parent: &'a mut Dictionary, key: &str) -> Result<&'a mut Dictionary> {
     if !parent.contains_key(key) {
@@ -681,9 +747,11 @@ pub async fn ensure_release_zip(cache_dir: &Path) -> Result<PathBuf> {
 pub fn build_opencore_image(
     zip_bytes: &[u8],
     identity: &MachineIdentity,
+    hide_hypervisor: bool,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let payload = extract_payload(zip_bytes)?;
-    let config = generate_opencore_config_plist(&payload.sample_plist, identity)?;
+    let config =
+        generate_opencore_config_plist_opts(&payload.sample_plist, identity, false, hide_hypervisor)?;
     let mut files = payload.files;
     files.push((CONFIG_PATH.to_string(), config.clone()));
     files.push((
@@ -696,7 +764,7 @@ pub fn build_opencore_image(
 
 /// Build the OpenCore boot disk at `output` from the release archive at `zip_path`, keeping the
 /// machine identity of an image already at `output`. The file is replaced atomically.
-pub fn write_opencore_image(zip_path: &Path, output: &Path) -> Result<()> {
+pub fn write_opencore_image(zip_path: &Path, output: &Path, hide_hypervisor: bool) -> Result<()> {
     let zip_bytes = std::fs::read(zip_path)
         .with_context(|| format!("failed to read {}", zip_path.display()))?;
     if sha256_hex(&zip_bytes) != OPENCORE_RELEASE_SHA256 {
@@ -709,7 +777,7 @@ pub fn write_opencore_image(zip_path: &Path, output: &Path) -> Result<()> {
         Some(id) => id,
         None => MachineIdentity::generate()?,
     };
-    let (image, _) = build_opencore_image(&zip_bytes, &identity)?;
+    let (image, _) = build_opencore_image(&zip_bytes, &identity, hide_hypervisor)?;
     let dir = output
         .parent()
         .context("OpenCore image path has no parent directory")?;
@@ -747,11 +815,12 @@ pub fn opencore_image_target(configured: &Path) -> PathBuf {
 
 /// Make sure a bootable OpenCore image exists. Nothing is built while `configured` exists
 /// (unless `rebuild`); otherwise the image is built from the pinned OpenCorePkg release,
-/// downloaded into `cache_dir` on first use.
+/// downloaded into `cache_dir` on first use. `hide_hypervisor`: `vm.hide_hypervisor`.
 pub async fn ensure_opencore_image(
     configured: &Path,
     cache_dir: &Path,
     rebuild: bool,
+    hide_hypervisor: bool,
 ) -> Result<OpenCoreImageStatus> {
     if !rebuild && configured.is_file() {
         return Ok(OpenCoreImageStatus {
@@ -768,7 +837,8 @@ pub async fn ensure_opencore_image(
     }
     let zip_path = ensure_release_zip(cache_dir).await?;
     let out = target.clone();
-    tokio::task::spawn_blocking(move || write_opencore_image(&zip_path, &out)).await??;
+    tokio::task::spawn_blocking(move || write_opencore_image(&zip_path, &out, hide_hypervisor))
+        .await??;
     Ok(OpenCoreImageStatus {
         path: target,
         built: true,
@@ -777,7 +847,11 @@ pub async fn ensure_opencore_image(
 
 /// Generate the `config.plist` Orchard would put into a new image (identity taken from the
 /// existing raw image at `existing_image` when there is one). Downloads the release on first use.
-pub async fn render_config_plist(existing_image: &Path, cache_dir: &Path) -> Result<Vec<u8>> {
+pub async fn render_config_plist(
+    existing_image: &Path,
+    cache_dir: &Path,
+    hide_hypervisor: bool,
+) -> Result<Vec<u8>> {
     let zip_path = ensure_release_zip(cache_dir).await?;
     let zip_bytes = std::fs::read(&zip_path)?;
     let payload = extract_payload(&zip_bytes)?;
@@ -785,7 +859,7 @@ pub async fn render_config_plist(existing_image: &Path, cache_dir: &Path) -> Res
         Some(id) => id,
         None => MachineIdentity::generate()?,
     };
-    generate_opencore_config_plist(&payload.sample_plist, &identity)
+    generate_opencore_config_plist_opts(&payload.sample_plist, &identity, false, hide_hypervisor)
 }
 
 #[cfg(test)]
@@ -892,6 +966,18 @@ mod tests {
     }
 
     #[test]
+    fn hide_hypervisor_can_be_turned_off() {
+        let id = MachineIdentity::generate().unwrap();
+        let patches = |hide: bool| {
+            let xml = generate_opencore_config_plist_opts(FAKE_SAMPLE.as_bytes(), &id, false, hide).unwrap();
+            let v = Value::from_reader(Cursor::new(xml)).unwrap();
+            get(&v, &["Kernel", "Patch"]).as_array().unwrap().len()
+        };
+        assert_eq!(patches(true), 2);
+        assert_eq!(patches(false), 0);
+    }
+
+    #[test]
     fn macos27_flag_applies_the_boot_changes() {
         let id = MachineIdentity::generate().unwrap();
         let xml = generate_opencore_config_plist_with(FAKE_SAMPLE.as_bytes(), &id, true).unwrap();
@@ -988,6 +1074,24 @@ mod tests {
         assert_eq!(get(&v, &[bq[0], bq[1], "ResizeAppleGpuBars"]), &i(-1));
         assert_eq!(get(&v, &["Kernel", "Add"]), &Value::Array(vec![]));
         assert_eq!(get(&v, &["Kernel", "Quirks", "XhciPortLimit"]), &b(false));
+        let patches = get(&v, &["Kernel", "Patch"]).as_array().unwrap();
+        assert_eq!(patches.len(), 2);
+        let field = |n: usize, k: &str| patches[n].as_dictionary().unwrap()[k].clone();
+        for n in 0..2 {
+            let (find, replace) = (field(n, "Find"), field(n, "Replace"));
+            let (find, replace) = (find.as_data().unwrap(), replace.as_data().unwrap());
+            assert_eq!(find.len(), replace.len(), "a kernel patch must keep the length");
+            assert_eq!(field(n, "Identifier"), s("kernel"));
+            assert_eq!(field(n, "Enabled"), b(true));
+        }
+        assert_eq!(
+            field(0, "Replace").as_data().unwrap(),
+            &b"hibernatehidready\0hv_vmm_present\0"[..]
+        );
+        assert_eq!(
+            field(1, "Find").as_data().unwrap(),
+            &b"boot session UUID\0hv_vmm_present\0"[..]
+        );
         assert_eq!(
             get(&v, &["Kernel", "Quirks", "ProvideCurrentCpuInfo"]),
             &b(true)
@@ -1082,7 +1186,7 @@ mod tests {
     fn builds_image_from_release_zip() {
         let zip = fake_release_zip();
         let id = MachineIdentity::generate().unwrap();
-        let (mut img, config) = build_opencore_image(&zip, &id).unwrap();
+        let (mut img, config) = build_opencore_image(&zip, &id, true).unwrap();
         assert_eq!(img.len() as u64, OPENCORE_IMAGE_BYTES);
         let read = |img: &mut Vec<u8>, p: &str| efi_image::read_esp_file(img, p).unwrap();
         assert_eq!(read(&mut img, "EFI/BOOT/BOOTx64.efi"), b"bootx64");
@@ -1123,7 +1227,7 @@ mod tests {
         let zip_path = dir.join(OPENCORE_RELEASE_FILE);
         std::fs::write(&zip_path, fake_release_zip()).unwrap();
         let out = dir.join("OpenCore.img");
-        let err = write_opencore_image(&zip_path, &out)
+        let err = write_opencore_image(&zip_path, &out, true)
             .unwrap_err()
             .to_string();
         assert!(err.contains("does not match"), "{err}");
@@ -1131,7 +1235,7 @@ mod tests {
 
         // An image built earlier keeps its SMBIOS identity across a rebuild.
         let id = MachineIdentity::generate().unwrap();
-        let (img, _) = build_opencore_image(&fake_release_zip(), &id).unwrap();
+        let (img, _) = build_opencore_image(&fake_release_zip(), &id, true).unwrap();
         std::fs::write(&out, img).unwrap();
         assert_eq!(MachineIdentity::from_image(&out), Some(id));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1160,7 +1264,7 @@ mod tests {
         let out_dir = PathBuf::from(std::env::var("WSM_OC_OUT").unwrap());
         std::fs::create_dir_all(&out_dir).unwrap();
         let out = out_dir.join("OpenCore.img");
-        write_opencore_image(&zip, &out).unwrap();
+        write_opencore_image(&zip, &out, true).unwrap();
         let mut img = std::fs::read(&out).unwrap();
         let config = efi_image::read_esp_file(&mut img, CONFIG_PATH).unwrap();
         std::fs::write(out_dir.join("config.plist"), config).unwrap();
