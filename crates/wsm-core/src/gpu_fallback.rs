@@ -67,18 +67,29 @@ pub fn choose_graphics(
     floor: &GpuFloor,
     state: &GpuFallbackState,
 ) -> GraphicsDecision {
+    choose_graphics_with(backend, reims_installed, floor, state, crate::locale::render)
+}
+
+/// Use the same decision for the daemon log and the localized CLI explanation.
+pub fn choose_graphics_with(
+    backend: GpuBackendKind,
+    reims_installed: bool,
+    floor: &GpuFloor,
+    state: &GpuFallbackState,
+    msg: crate::locale::FormatMessage,
+) -> GraphicsDecision {
     let decide = |choice, reason: String| GraphicsDecision { choice, reason };
     match backend {
         GpuBackendKind::Basic => decide(GraphicsChoice::Basic, "[gpu] backend = \"basic\"".into()),
         _ if !reims_installed => decide(
             GraphicsChoice::Basic,
-            "reims-vgpu is not installed (or the VM runs in WSL2)".into(),
+            msg("reims-vgpu is not installed (or the VM runs in WSL2)", &[]),
         ),
         GpuBackendKind::Reims => decide(
             GraphicsChoice::Reims,
             match floor {
                 GpuFloor::Below(why) => {
-                    format!("[gpu] backend = \"reims\" (forced; the GPU check failed: {why})")
+                    msg("[gpu] backend = \"reims\" (forced; the GPU check failed: {})", &[why])
                 }
                 _ => "[gpu] backend = \"reims\"".into(),
             },
@@ -87,15 +98,15 @@ pub fn choose_graphics(
             if let Some(fb) = &state.fallback {
                 decide(
                     GraphicsChoice::Basic,
-                    format!(
+                    msg(
                         "automatic fallback after {} (`wsm gpu reset` to try the GPU again)",
-                        fb.reason
+                        &[&fb.reason],
                     ),
                 )
             } else if let GpuFloor::Below(why) = floor {
-                decide(GraphicsChoice::Basic, format!("GPU check failed: {why}"))
+                decide(GraphicsChoice::Basic, msg("GPU check failed: {}", &[why]))
             } else {
-                decide(GraphicsChoice::Reims, "GPU check passed".into())
+                decide(GraphicsChoice::Reims, msg("GPU check passed", &[]))
             }
         }
     }

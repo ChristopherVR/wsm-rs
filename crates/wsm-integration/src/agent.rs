@@ -30,6 +30,24 @@ pub struct GuestWindowInfo {
     pub layer: i32,
 }
 
+/// One front-to-back window poll including the owner of the guest's global menu bar.
+#[derive(Debug, Deserialize)]
+pub struct GuestWindowStack {
+    pub windows: Vec<GuestWindowInfo>,
+    frontmost_windows: Option<Vec<u32>>,
+}
+
+impl GuestWindowStack {
+    pub fn owns_menu(&self, window: &GuestWindowInfo) -> bool {
+        if let Some(ids) = &self.frontmost_windows {
+            return ids.contains(&window.id);
+        }
+        // Older agents report z-order only. Ignore floating panels and menus.
+        self.windows.iter().find(|w| w.layer == 0)
+            .is_some_and(|w| w.owner.eq_ignore_ascii_case(&window.owner))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct HidTileMove {
     pub id: u32,
@@ -211,15 +229,15 @@ impl AgentClient {
     }
 
     pub fn list_all_windows(&self) -> Result<Vec<GuestWindowInfo>> {
+        Ok(self.window_stack()?.windows)
+    }
+
+    pub fn window_stack(&self) -> Result<GuestWindowStack> {
         let v = self.request(json!({ "cmd": "list_all_windows" }))?;
         if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-            return self.list_windows();
+            return Ok(GuestWindowStack { windows: self.list_windows()?, frontmost_windows: None });
         }
-        let list = v
-            .get("windows")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(vec![]));
-        Ok(serde_json::from_value(list)?)
+        Ok(serde_json::from_value(v)?)
     }
 
     pub fn launch_app(&self, app: &str, url: Option<&str>) -> Result<Option<GuestWindowInfo>> {
@@ -780,6 +798,40 @@ mod webdav_secret_tests {
             "831f90e9e994c8c3dbd99b61418e6996266e4fd95856640abaf23bd7ec1e2609"
         );
         assert_ne!(super::webdav_secret("abc"), super::webdav_secret("abd"));
+    }
+}
+
+#[cfg(test)]
+mod window_stack_tests {
+    use super::GuestWindowStack;
+    use serde_json::json;
+
+    #[test]
+    fn menu_owner_follows_guest_process_not_the_first_visible_window() {
+        let mut reply = json!({
+            "ok": true,
+            "windows": [
+                {"id":1,"owner":"Notes","title":"Panel","x":0,"y":40,"w":160,"h":90,"layer":3},
+                {"id":2,"owner":"Safari","title":"Inspector","x":150,"y":70,"w":450,"h":300},
+                {"id":3,"owner":"Safari","title":"Page","x":20,"y":90,"w":800,"h":700},
+                {"id":4,"owner":"Notes","title":"Note","x":400,"y":90,"w":600,"h":500}
+            ]
+        });
+        // Legacy agents only provide z-order. The first normal window identifies the owner.
+        let legacy: GuestWindowStack = serde_json::from_value(reply.clone()).unwrap();
+        assert!(legacy.owns_menu(&legacy.windows[1]));
+        assert!(legacy.owns_menu(&legacy.windows[2]));
+        assert!(!legacy.owns_menu(&legacy.windows[3]));
+
+        reply["frontmost_windows"] = json!([1, 4]);
+        let notes: GuestWindowStack = serde_json::from_value(reply.clone()).unwrap();
+        assert!(!notes.owns_menu(&notes.windows[1]));
+        assert!(!notes.owns_menu(&notes.windows[2]));
+        assert!(notes.owns_menu(&notes.windows[3]));
+
+        reply["frontmost_windows"] = json!([]);
+        let finder: GuestWindowStack = serde_json::from_value(reply).unwrap();
+        assert!(finder.windows.iter().all(|w| !finder.owns_menu(w)));
     }
 }
 

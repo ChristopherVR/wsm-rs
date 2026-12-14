@@ -24,27 +24,27 @@ pub fn format_usb_device(s: &UsbDeviceStatus) -> String {
     let kind = if is_ios_device(d.id) {
         "iPhone/iPad"
     } else if is_apple_restore_mode(d.id) {
-        "Apple device in recovery/DFU"
+        tr!("Apple device in recovery/DFU")
     } else {
         ""
     };
     let name = d.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(kind);
     let place = match &d.port {
-        Some(p) => format!("bus {} port {p}", d.bus),
-        None => format!("bus {} addr {}", d.bus, d.addr),
+        Some(p) => tr!("bus {} port {}", d.bus, p),
+        None => tr!("bus {} addr {}", d.bus, d.addr),
     };
     let mut state = if s.attached {
-        "attached to macOS".to_string()
+        tr!("attached to macOS").to_string()
     } else if s.kept_on_host {
-        "kept on host until unplugged".to_string()
+        tr!("kept on host until unplugged").to_string()
     } else {
-        "on host".to_string()
+        tr!("on host").to_string()
     };
     if s.auto {
-        state.push_str(", auto-attach");
+        state.push_str(tr!(", auto-attach"));
     }
     if let Some(e) = &s.last_error {
-        state.push_str(&format!(", last error: {e}"));
+        state.push_str(&tr!(", last error: {}", e));
     }
     format!("    {}  {place:<16} {name:<28} [{state}]", d.id)
 }
@@ -95,10 +95,10 @@ pub fn is_not_running(message: &str) -> bool {
 /// `wsm doctor` section for USB passthrough.
 pub fn print_usb_doctor(config: &WsmConfig, caps: &HostCapabilities) {
     println!(
-        "{}", tr!("  iPhone/iPad USB:    auto-attach {}{}", if config.devices.auto_attach_ios { "ON" } else { "OFF" }, if config.devices.keep_on_host.is_empty() {
+        "{}", tr!("  iPhone/iPad USB:    auto-attach {}{}", if config.devices.auto_attach_ios { tr!("ON") } else { tr!("OFF") }, if config.devices.keep_on_host.is_empty() {
             String::new()
         } else {
-            format!(" (kept on host: {})", config.devices.keep_on_host.join(", "))
+            tr!(" (kept on host: {})", config.devices.keep_on_host.join(", "))
         }));
     match caps.os {
         HostOs::Windows => print_windows_usb(caps),
@@ -160,7 +160,7 @@ fn print_linux_usb() {
     for (id, node) in linux_apple_devices() {
         let ok = std::fs::OpenOptions::new().read(true).write(true).open(&node).is_ok();
         println!(
-            "{}", tr!("  Apple USB device:   {} at {} [{}]", id, node, if ok { "accessible" } else { "NO ACCESS: install the udev rule above and replug" }));
+            "{}", tr!("  Apple USB device:   {} at {} [{}]", id, node, if ok { tr!("accessible") } else { tr!("NO ACCESS: install the udev rule above and replug") }));
     }
 }
 
@@ -225,7 +225,8 @@ mod tests {
         let line = format_usb_device(&s);
         assert!(line.contains("05ac:12a8"), "{line}");
         assert!(line.contains("iPhone/iPad"));
-        assert!(line.contains("attached to macOS, auto-attach"));
+        assert!(line.contains(tr!("attached to macOS")));
+        assert!(line.contains(tr!(", auto-attach")));
         assert!(is_not_running("macOS is not running (VM is Stopped)"));
         assert!(!is_not_running("QEMU could not take 05ac:12a8"));
     }

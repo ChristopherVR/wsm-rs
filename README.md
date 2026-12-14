@@ -404,6 +404,8 @@ The first tool call boots or resumes macOS if needed, which can take a few minut
 
 ## CLI reference
 
+Run `wsm help` to browse commands or `wsm help macos27 startup` for a specific command. Help, setup and diagnostics support [12 languages](docs/config.md#cli-language). Set `WSM_LANG` to override your system language. Commands, options and JSON fields stay the same.
+
 ### Apps and files
 
 | Command | What it does |

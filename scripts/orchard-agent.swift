@@ -25,7 +25,7 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--pty-exec" 
 // `ORCHARD_AGENT_PORT` overrides the listen port (used for side-by-side testing) and
 // `ORCHARD_AGENT_NO_PORT_MIRROR=1` disables host localhost port mirroring.
 
-let agentVersion = "2.1.3"
+let agentVersion = "2.1.4"
 let agentProtocol = 2
 let defaultAgentPort: UInt16 = 47901
 /// When this agent process started (Unix seconds). Reported by `ping` and `version` so the
@@ -66,6 +66,7 @@ func pctEncodeComponent(_ s: String) -> String? {
 
 struct WinInfo {
     let id: UInt32
+    let ownerPID: pid_t
     let owner: String
     let title: String
     let x: Int
@@ -120,7 +121,8 @@ func listAllWindows() -> [WinInfo] {
         if w > 3840 || h > 2160 { continue }
         let wid = UInt32(clamping: (entry[kCGWindowNumber as String] as? Int) ?? 0)
         let title = (entry[kCGWindowName as String] as? String) ?? owner
-        result.append(WinInfo(id: wid, owner: owner, title: title, x: x, y: y, w: w, h: h, layer: layer))
+        let ownerPID = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+        result.append(WinInfo(id: wid, ownerPID: ownerPID, owner: owner, title: title, x: x, y: y, w: w, h: h, layer: layer))
     }
     return result
 }
@@ -2062,6 +2064,11 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
         resp["protocol"] = agentProtocol
         resp["started"] = agentStartedAt
         resp["macos"] = ProcessInfo.processInfo.operatingSystemVersionString
+        // Only window launches need Core Graphics. An active display is awake and drawable.
+        if json["check_display"] as? Bool == true {
+            let display = CGMainDisplayID()
+            resp["display_awake"] = display != 0 && CGDisplayIsActive(display) != 0
+        }
     case "version":
         resp["version"] = agentVersion
         resp["protocol"] = agentProtocol
@@ -2069,7 +2076,12 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
     case "list_windows":
         resp["windows"] = listAppWindows().map { $0.payload }
     case "list_all_windows":
-        resp["windows"] = listAllWindows().map { $0.payload }
+        let windows = listAllWindows()
+        resp["windows"] = windows.map { $0.payload }
+        // A windowless app can own the global menu bar. An empty list means
+        // no visible window owns it, distinct from agents without this field.
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        resp["frontmost_windows"] = windows.compactMap { $0.ownerPID > 0 && $0.ownerPID == front ? $0.id : nil }
     case "list_installed_apps":
         resp["apps"] = listInstalledMacApps()
     case "launch":

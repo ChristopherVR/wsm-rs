@@ -31,68 +31,101 @@ use wsm_hypervisor::VmState;
 /// Name of the instance backed by the default `wsm.toml`.
 pub const DEFAULT_INSTANCE: &str = "macOS";
 
-/// Rewrite WSL-style arguments into `wsm` subcommands. `subcommands` are the names clap knows,
+/// Rewrite WSL-style arguments into `wsm` subcommands. The parser knows all names and aliases,
 /// so an argument that is one of them is left alone; any other leading word is a program to run
 /// inside macOS, exactly like `wsl <program> [args]`.
-pub fn translate_args(raw: Vec<OsString>, subcommands: &[String]) -> Vec<OsString> {
+pub fn translate_args(raw: Vec<OsString>, command: &clap::Command) -> Vec<OsString> {
     let mut it = raw.into_iter();
     let mut out: Vec<OsString> = it.next().into_iter().collect(); // argv[0]
     let rest: Vec<OsString> = it.collect();
 
-    let mut user: Option<OsString> = None;
-    let mut cd: Option<OsString> = None;
+    let mut guest_options = Vec::new();
     let mut i = 0;
     // Leading global options (WSL accepts them before the command).
     while i < rest.len() {
-        let a = rest[i].to_string_lossy().into_owned();
-        let takes_value = matches!(
-            a.as_str(),
+        // Keep paths in their original encoding, including a non-UTF-8 --config=PATH.
+        if rest[i].as_encoded_bytes().starts_with(b"--config=")
+            || rest[i].as_encoded_bytes().starts_with(b"--instance=")
+        {
+            out.push(rest[i].clone());
+            i += 1;
+            continue;
+        }
+        let Some(arg) = rest[i].to_str() else { break };
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg, None),
+        };
+        if !matches!(
+            name,
             "-d" | "--distribution" | "--instance" | "-u" | "--user" | "--cd" | "--config"
-        );
-        if !takes_value || i + 1 >= rest.len() {
+        ) {
             break;
         }
-        let v = rest[i + 1].clone();
-        match a.as_str() {
+        let value = if let Some(value) = inline {
+            OsString::from(value)
+        } else {
+            let Some(value) = rest.get(i + 1) else { break };
+            // Never eat an option as a username and then open a shell.
+            if value.as_encoded_bytes().starts_with(b"-") && value != "-" {
+                if matches!(value.to_str(), Some("--help" | "-h" | "--version" | "-V")) {
+                    out.push(value.clone());
+                    return out;
+                }
+                break;
+            }
+            i += 1;
+            value.clone()
+        };
+        match name {
             "-d" | "--distribution" | "--instance" => {
                 out.push("--instance".into());
-                out.push(v);
+                out.push(value);
             }
-            "-u" | "--user" => user = Some(v),
-            "--cd" => cd = Some(v),
+            "-u" | "--user" => guest_options.push(("--user", value)),
+            "--cd" => guest_options.push(("--cd", value)),
             _ => {
-                out.push(rest[i].clone());
-                out.push(v);
+                out.push("--config".into());
+                out.push(value);
             }
         }
-        i += 2;
+        i += 1;
     }
     let rest = &rest[i..];
     let s = |k: usize| rest.get(k).map(|a| a.to_string_lossy().into_owned());
 
+    // Let Clap diagnose duplicates and unsupported options (notably --user
+    // for an interactive shell) instead of silently running as another user.
+    let append_guest_options = |out: &mut Vec<OsString>, subcommand: &str| {
+        for (name, value) in &guest_options {
+            out.push(if subcommand == "exec" && *name == "--cd" {
+                "--cwd".into()
+            } else {
+                (*name).into()
+            });
+            out.push(value.clone());
+        }
+    };
     let exec_prefix = |out: &mut Vec<OsString>| {
         out.push("exec".into());
         out.push("--wsl".into());
-        if let Some(u) = &user {
-            out.push("--user".into());
-            out.push(u.clone());
-        }
-        if let Some(d) = &cd {
-            out.push("--cwd".into());
-            out.push(d.clone());
-        }
+        append_guest_options(out, "exec");
         out.push("--".into());
     };
 
     let Some(first) = s(0) else {
         out.push("shell".into());
-        if let Some(d) = &cd {
-            out.push("--cd".into());
-            out.push(d.clone());
-        }
+        append_guest_options(&mut out, "shell");
         return out;
     };
     let tail = || rest[1..].iter().cloned();
+    let sub = command.find_subcommand(&first);
+    if let Some(name @ ("exec" | "shell")) = sub.map(clap::Command::get_name) {
+        out.push(rest[0].clone());
+        append_guest_options(&mut out, name);
+        out.extend(tail());
+        return out;
+    }
     let mapped: Option<&str> = match first.as_str() {
         "--" | "-e" | "--exec" => {
             exec_prefix(&mut out);
@@ -115,12 +148,26 @@ pub fn translate_args(raw: Vec<OsString>, subcommands: &[String]) -> Vec<OsStrin
             return out;
         }
         "-t" | "--terminate" => {
-            if let Some(name) = rest.get(1) {
-                out.push("--instance".into());
-                out.push(name.clone());
+            if matches!(s(1).as_deref(), Some("-h" | "--help"))
+                || matches!(s(2).as_deref(), Some("-h" | "--help"))
+            {
+                out.push("stop".into());
+                out.push("--help".into());
+                return out;
             }
-            out.push("stop".into());
-            out.push("--force".into());
+            // Only rewrite a standalone terminate request. A global --config
+            // or a second --instance after stop would override the actual target.
+            // Leave ambiguous invocations for Clap to reject before dispatch.
+            if out.len() > 1 || !guest_options.is_empty() || rest.len() > 2 {
+                out.extend(rest.iter().cloned());
+                return out;
+            }
+            out.push("--instance".into());
+            if let Some(name) = rest.get(1) {
+                out.push(name.clone());
+                out.push("stop".into());
+                out.push("--force".into());
+            }
             return out;
         }
         "-s" | "--set-default" | "--set-default-distro" => Some("set-default"),
@@ -140,7 +187,9 @@ pub fn translate_args(raw: Vec<OsString>, subcommands: &[String]) -> Vec<OsStrin
         out.extend(tail());
         return out;
     }
-    if first.starts_with('-') || subcommands.contains(&first) {
+    // Clap adds its help command when parsing, after this lookup.
+    // Keep `wsm help <command>` local. Explicit `wsm -- help` still runs in macOS.
+    if first.starts_with('-') || first == "help" || sub.is_some() {
         out.extend(rest.iter().cloned());
         return out;
     }
@@ -343,7 +392,7 @@ pub async fn cmd_list(verbose: bool, running: bool, quiet: bool, online: bool) -
         println!("{}", tr!("macOS releases that `wsm --install --macos <NAME>` can download from Apple:\n"));
         println!("  {:<10} {}", tr!("NAME"), tr!("VERSION"));
         for (name, ver) in [
-            ("tahoe", "macOS 26 (default)"),
+            ("tahoe", tr!("macOS 26 (default)")),
             ("sequoia", "macOS 15"),
             ("sonoma", "macOS 14"),
             ("ventura", "macOS 13"),
@@ -550,7 +599,7 @@ pub async fn cmd_import(name: &str, install_dir: &Path, file: &Path, in_place: b
         absolute(file)?
     } else {
         std::fs::create_dir_all(install_dir)
-            .with_context(|| format!("cannot create {}", install_dir.display()))?;
+            .with_context(|| tr!("cannot create {}", install_dir.display()))?;
         let install_dir = absolute(install_dir)?;
         println!("{}", tr!("Importing {} into {} (this can take a while)...", name, install_dir.display()));
         if is_disk_image(file) {
@@ -583,7 +632,7 @@ pub async fn cmd_import(name: &str, install_dir: &Path, file: &Path, in_place: b
     // The instance's own install-time files (`wsm -d <name> install-os` keeps its recovery
     // image, setup state and account there), never the built-in instance's data folder.
     std::fs::create_dir_all(install_dir)
-        .with_context(|| format!("cannot create {}", install_dir.display()))?;
+        .with_context(|| tr!("cannot create {}", install_dir.display()))?;
     cfg.vm.data_dir = Some(absolute(install_dir)?);
     cfg.vm.install_media = None;
     cfg.daemon = DaemonConfig::for_instance(next_instance_index()?);
@@ -623,7 +672,7 @@ pub async fn cmd_unregister(name: &str, yes: bool) -> Result<()> {
     }
     if cfg.vm.disk_image.is_file() {
         std::fs::remove_file(&cfg.vm.disk_image)
-            .with_context(|| format!("could not delete {}", cfg.vm.disk_image.display()))?;
+            .with_context(|| tr!("could not delete {}", cfg.vm.disk_image.display()))?;
     }
     if name.eq_ignore_ascii_case(DEFAULT_INSTANCE) {
         println!("{}", tr!("Deleted the {} disk. Reinstall with `wsm --install`.", DEFAULT_INSTANCE));
@@ -649,19 +698,20 @@ pub fn cmd_set_default(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::{CommandFactory, Parser};
 
     fn t(args: &[&str]) -> Vec<String> {
-        let subs: Vec<String> = ["shell", "exec", "start", "status", "list", "install"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
         let mut raw = vec![OsString::from("wsm")];
         raw.extend(args.iter().map(OsString::from));
-        translate_args(raw, &subs)
+        translate_args(raw, &crate::Cli::command())
             .into_iter()
             .skip(1)
             .map(|s| s.to_string_lossy().into_owned())
             .collect()
+    }
+
+    fn parse(args: &[&str]) -> Result<crate::Cli, clap::Error> {
+        crate::Cli::try_parse_from(std::iter::once("wsm".to_owned()).chain(t(args)))
     }
 
     #[test]
@@ -687,6 +737,57 @@ mod tests {
     }
 
     #[test]
+    fn inline_global_values_keep_wsl_and_guest_routing() {
+        let cli = parse(&["--config=path with spaces=a.toml", "--list", "-v"]).unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("path with spaces=a.toml")));
+        assert!(matches!(cli.command, crate::Commands::List { verbose: true, .. }));
+        for selector in ["--instance=dev", "--distribution=dev"] {
+            let cli = parse(&[selector, "--status"]).unwrap();
+            assert_eq!(cli.instance.as_deref(), Some("dev"));
+            assert!(matches!(cli.command, crate::Commands::Status { .. }));
+        }
+        assert_eq!(
+            t(&["--instance=dev", "--user=alex", "--cd=/a=b", "pwd", "--help"]),
+            ["--instance=dev", "exec", "--wsl", "--user", "alex", "--cwd", "/a=b", "--", "pwd", "--help"]
+        );
+    }
+
+    #[test]
+    fn explicit_exec_and_shell_aliases_keep_leading_guest_options() {
+        let cli = parse(&["-u", "alex", "--cd", "/tmp", "exec", "--", "pwd"]).unwrap();
+        let crate::Commands::Exec { user, cwd, wsl, command, .. } = cli.command else {
+            panic!("expected explicit exec");
+        };
+        assert_eq!(user.as_deref(), Some("alex"));
+        assert_eq!(cwd.as_deref(), Some("/tmp"));
+        assert_eq!(command, ["pwd"]);
+        assert!(!wsl);
+        for alias in ["shell", "term", "terminal"] {
+            let cli = parse(&["--cd=/tmp", alias]).unwrap();
+            assert!(matches!(cli.command, crate::Commands::Shell { cd: Some(d), .. } if d == "/tmp"));
+        }
+    }
+
+    #[test]
+    fn missing_and_unsupported_guest_options_never_launch_a_shell_by_accident() {
+        use clap::error::ErrorKind;
+        for flag in ["-u", "--user", "--cd"] {
+            assert_eq!(parse(&[flag, "--help"]).unwrap_err().kind(), ErrorKind::DisplayHelp);
+            assert_eq!(parse(&[flag, "--version"]).unwrap_err().kind(), ErrorKind::DisplayVersion);
+            assert_eq!(parse(&[flag, "--invalid"]).unwrap_err().exit_code(), 2);
+        }
+        for args in [
+            &["-u", "alex"][..],
+            &["--user=alex", "shell"],
+            &["-u", "alex", "term"],
+            &["-u", "alex", "exec", "--user", "other", "pwd"],
+            &["--cd", "/tmp", "shell", "--cd", "/other"],
+        ] {
+            assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
     fn wsl_management_flags_map_to_subcommands() {
         assert_eq!(t(&["-l", "-v"]), ["list", "--verbose"]);
         assert_eq!(t(&["--list", "--running", "-q"]), ["list", "--running", "--quiet"]);
@@ -700,11 +801,36 @@ mod tests {
     }
 
     #[test]
+    fn terminate_needs_an_instance_and_never_swallows_help_or_bad_arguments() {
+        for args in [
+            &["-t"][..], &["--terminate"], &["-t", "dev", "extra"], &["-t", "--force"],
+            &["--terminate", "dev", "--instance", "other"],
+            &["--terminate", "dev", "--config=other.toml"],
+            &["--config", "other.toml", "-t", "dev"],
+            &["--instance=other", "-t", "dev"],
+            &["-u", "alex", "-t", "dev"],
+        ] {
+            assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+        for args in [&["-t", "-h"][..], &["--terminate", "dev", "--help"]] {
+            let err = parse(args).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        }
+        let cli = parse(&["--terminate", "dev"]).unwrap();
+        assert_eq!(cli.instance.as_deref(), Some("dev"));
+        assert!(matches!(cli.command, crate::Commands::Stop { force: true }));
+    }
+
+    #[test]
     fn real_subcommands_and_flags_are_untouched() {
         assert_eq!(t(&["status"]), ["status"]);
         assert_eq!(t(&["start", "--gui"]), ["start", "--gui"]);
         assert_eq!(t(&["--version"]), ["--version"]);
         assert_eq!(t(&["--help"]), ["--help"]);
+        assert_eq!(t(&["term", "--gui"]), ["term", "--gui"]);
+        assert_eq!(t(&["help", "macos27", "startup"]), ["help", "macos27", "startup"]);
+        assert_eq!(t(&["-d", "dev", "help", "ios"]), ["--instance", "dev", "help", "ios"]);
+        assert_eq!(t(&["--", "help"]), ["exec", "--wsl", "--", "help"]);
     }
 
     #[test]

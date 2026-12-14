@@ -1,14 +1,21 @@
 //! Localize Clap's display text while keeping its parser, command names and exit codes.
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::num::{IntErrorKind, ParseIntError};
 
-use clap::error::{ContextKind as Context, ErrorKind};
-use clap::{Command, CommandFactory, Error, Parser};
+use clap::error::{ContextKind as Context, ContextValue, ErrorKind};
+use clap::{Command, CommandFactory, Error, FromArgMatches};
 
 use crate::{Cli, i18n};
 
 pub(crate) fn parse_from(args: Vec<OsString>) -> Cli {
-    let error = match Cli::try_parse_from(&args) {
+    // Reuse the parser's command tree for WSL aliases and command detection.
+    let mut cmd = Cli::command();
+    let args = crate::wsl::translate_args(args, &cmd);
+    let parsed = cmd.try_get_matches_from_mut(&args).and_then(|mut matches| {
+        Cli::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut cmd))
+    });
+    let error = match parsed {
         Ok(cli) => return cli,
         Err(error) => error,
     };
@@ -78,6 +85,19 @@ impl Words {
         let mut result = String::with_capacity(text.len());
         for line in text.split_inclusive('\n') {
             let mut line = line.to_owned();
+            // These two placeholders come from Clap, unlike value names such as <FILE>.
+            if line.starts_with("Usage: ") {
+                line = line.replace(
+                    "[OPTIONS]",
+                    &format!("[{}]", self.word("Options").to_uppercase()),
+                );
+                if line.trim_end().ends_with(" <COMMAND>") {
+                    line = line.replace(
+                        "<COMMAND>",
+                        &format!("<{}>", self.word("Command").to_uppercase()),
+                    );
+                }
+            }
             for heading in ["Usage", "Commands", "Options", "Arguments"] {
                 if line.starts_with(&format!("{heading}:")) {
                     line.replace_range(..heading.len(), self.word(heading));
@@ -121,7 +141,21 @@ impl Words {
             ErrorKind::InvalidSubcommand => "Unknown command",
             ErrorKind::MissingSubcommand => "Missing command",
             ErrorKind::MissingRequiredArgument => "Missing required arguments",
-            ErrorKind::InvalidValue if value.is_empty() => "Missing value",
+            ErrorKind::InvalidValue | ErrorKind::ValueValidation if value.is_empty() => {
+                "Missing value"
+            }
+            ErrorKind::ValueValidation => {
+                match std::error::Error::source(error)
+                    .and_then(|e| e.downcast_ref::<ParseIntError>())
+                    .map(ParseIntError::kind)
+                {
+                    Some(IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) => {
+                        "Number out of range"
+                    }
+                    Some(_) => "Expected an integer",
+                    None => "Invalid value",
+                }
+            }
             ErrorKind::ArgumentConflict if !arg.is_empty() && arg == prior => "Repeated argument",
             ErrorKind::ArgumentConflict => "Conflicting arguments",
             ErrorKind::NoEquals => "Expected =",
@@ -149,9 +183,33 @@ impl Words {
             ("Suggestion", Context::SuggestedArg),
             ("Suggestion", Context::SuggestedValue),
             ("Suggestion", Context::SuggestedSubcommand),
+            ("Suggestion", Context::SuggestedCommand),
         ] {
-            if let Some(item) = error.get(key) {
+            let item = get(key);
+            if !item.is_empty() {
                 result.push_str(&format!("  {}: {item}\n", self.word(label)));
+            }
+        }
+        // Clap exposes misplaced flags and the '--' separator only as styled tips.
+        // Extract the proposed syntax without rewriting any of the user's input.
+        if let Some(ContextValue::StyledStrs(tips)) = error.get(Context::Suggested) {
+            for tip in tips {
+                let tip = tip.to_string();
+                if let Some(example) = tip
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix("' exists"))
+                {
+                    result.push_str(&format!("  {}: {example}\n", self.word("Suggestion")));
+                } else if let Some(example) = tip
+                    .strip_prefix(&format!("to pass '{arg}' as a value, use '"))
+                    .and_then(|s| s.strip_suffix('\''))
+                {
+                    result.push_str(&format!("  {}: {example}\n", self.word("Pass as a value")));
+                } else if tip
+                    == format!("subcommand '{arg}' exists; to use it, remove the '--' before it")
+                {
+                    result.push_str(&format!("  {}: {arg}\n", self.word("Remove -- before")));
+                }
             }
         }
         if let Some(usage) = error.get(Context::Usage) {
@@ -166,6 +224,7 @@ impl Words {
         let row: [&str; LANGUAGES.len()] = match key {
             "Usage" => ["用法", "Upotreba", "Aufruf", "Uso", "Utilisation", "Uso", "Uso", "Użycie", "Использование", "使い方", "사용법"],
             "Commands" => ["命令", "Naredbe", "Befehle", "Comandos", "Commandes", "Comandi", "Comandos", "Polecenia", "Команды", "コマンド", "명령"],
+            "Command" => ["命令", "Naredba", "Befehl", "Comando", "Commande", "Comando", "Comando", "Polecenie", "Команда", "コマンド", "명령"],
             "Options" => ["选项", "Mogućnosti", "Optionen", "Opciones", "Options", "Opzioni", "Opções", "Opcje", "Параметры", "オプション", "옵션"],
             "Arguments" => ["参数", "Argumenti", "Argumente", "Argumentos", "Arguments", "Argomenti", "Argumentos", "Argumenty", "Аргументы", "引数", "인수"],
             "default" => ["默认值", "zadano", "Standard", "predeterminado", "par défaut", "predefinito", "padrão", "domyślnie", "по умолчанию", "既定値", "기본값"],
@@ -185,6 +244,10 @@ impl Words {
             "Missing command" => ["缺少子命令", "Nedostaje podnaredba", "Unterbefehl fehlt", "Falta un subcomando", "Sous-commande manquante", "Sottocomando mancante", "Falta um subcomando", "Brak podpolecenia", "Отсутствует подкоманда", "サブコマンドが必要です", "하위 명령 필요"],
             "Missing required arguments" => ["缺少必需参数", "Nedostaju obvezni argumenti", "Erforderliche Argumente fehlen", "Faltan argumentos obligatorios", "Arguments obligatoires manquants", "Argomenti obbligatori mancanti", "Faltam argumentos obrigatórios", "Brak wymaganych argumentów", "Отсутствуют обязательные аргументы", "必須の引数がありません", "필수 인수 누락"],
             "Missing value" => ["缺少参数值", "Nedostaje vrijednost", "Wert fehlt", "Falta un valor", "Valeur manquante", "Valore mancante", "Falta um valor", "Brak wartości", "Отсутствует значение", "値が必要です", "값 누락"],
+            "Expected an integer" => ["需要整数", "Očekuje se cijeli broj", "Ganze Zahl erwartet", "Se esperaba un número entero", "Nombre entier attendu", "È richiesto un numero intero", "Esperava-se um número inteiro", "Oczekiwano liczby całkowitej", "Ожидается целое число", "整数を指定してください", "정수가 필요합니다"],
+            "Number out of range" => ["数字超出范围", "Broj je izvan raspona", "Zahl außerhalb des gültigen Bereichs", "Número fuera de rango", "Nombre hors limites", "Numero fuori intervallo", "Número fora do intervalo", "Liczba poza zakresem", "Число вне допустимого диапазона", "数値が範囲外です", "숫자가 범위를 벗어났습니다"],
+            "Pass as a value" => ["作为值传入", "Proslijedi kao vrijednost", "Als Wert übergeben", "Pasar como valor", "Passer comme valeur", "Passa come valore", "Passar como valor", "Przekaż jako wartość", "Передать как значение", "値として渡す場合", "값으로 전달"],
+            "Remove -- before" => ["删除以下命令前的 --", "Ukloni -- ispred", "Vor diesem Befehl -- entfernen", "Quita -- antes de", "Retirez -- avant", "Rimuovi -- prima di", "Remova -- antes de", "Usuń -- przed", "Уберите -- перед командой", "次のコマンドの前の -- を削除", "다음 명령 앞의 -- 제거"],
             "Repeated argument" => ["参数重复", "Ponovljeni argument", "Doppeltes Argument", "Argumento repetido", "Argument répété", "Argomento ripetuto", "Argumento repetido", "Powtórzony argument", "Повторяющийся аргумент", "引数が重複しています", "중복된 인수"],
             "Conflicting arguments" => ["参数冲突", "Nespojivi argumenti", "Unvereinbare Argumente", "Argumentos incompatibles", "Arguments incompatibles", "Argomenti incompatibili", "Argumentos incompatíveis", "Sprzeczne argumenty", "Несовместимые аргументы", "引数の組み合わせが無効です", "함께 사용할 수 없는 인수"],
             "Expected =" => ["需要等号 =", "Očekuje se =", "Gleichheitszeichen erwartet (=)", "Se esperaba =", "Signe = attendu", "Manca il segno =", "Esperava-se =", "Oczekiwano znaku =", "Ожидается знак =", "= が必要です", "등호(=) 필요"],
@@ -205,7 +268,7 @@ impl Words {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::{Arg, ArgAction};
+    use clap::{Arg, ArgAction, Parser};
 
     #[test]
     fn descriptions_reach_nested_commands_and_both_help_formats() {
@@ -302,15 +365,115 @@ mod tests {
     }
 
     #[test]
+    fn both_help_flags_localize_generated_usage_and_keep_command_tokens() {
+        for flag in ["--help", "-h"] {
+            let error = Cli::try_parse_from(["wsm", "macos27", flag]).unwrap_err();
+            assert_eq!(error.exit_code(), 0);
+            assert!(!error.use_stderr());
+            let english = error.to_string();
+            assert!(english.contains("Usage: wsm macos27"));
+            for lang in LANGUAGES {
+                let words = Words::for_language(lang).unwrap();
+                let text = words.help(&english);
+                assert!(text.contains(&format!("{}: wsm macos27", words.word("Usage"))));
+                assert!(text.contains(&format!("<{}>", words.word("Command").to_uppercase())));
+                assert!(text.contains("boot-image"));
+                assert!(!text.contains("Print help"));
+            }
+        }
+    }
+
+    #[test]
+    fn missing_values_and_unknown_commands_never_show_blank_suggestions() {
+        let cmd = Command::new("wsm")
+            .arg(Arg::new("config").long("config"))
+            .subcommand(
+                Command::new("safari").arg(
+                    Arg::new("webdriver")
+                        .long("webdriver")
+                        .action(ArgAction::SetTrue),
+                ),
+            );
+        for (args, heading, example) in [
+            (vec!["wsm", "--config"], "Missing value", "--config"),
+            (vec!["wsm", "zzzzzz"], "Unknown command", "zzzzzz"),
+            (vec!["wsm", "safar"], "Unknown command", "safari"),
+            (
+                vec!["wsm", "--webdriver", "safari"],
+                "Unknown argument",
+                "safari --webdriver",
+            ),
+        ] {
+            let error = cmd.clone().try_get_matches_from(args).unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.use_stderr());
+            for lang in LANGUAGES {
+                let words = Words::for_language(lang).unwrap();
+                let text = words.error(&error);
+                assert!(text.contains(words.word(heading)), "{lang}: {text}");
+                assert!(text.contains(example), "{lang}: {text}");
+                assert!(
+                    !text.lines().any(|line| line.ends_with(": ")),
+                    "{lang}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_errors_distinguish_missing_invalid_and_out_of_range_values() {
+        let cmd = Command::new("wsm").arg(
+            Arg::new("memory")
+                .long("memory")
+                .value_parser(clap::value_parser!(u64)),
+        );
+        for (input, message) in [
+            ("--memory=", "Missing value"),
+            ("--memory=unknown", "Expected an integer"),
+            ("--memory=18446744073709551616", "Number out of range"),
+        ] {
+            let error = cmd
+                .clone()
+                .try_get_matches_from(["wsm", input])
+                .unwrap_err();
+            for lang in LANGUAGES {
+                let words = Words::for_language(lang).unwrap();
+                let text = words.error(&error);
+                assert!(text.contains(words.word(message)), "{lang}: {text}");
+                assert!(text.contains("--memory"));
+            }
+        }
+    }
+
+    #[test]
     fn guest_program_help_is_passed_through() {
-        let args = ["wsm", "exec", "--", "example", "--help"]
-            .map(OsString::from)
-            .to_vec();
-        let cli = parse_from(args);
-        let crate::Commands::Exec { command, args, .. } = cli.command else {
+        use clap::Parser;
+        for args in [
+            &["exec", "example", "--help"][..],
+            &["exec", "--", "example", "--help"],
+            &["--exec", "example", "--help"],
+            &["example", "--help"],
+        ] {
+            let argv = std::iter::once("wsm").chain(args.iter().copied()).map(OsString::from).collect();
+            let translated = crate::wsl::translate_args(argv, &Cli::command());
+            let cli = Cli::try_parse_from(translated).unwrap();
+            let crate::Commands::Exec { command, .. } = cli.command else {
+                panic!("guest command was intercepted");
+            };
+            assert_eq!(command, ["example", "--help"]);
+        }
+        let cli = Cli::try_parse_from([
+            "wsm", "exec", "-u", "dev", "--cd", "/tmp", "--timeout", "5",
+            "example", "--timeout", "bogus", "--user", "guest", "--config", "arg",
+        ]).unwrap();
+        let crate::Commands::Exec { user, cwd, timeout, command, .. } = cli.command else {
             panic!("guest command was intercepted");
         };
-        assert_eq!(command, "example");
-        assert_eq!(args, ["--help"]);
+        assert_eq!(user.as_deref(), Some("dev"));
+        assert_eq!(cwd.as_deref(), Some("/tmp"));
+        assert_eq!(timeout, 5);
+        assert_eq!(command, ["example", "--timeout", "bogus", "--user", "guest", "--config", "arg"]);
+        let err = Cli::try_parse_from(["wsm", "exec", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DisplayHelp);
     }
 }

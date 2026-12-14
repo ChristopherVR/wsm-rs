@@ -1,6 +1,24 @@
 //! Localized CLI labels only. Persisted state, machine output and diagnostic logs stay stable.
 use crate::setup_state::SetupStage;
+use std::fmt::{Display, Write};
 use std::sync::LazyLock;
+
+/// UI callers can translate diagnostics while the daemon and existing callers keep
+/// their English output. Data such as paths and device names stays separate.
+pub type FormatMessage = fn(&str, &[&dyn Display]) -> String;
+
+/// Substitute each literal "{}" once. Braces in a value never consume other values.
+pub fn render(template: &str, values: &[&dyn Display]) -> String {
+    debug_assert_eq!(template.matches("{}").count(), values.len(), "{template}");
+    let mut out = String::with_capacity(template.len());
+    let mut parts = template.split("{}");
+    out.push_str(parts.next().unwrap_or_default());
+    for value in values {
+        let _ = write!(out, "{value}");
+        out.push_str(parts.next().unwrap_or_default());
+    }
+    out
+}
 
 pub struct Messages {
     pub language: &'static str,

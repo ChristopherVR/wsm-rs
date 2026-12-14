@@ -280,15 +280,20 @@ impl SetupState {
 
     /// One progress line: `[ 46%] Preparing the disk - detail (12m 03s)`.
     pub fn progress_line(&self, now: u64) -> String {
-        self.progress_in(now, crate::locale::messages())
+        self.progress_line_with_detail(now, &self.detail)
     }
 
-    fn progress_in(&self, now: u64, messages: &crate::locale::Messages) -> String {
+    /// Render the detail selected by the caller without changing the saved setup record.
+    pub fn progress_line_with_detail(&self, now: u64, detail: &str) -> String {
+        self.progress_in(now, crate::locale::messages(), detail)
+    }
+
+    fn progress_in(&self, now: u64, messages: &crate::locale::Messages, detail: &str) -> String {
         let elapsed = now.saturating_sub(self.started_at);
         let mut s = format!("[{:>3.0}%] {}", self.percent.floor(), messages.stage(self.stage));
-        if !self.detail.is_empty() {
+        if !detail.is_empty() {
             s.push_str(" - ");
-            s.push_str(&self.detail);
+            s.push_str(detail);
         }
         s.push_str(&format!(" ({})", format_elapsed(elapsed)));
         s
@@ -544,7 +549,7 @@ mod tests {
         s.enter(SetupStage::PreparingDisk, 1000);
         s.progress(0.0, "erasing", 1000);
         assert_eq!(
-            s.progress_in(1000 + 723, &crate::locale::EN),
+            s.progress_in(1000 + 723, &crate::locale::EN, &s.detail),
             "[ 15%] Preparing the disk - erasing (12m 03s)"
         );
         assert_eq!(format_elapsed(45), "45s");

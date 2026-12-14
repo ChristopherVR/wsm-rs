@@ -15,6 +15,7 @@ mod mcp;
 mod ole_drag;
 mod parity;
 mod provision;
+mod setup_text;
 mod rfb;
 mod selfinstall;
 mod shell;
@@ -29,15 +30,16 @@ mod wsl;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use agent_client::{Probe, ReadyGuest};
 use anyhow::Result;
 use bytes::BytesMut;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use wsm_core::locale::messages;
 use wsm_core::{WsmConfig, default_config_path, detect_host_capabilities};
 use wsm_daemon::{DaemonRequest, DaemonResponse, WsmDaemon, send_daemon_request};
-use wsm_gpu::{ShaderCache, TileCompositorEngine, probe_vulkan};
-use wsm_hypervisor::build_macos_qemu_command;
+use wsm_gpu::{ShaderCache, TileCompositorEngine, vulkan_probe::probe_vulkan_with};
+use wsm_hypervisor::{VmStatusReport, build_macos_qemu_command};
 use wsm_integration::{
     MacOsRelease, PathTranslator, download_recovery_assets, inspect_apple_package,
     resolve_apple_recovery_image, sync_app_shortcuts,
@@ -392,10 +394,10 @@ enum Commands {
     /// Execute a command inside the macOS guest (also: `wsm <program> [args]`, `wsm -- ...`).
     Exec {
         /// Run as this macOS user (via sudo; WSL's `-u`).
-        #[arg(long)]
+        #[arg(long, short = 'u')]
         user: Option<String>,
         /// Working directory; host paths are translated (WSL's `--cd`).
-        #[arg(long)]
+        #[arg(long, alias = "cd")]
         cwd: Option<String>,
         /// Seconds before the command is killed (default 7200).
         #[arg(long, default_value_t = 7200)]
@@ -403,9 +405,10 @@ enum Commands {
         /// WSL-style invocation: start in the current host directory when it is shared.
         #[arg(long, hide = true, default_value_t = false)]
         wsl: bool,
-        command: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        // Start trailing arguments at the guest program itself, so even its first
+        // flag (e.g. --help or --timeout) belongs to that program.
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
+        command: Vec<String>,
     },
     /// List macOS instances (WSL's `--list`).
     List {
@@ -718,9 +721,13 @@ fn guest_wait_secs(macos27: bool, state: wsm_hypervisor::VmState, uptime: u64) -
     }
 }
 
-async fn agent_answers(agent: &agent_client::AgentClient) -> bool {
-    let agent = agent.clone();
-    tokio::task::spawn_blocking(move || agent.ping()).await.unwrap_or(false)
+async fn guest_status(config: &WsmConfig) -> Result<VmStatusReport> {
+    let request = send_or_autostart(config, &DaemonRequest::Status);
+    match tokio::time::timeout(std::time::Duration::from_secs(10), request).await?? {
+        DaemonResponse::Status(st) => Ok(st),
+        DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("{}", tr!("Unexpected response to VM status request")),
+    }
 }
 
 fn check_boot_state(state: wsm_hypervisor::VmState, last_exit: Option<&str>) -> Result<()> {
@@ -731,23 +738,29 @@ fn check_boot_state(state: wsm_hypervisor::VmState, last_exit: Option<&str>) -> 
     }
 }
 
-/// Returns false only for the in-process simulator, which launches apps via wsmd.
+/// Returns None only for the in-process simulator, which launches apps via wsmd.
 /// A failed real boot must never fall through to a second launch via the daemon.
-async fn wait_for_guest(config: &WsmConfig) -> Result<bool> {
+async fn wait_for_guest_reply(
+    config: &WsmConfig,
+    purpose: Probe,
+    initial_status: Option<VmStatusReport>,
+) -> Result<Option<ReadyGuest>> {
     use std::time::Duration;
     use tokio::time::timeout;
     use wsm_hypervisor::{VmBackendKind, VmState};
     let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-    if agent_answers(&agent).await {
-        return Ok(true);
+    // A paused guest cannot answer until resumed. Otherwise keep the fast path
+    // even when a freshly started daemon has yet to discover a running guest.
+    if initial_status.as_ref().is_none_or(|st| st.state != VmState::Paused)
+        && let Some(reply) = ReadyGuest::probe(&agent, purpose).await
+    {
+        return Ok(Some(reply));
     }
 
     let addr = &config.daemon.control_addr;
-    let response = timeout(Duration::from_secs(10), send_or_autostart(config, &DaemonRequest::Status)).await??;
-    let st = match response {
-        DaemonResponse::Status(st) => st,
-        DaemonResponse::Error { message } => anyhow::bail!("{message}"),
-        _ => anyhow::bail!("{}", tr!("Unexpected response to VM status request")),
+    let st = match initial_status {
+        Some(st) => st,
+        None => guest_status(config).await?,
     };
     let request = match st.state {
         VmState::Paused => {
@@ -771,7 +784,7 @@ async fn wait_for_guest(config: &WsmConfig) -> Result<bool> {
         }
     }
     if st.backend == VmBackendKind::InProcessSimulator {
-        return Ok(false);
+        return Ok(None);
     }
 
     let limit = guest_wait_secs(config.uses_macos27(), st.state, st.uptime_secs);
@@ -795,8 +808,8 @@ async fn wait_for_guest(config: &WsmConfig) -> Result<bool> {
                 eprintln!("{} ({}/{} min)", messages().waiting, elapsed / 60, limit.div_ceil(60));
                 next_report = (elapsed / 60 + 1) * 60;
             }
-            if agent_answers(&agent).await {
-                return Ok(true);
+            if let Some(reply) = ReadyGuest::probe(&agent, purpose).await {
+                return Ok(Some(reply));
             }
             tokio::time::sleep(Duration::from_millis(600)).await;
         }
@@ -806,34 +819,31 @@ async fn wait_for_guest(config: &WsmConfig) -> Result<bool> {
     })?
 }
 
-async fn ensure_guest_ready(config: &WsmConfig) -> bool {
-    wait_for_guest(config).await.unwrap_or_else(|e| {
+async fn ensure_guest_reply(config: &WsmConfig, status: Option<VmStatusReport>) -> Option<ReadyGuest> {
+    wait_for_guest_reply(config, Probe::Agent, status).await.unwrap_or_else(|e| {
         eprintln!("{}", tr!("wsm: {}", e));
-        false
+        None
     })
+}
+
+async fn ensure_guest_ready(config: &WsmConfig) -> bool {
+    ensure_guest_reply(config, None).await.is_some()
 }
 
 /// [`ensure_guest_ready`] plus waking the macOS display from standby, for commands that show
 /// macOS windows.
 async fn ensure_guest_display_ready(config: &WsmConfig) -> bool {
-    prepare_app_launch(config).await.unwrap_or_else(|e| {
+    prepare_app_launch(config, None).await.unwrap_or_else(|e| {
         eprintln!("{}", tr!("wsm: {}", e));
         false
     })
 }
 
-async fn prepare_app_launch(config: &WsmConfig) -> Result<bool> {
-    if !wait_for_guest(config).await? {
+async fn prepare_app_launch(config: &WsmConfig, status: Option<VmStatusReport>) -> Result<bool> {
+    let Some(reply) = wait_for_guest_reply(config, Probe::Window, status).await? else {
         return Ok(false);
-    }
-    let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-    tokio::task::spawn_blocking(move || {
-        let _ = agent.exec_argv(
-            "caffeinate",
-            &["-u".into(), "-t".into(), "1".into()],
-            std::time::Duration::from_secs(5),
-        );
-    }).await?;
+    };
+    reply.wake_display_if_needed().await?;
     Ok(true)
 }
 
@@ -860,6 +870,7 @@ fn may_start_vm(cmd: &Commands) -> bool {
             | Commands::SimTune
             | Commands::Ios { .. }
             | Commands::UpgradeMacos { .. }
+            | Commands::Update
             | Commands::Autologin { .. }
             | Commands::Compact
     )
@@ -879,10 +890,12 @@ fn instance_qmp_alive(daemon: &wsm_core::DaemonConfig) -> bool {
 /// (wsmd control, orchard-agent, QMP, VNC, WebDriver, host bridge) must be free and outside the
 /// ranges Windows reserved for Hyper-V / WSL2 / WinNAT. A taken default moves to a free port
 /// 100 (or a multiple) higher; the new ports are saved in this instance's wsm.toml and printed.
-async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<()> {
+/// Return an existing VM's status for the first readiness check only. After port changes
+/// or a daemon restart any earlier status would be stale.
+async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<Option<VmStatusReport>> {
     use anyhow::Context as _;
     use std::collections::BTreeSet;
-    use wsm_core::ports::{PortRole, excluded_port_ranges, host_port_free, instance_ports, plan_port_moves};
+    use wsm_core::ports::{PortProblem, PortRole, excluded_port_ranges, host_port_free, instance_ports, plan_port_moves};
 
     // A running wsmd of this instance already holds its own ports; with the VM up, QEMU holds
     // the rest. Nothing to check then.
@@ -894,7 +907,7 @@ async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<()> 
     let daemon_up = match status {
         Ok(Ok(DaemonResponse::Status(st))) => {
             if !matches!(st.state, wsm_hypervisor::VmState::Stopped | wsm_hypervisor::VmState::Error) {
-                return Ok(());
+                return Ok(Some(st));
             }
             true
         }
@@ -905,7 +918,7 @@ async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<()> 
                 .await
                 .unwrap_or(false)
             {
-                return Ok(());
+                return Ok(None);
             }
             false
         }
@@ -936,14 +949,22 @@ async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<()> 
         )
         .await;
         if matches!(alive, Ok(Ok(true))) {
-            return Ok(());
+            return Ok(None);
         }
     }
     match plan {
-        Ok(moves) if moves.is_empty() => Ok(()),
+        Ok(moves) if moves.is_empty() => Ok(None),
         Ok(moves) => {
             for m in &moves {
-                eprintln!("{}", tr!("wsm: {}", m));
+                let reason = match m.reason {
+                    PortProblem::InUse => tr!("in use by another program"),
+                    PortProblem::Excluded => tr!("reserved by Windows (excluded port range)"),
+                };
+                let change = tr!(
+                    "{} port {} is {}; using {} ({})",
+                    i18n::translate(m.role.label()), m.from, reason, m.to, m.role.config_key(),
+                );
+                eprintln!("{}", tr!("wsm: {}", change));
             }
             config.daemon = daemon;
             config
@@ -961,16 +982,16 @@ async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<()> 
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
-            Ok(())
+            Ok(None)
         }
         Err(failures) => {
             let list: Vec<String> = failures
                 .iter()
-                .map(|f| format!("{} port {} ({})", f.role.label(), f.port, f.role.config_key()))
+                .map(|f| tr!("{} port {} ({})", i18n::translate(f.role.label()), f.port, f.role.config_key()))
                 .collect();
             anyhow::bail!(
                 "{}", tr!("no free port found for: {}. Free those ports, or set other ones in {}{}", list.join(", "), cfg_path.display(), if cfg!(windows) {
-                    " (see `netsh int ipv4 show excludedportrange protocol=tcp` for ports Windows reserved)"
+                    tr!(" (see `netsh int ipv4 show excludedportrange protocol=tcp` for ports Windows reserved)")
                 } else {
                     ""
                 }))
@@ -987,25 +1008,17 @@ fn main() -> Result<()> {
     // Windows gives unoptimized builds, so run them on a thread with a larger stack there.
     // Linux keeps the main thread (8 MiB by default): winit's event loop must run on it.
     if !cfg!(windows) {
-        return tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?
-            .block_on(Box::pin(run()));
+        return dispatch();
     }
     std::thread::Builder::new()
         .name("wsm-main".into())
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(Box::pin(run()))
-        })?
+        .spawn(dispatch)?
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-async fn run() -> Result<()> {
+fn dispatch() -> Result<()> {
     // Double-clicking wsm.exe in Explorer installs it (there is no terminal to type into).
     if std::env::args_os().len() == 1 && selfinstall::launched_from_explorer() {
         return selfinstall::double_click_install();
@@ -1016,14 +1029,15 @@ async fn run() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let subcommands: Vec<String> = Cli::command()
-        .get_subcommands()
-        .flat_map(|c| {
-            std::iter::once(c.get_name().to_string())
-                .chain(c.get_all_aliases().map(str::to_string))
-        })
-        .collect();
-    let cli = cli_help::parse_from(wsl::translate_args(std::env::args_os().collect(), &subcommands));
+    // Help, version and parse errors need neither a worker pool nor a guest.
+    let cli = cli_help::parse_from(std::env::args_os().collect());
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(Box::pin(run(cli)))
+}
+
+async fn run(cli: Cli) -> Result<()> {
     let cfg_path = match cli.config {
         Some(p) => p,
         None => wsl::resolve_config_path(cli.instance.as_deref())?,
@@ -1034,9 +1048,11 @@ async fn run() -> Result<()> {
     let _ = INSTANCE_NAME.set(cli.instance.clone().unwrap_or_else(wsl::default_instance));
 
     // Before anything can start wsmd or QEMU, make sure the instance's ports can be opened.
-    if may_start_vm(&cli.command) {
-        preflight_ports(&mut config, &cfg_path).await?;
-    }
+    let mut initial_status = if may_start_vm(&cli.command) {
+        preflight_ports(&mut config, &cfg_path).await?
+    } else {
+        None
+    };
 
     // Commands that keep macOS busy for a while must hold off idle auto-pause.
     let _heartbeat = matches!(
@@ -1056,7 +1072,7 @@ async fn run() -> Result<()> {
             | Commands::Start { gui: true, .. }
             | Commands::Autologin { .. }
             | Commands::Compact
-            | Commands::Macos27 { .. }
+            | Commands::Macos27 { action: macos27::Macos27Command::Build { .. } | macos27::Macos27Command::Startup { .. } }
     )
     .then(|| HeartbeatGuard::start(&config.daemon.control_addr));
 
@@ -1236,14 +1252,17 @@ async fn run() -> Result<()> {
             let on_off = |b: bool| if b { tr!("on") } else { tr!("off") };
             println!(
                 "{}", tr!("  Host drives: {} at /Volumes/Host   Interop: {}   Localhost forwarding: {}", if config.automount.enabled { tr!("mounted automatically") } else { tr!("manual (`wsm mount-host`)") }, on_off(config.interop.enabled), on_off(config.vm.localhost_forwarding)));
-            let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-            match agent.version() {
-                Ok(v) => println!(
-                    "{}", tr!("  orchard-agent: {} (protocol {})", v.get("version").and_then(serde_json::Value::as_str).unwrap_or("?"), v.get("protocol").and_then(serde_json::Value::as_u64).unwrap_or(0))),
-                Err(_) if state == "Running" => {
-                    println!("{}", tr!("  orchard-agent: not answering yet (macOS booting or signed out)"))
+            // QEMU can accept connections while paused, but the agent cannot respond.
+            if matches!(state.as_str(), "Running" | "Starting") {
+                let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+                match agent.version() {
+                    Ok(v) => println!(
+                        "{}", tr!("  orchard-agent: {} (protocol {})", v.get("version").and_then(serde_json::Value::as_str).unwrap_or("?"), v.get("protocol").and_then(serde_json::Value::as_u64).unwrap_or(0))),
+                    Err(_) if state == "Running" => {
+                        println!("{}", tr!("  orchard-agent: not answering yet (macOS booting or signed out)"))
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => {}
             }
             println!(
                 "{}", tr!("  Control: {}   VNC: {}   WebDriver: {}", config.daemon.control_addr, config.daemon.vnc_addr, config.daemon.webdriver_url()));
@@ -1251,10 +1270,8 @@ async fn run() -> Result<()> {
         }
         Commands::Apps { sync_shortcuts } => {
             // Resume an idle-paused VM (or start a stopped one) like `wsm exec` does.
-            ensure_guest_ready(&config).await;
-            let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-            if agent.ping()
-                && let Ok(guest_apps) = agent.list_installed_apps()
+            if let Some(reply) = ensure_guest_reply(&config, initial_status).await
+                && let Ok(guest_apps) = reply.agent.list_installed_apps()
                 && !guest_apps.is_empty()
             {
                 // With --sync-shortcuts only the sync summary is printed.
@@ -1274,7 +1291,7 @@ async fn run() -> Result<()> {
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wsm"));
                     let report = wsm_integration::linux_launchers::sync_linux_launchers(
                         &guest_apps,
-                        &agent,
+                        &reply.agent,
                         &exe,
                     )?;
                     println!(
@@ -1347,7 +1364,7 @@ async fn run() -> Result<()> {
                 "terminal" | "terminal.app" | "com.apple.terminal" | "zsh" | "bash" | "sh" | "shell"
             );
             if is_terminal && !gui {
-                if !wait_for_guest(&config).await? {
+                if wait_for_guest_reply(&config, Probe::Agent, initial_status).await?.is_none() {
                     anyhow::bail!("{}", tr!("A macOS shell needs a running macOS guest."));
                 }
                 return shell::run_inline_macos_shell(&config.daemon.guest_agent_addr, None);
@@ -1366,7 +1383,7 @@ async fn run() -> Result<()> {
                 let inspection = inspect_apple_package(&abs)?;
                 println!(
                     "{}", tr!("Detected {} ({}) - {} [{}]", format_args!("{:?}", inspection.kind), abs.file_name().and_then(|n| n.to_str()).unwrap_or(&target), inspection.details, if inspection.valid_signature { tr!("VALID") } else { tr!("UNVERIFIED") }));
-                if !ensure_guest_ready(&config).await {
+                if ensure_guest_reply(&config, initial_status.take()).await.is_none() {
                     anyhow::bail!(
                         "{}", tr!("macOS is not ready to install {}. Check `wsm status` and sign in with `wsm login`.", abs.display()));
                 }
@@ -1392,7 +1409,7 @@ async fn run() -> Result<()> {
             let args: Vec<String> = args.into_iter().map(|a| host_arg_to_guest(&config, &a)).collect();
             let first_arg = args.first().map(|s| s.as_str());
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-            if prepare_app_launch(&config).await? {
+            if prepare_app_launch(&config, initial_status).await? {
                 if let Some(u) = first_arg
                     && let Some(port) = extract_localhost_port(u)
                 {
@@ -1427,7 +1444,12 @@ async fn run() -> Result<()> {
         }
         Commands::Shell { gui, win_frame, cd } => {
             let cd = cd.map(|d| translate_host_dir(&config, &d));
-            if !prepare_app_launch(&config).await? {
+            let ready = if gui {
+                prepare_app_launch(&config, initial_status).await?
+            } else {
+                wait_for_guest_reply(&config, Probe::Agent, initial_status).await?.is_some()
+            };
+            if !ready {
                 anyhow::bail!("{}", tr!("A macOS shell needs a running macOS guest."));
             }
             if gui {
@@ -1446,7 +1468,7 @@ async fn run() -> Result<()> {
         }
         Commands::Shortcut { app, desktop } => {
             // The app's icon comes from macOS: wake the VM if it is paused.
-            ensure_guest_ready(&config).await;
+            let _ = ensure_guest_reply(&config, initial_status).await;
             create_windows_app_shortcut(&app, desktop, &config.daemon.guest_agent_addr)?;
             Ok(())
         }
@@ -1476,7 +1498,7 @@ async fn run() -> Result<()> {
             let res = agent.setup_host_integration(config.daemon.bridge_webdav_port)?;
             if res.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
                 anyhow::bail!(
-                    "{}", tr!("macOS could not mount the host share: {}. Is wsmd running (`wsm status`)?", res.get("error").and_then(serde_json::Value::as_str).unwrap_or("unknown error")));
+                    "{}", tr!("macOS could not mount the host share: {}. Is wsmd running (`wsm status`)?", res.get("error").and_then(serde_json::Value::as_str).unwrap_or_else(|| tr!("unknown error"))));
             }
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
@@ -1495,7 +1517,7 @@ async fn run() -> Result<()> {
                 println!("{}", tr!("  Details:   {}", inspection.details));
             }
             if !inspect_only {
-                if !ensure_guest_ready(&config).await {
+                if ensure_guest_reply(&config, initial_status).await.is_none() {
                     anyhow::bail!(
                         "{}", tr!("macOS is not ready. Check `wsm status` and sign in with `wsm login`, then retry."));
                 }
@@ -1513,14 +1535,15 @@ async fn run() -> Result<()> {
         Commands::Trim { password, force } => parity::cmd_trim(&config, password, force),
         Commands::SimTune => parity::cmd_sim_tune(&config),
         Commands::Ios { action } => {
-            if !ensure_guest_ready(&config).await {
+            let Some(reply) = ensure_guest_reply(&config, initial_status).await else {
                 anyhow::bail!("{}", tr!("macOS is not ready. Check `wsm status` and sign in with `wsm login`."));
-            }
+            };
+            let agent = &reply.agent;
             match action {
-                IosCommands::Setup => ios::setup(&config),
-                IosCommands::List => ios::list(&config),
+                IosCommands::Setup => ios::setup(agent),
+                IosCommands::List => ios::list(agent),
                 IosCommands::Boot { device, headless } => {
-                    let d = ios::boot(&config, device.as_deref())?;
+                    let d = ios::boot(agent, device.as_deref())?;
                     println!("{}", tr!("{} is running.", d.name));
                     if headless || !ensure_guest_display_ready(&config).await {
                         return Ok(());
@@ -1537,21 +1560,20 @@ async fn run() -> Result<()> {
                 IosCommands::Open { url } => {
                     // The simulator shares macOS's network: forward host localhost dev servers.
                     if let Some(port) = extract_localhost_port(&url) {
-                        let _ = agent_client::AgentClient::new(&config.daemon.guest_agent_addr)
-                            .forward_localhost_port(port);
+                        let _ = agent.forward_localhost_port(port);
                     }
-                    ios::open_url(&config, &url)
+                    ios::open_url(agent, &url)
                 }
                 IosCommands::Install { app } => {
                     let abs = std::fs::canonicalize(&app)
                         .map_err(|e| anyhow::anyhow!("{}: {e}", app.display()))?;
                     // host_to_guest strips the verbatim prefix canonicalize() adds on Windows.
                     let guest = translate_host_dir(&config, &abs.to_string_lossy());
-                    ios::install(&config, &guest)
+                    ios::install(agent, &guest)
                 }
-                IosCommands::Launch { bundle_id } => ios::launch(&config, &bundle_id),
-                IosCommands::Screenshot { file } => ios::screenshot(&config, &file),
-                IosCommands::Shutdown => ios::shutdown(&config),
+                IosCommands::Launch { bundle_id } => ios::launch(agent, &bundle_id),
+                IosCommands::Screenshot { file } => ios::screenshot(agent, &file),
+                IosCommands::Shutdown => ios::shutdown(agent),
             }
         }
         Commands::RegisterShell => parity::cmd_register_shell(),
@@ -1568,10 +1590,10 @@ async fn run() -> Result<()> {
             };
             parity::cmd_autologin(&config, &user, &pw, disable)
         }
-        Commands::Macos27 { action } => macos27::run(config, &cfg_path, action).await,
+        Commands::Macos27 { action } => macos27::run(config, &cfg_path, action, initial_status).await,
         Commands::UpgradeMacos { version, fetch, list, accept_macos_license } => {
             // Wake a paused VM (or start a stopped one) and wait for orchard-agent.
-            if !ensure_guest_ready(&config).await {
+            if ensure_guest_reply(&config, initial_status).await.is_none() {
                 anyhow::bail!(
                     "{}", tr!("orchard-agent is not reachable at {}. Sign in to macOS (`wsm view`) and try again.", config.daemon.guest_agent_addr));
             }
@@ -1583,11 +1605,10 @@ async fn run() -> Result<()> {
             timeout,
             wsl,
             command,
-            args,
         } => {
-            if !ensure_guest_ready(&config).await {
+            let Some(reply) = ensure_guest_reply(&config, initial_status).await else {
                 anyhow::bail!("{}", tr!("macOS is not ready. Check `wsm status` and sign in with `wsm login`."));
-            }
+            };
             // Like WSL: with --cd use that directory, otherwise (for `wsm <program>`) start in
             // the current host directory when it is reachable from macOS.
             let explicit_cwd = cwd.clone();
@@ -1599,16 +1620,21 @@ async fn run() -> Result<()> {
                     .filter(|d| d.starts_with("/Volumes/")),
                 None => None,
             };
-            let (program, argv, shell) = match &user {
+            let (program, argv, shell) = match user {
                 Some(u) => {
-                    let mut a = vec!["-n".to_string(), "-H".into(), "-u".into(), u.clone(), "--".into(), command.clone()];
-                    a.extend(args.iter().cloned());
+                    let mut a = vec!["-n".to_string(), "-H".into(), "-u".into(), u, "--".into()];
+                    a.extend(command);
                     ("sudo".to_string(), a, false)
                 }
                 // `wsm exec "a | b"` (one argument) runs through zsh; more arguments are an argv.
-                None => (command.clone(), args.clone(), args.is_empty() && !wsl),
+                None => {
+                    let mut args = command.into_iter();
+                    let program = args.next().expect("Clap requires a guest command");
+                    let shell = args.len() == 0 && !wsl;
+                    (program, args.collect(), shell)
+                }
             };
-            let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+            let agent = reply.agent;
             let implicit_cwd = explicit_cwd.is_none();
             let run = |cwd: Option<&str>| {
                 agent.exec_with(
@@ -1674,7 +1700,7 @@ async fn run() -> Result<()> {
             SelfCommands::Uninstall { dir } => selfinstall::uninstall(dir),
         },
         Commands::Update => {
-            if !ensure_guest_ready(&config).await {
+            if ensure_guest_reply(&config, initial_status).await.is_none() {
                 anyhow::bail!("{}", tr!("macOS is not ready. Check `wsm status` and sign in with `wsm login`."));
             }
             parity::cmd_agent_install(&config)
@@ -1691,10 +1717,10 @@ async fn run() -> Result<()> {
         }
         Commands::Gpu { action } => match action {
             GpuCommands::Info => {
-                let info = probe_vulkan();
+                let info = probe_vulkan_with(i18n::format_message);
                 let caps = detect_host_capabilities();
                 println!("{}", tr!("=== Orchard host GPU check ==="));
-                println!("{}", tr!("  Vulkan loader:     {} [{}]", info.library_name, if info.loader_found { "found" } else { tr!("MISSING") }));
+                println!("{}", tr!("  Vulkan loader:     {} [{}]", info.library_name, if info.loader_found { tr!("found") } else { tr!("MISSING") }));
                 println!(
                     "{}", tr!("  Instance API:      {}", info.instance_api_version.as_deref().unwrap_or("N/A")));
                 if info.devices.is_empty() {
@@ -1702,9 +1728,9 @@ async fn run() -> Result<()> {
                 }
                 for (i, d) in info.devices.iter().enumerate() {
                     println!(
-                        "{}", tr!("  GPU {}{}:            {} ({}, {}, id {}:{})", i, if info.selected_device == Some(i) { "*" } else { " " }, d.name, d.vendor, d.device_type, format_args!("{:04x}", d.vendor_id), format_args!("{:04x}", d.device_id)));
+                        "{}", tr!("  GPU {}{}:            {} ({}, {}, id {}:{})", i, if info.selected_device == Some(i) { "*" } else { " " }, d.name, d.vendor, i18n::translate(&d.device_type), format_args!("{:04x}", d.vendor_id), format_args!("{:04x}", d.device_id)));
                     println!(
-                        "{}", tr!("                     Vulkan {}, driver {}, shaderInt64 {}, reims-vgpu floor {}", d.api_version, d.driver_version, if d.shader_int64 { "yes" } else { "no" }, if d.meets_reims_floor { "OK" } else { "BELOW" }));
+                        "{}", tr!("                     Vulkan {}, driver {}, shaderInt64 {}, reims-vgpu floor {}", d.api_version, d.driver_version, if d.shader_int64 { tr!("yes") } else { tr!("no") }, if d.meets_reims_floor { "OK" } else { tr!("BELOW") }));
                 }
                 println!(
                     "{}", tr!("  GPU check:         {}", match &info.problem {
@@ -1740,7 +1766,7 @@ async fn run() -> Result<()> {
             win_frame,
         } => {
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-            let ready = prepare_app_launch(&config).await?;
+            let ready = prepare_app_launch(&config, initial_status).await?;
             if webdriver {
                 if !ready {
                     anyhow::bail!("{}", tr!("macOS is not ready, so safaridriver cannot start. Check `wsm status`."));
@@ -1793,7 +1819,7 @@ async fn run() -> Result<()> {
 
 fn cmd_doctor(config: &WsmConfig) -> Result<()> {
     let caps = detect_host_capabilities();
-    let vk = probe_vulkan();
+    let vk = probe_vulkan_with(i18n::format_message);
     let qemu_spec = build_macos_qemu_command(config, caps.os, caps.hypervisor);
 
     println!("{}", tr!("=== WSM-RS Host Diagnostics ==="));
@@ -1805,12 +1831,12 @@ fn cmd_doctor(config: &WsmConfig) -> Result<()> {
     println!(
         "{}", tr!("  Hypervisor:         {} [{}]", format_args!("{:?}", caps.hypervisor), if caps.hypervisor_available { tr!("READY") } else { tr!("NOT AVAILABLE") }));
     println!(
-        "{}", tr!("  Apple SMC key:      {}", wsm_core::smc_key::smc_key_status()));
+        "{}", tr!("  Apple SMC key:      {}", i18n::translate(&wsm_core::smc_key::smc_key_status())));
     println!(
         "{}", tr!("  Vulkan Loader:      {} [{}] (API: {})", vk.library_name, if vk.loader_found { tr!("READY") } else { tr!("MISSING") }, vk.instance_api_version.as_deref().unwrap_or("N/A")));
     match vk.selected() {
         Some(d) => println!(
-            "{}", tr!("  GPU:                {} ({}, {}) Vulkan {}, driver {}", d.name, d.vendor, d.device_type, d.api_version, d.driver_version)),
+            "{}", tr!("  GPU:                {} ({}, {}) Vulkan {}, driver {}", d.name, d.vendor, i18n::translate(&d.device_type), d.api_version, d.driver_version)),
         None => println!("{}", tr!("  GPU:                none reported by Vulkan")),
     }
     println!(
@@ -1888,17 +1914,18 @@ fn install_preflight(
     qemu_img: &Path,
     force: bool,
 ) -> Result<()> {
-    use wsm_core::preflight::{CheckStatus, PreflightCheck, has_failures, install_preflight};
+    use wsm_core::preflight::{CheckStatus, PreflightCheck, has_failures, install_preflight_with};
     let caps = detect_host_capabilities();
     let recovery_cached = recovery_dir.join("BaseSystem.img").is_file()
         || recovery_dir.join("BaseSystem.dmg").is_file();
-    let mut checks = install_preflight(
+    let mut checks = install_preflight_with(
         &caps,
         config.vm.memory_mb,
         &config.vm.disk_image,
         disk_gb,
         recovery_dir,
         recovery_cached,
+        i18n::format_message,
     );
     checks.push(if program_available(qemu_img) {
         PreflightCheck {
@@ -1926,7 +1953,7 @@ fn install_preflight(
             CheckStatus::Warn => "WARN",
             CheckStatus::Fail => "FAIL",
         };
-        println!("  [{tag}] {:<11} {}", c.name, c.detail);
+        println!("  [{tag}] {:<11} {}", i18n::translate(c.name), c.detail);
         if let Some(fix) = &c.fix {
             println!("         {:<11} {fix}", "");
         }
@@ -1948,12 +1975,12 @@ fn print_graphics_choice(
     caps: &wsm_core::HostCapabilities,
     vk: &wsm_gpu::VulkanProbeInfo,
 ) {
-    use wsm_core::gpu_fallback::{GpuFallbackState, choose_graphics};
+    use wsm_core::gpu_fallback::{GpuFallbackState, choose_graphics_with};
     let state = GpuFallbackState::load(&config.gpu_state_path());
     let installed = wsm_hypervisor::reims_runtime_installed(config, caps.hypervisor);
-    let d = choose_graphics(config.gpu.backend, installed, &vk.floor(), &state);
+    let d = choose_graphics_with(config.gpu.backend, installed, &vk.floor(), &state, i18n::format_message);
     println!(
-        "{}", tr!("  Graphics:           {} ([gpu] backend = \"{}\": {})", d.choice.label(), config.gpu.backend.as_str(), d.reason));
+        "{}", tr!("  Graphics:           {} ([gpu] backend = \"{}\": {})", i18n::translate(d.choice.label()), config.gpu.backend.as_str(), d.reason));
     if state.device_losses > 0 {
         let policy = if config.uses_macos27() {
             tr!("macOS 27 stops after three GPU retries")
@@ -2200,7 +2227,7 @@ async fn cmd_install_os(
                 let media_rel = wsl_store::store_rel(&config, "BaseSystem.img");
                 let media = tokio::task::spawn_blocking({
                     let raw_img = raw_img.clone();
-                    move || wsm_integration::wsl_distro::copy_into_store(&raw_img, &media_rel)
+                    move || wsm_integration::wsl_distro::copy_into_store_with(&raw_img, &media_rel, crate::i18n::format_message)
                 })
                 .await??;
                 config.vm.install_media = Some(media);
@@ -2461,9 +2488,9 @@ fn print_setup_status(st: &wsm_core::setup_state::SetupState) {
         wsm_core::setup_state::SetupMode::Repair => (m.repair, "wsm repair"),
         _ => (m.setup, "wsm install-os"),
     };
-    println!("{what}: {}", st.progress_line(now));
+    println!("{what}: {}", setup_text::progress(st, now));
     if let Some(e) = &st.error {
-        println!("  {}: {e}", m.stopped);
+        println!("  {}: {}", m.stopped, setup_text::display(e));
         if let Some(p) = &st.error_screen {
             println!("  {}: {}", m.last_screen, p.display());
         }
@@ -2919,7 +2946,7 @@ fn create_windows_app_shortcuts(
             }
             let app_arg = app.replace('"', "");
             let arguments = format!("run \"{app_arg}\"");
-            let description = format!("Open {app_arg} from macOS (Orchard)");
+            let description = tr!("Open {} from macOS (Orchard)", app_arg);
             let app_id = app_user_model_id(app);
             for lnk in targets {
                 create_shell_link(&ShellLinkSpec {
@@ -2963,8 +2990,12 @@ fn sync_windows_shortcuts(apps: &[String], agent_addr: &str) -> Result<()> {
     {
         let _ = std::fs::remove_dir_all(legacy);
     }
-    println!(
-        "{}", tr!("Synced {} shortcuts into the Start Menu folder \"Orchard macOS Apps\"{}", created.len(), if removed > 0 { format!(" (removed {removed} for apps no longer installed)") } else { String::new() }));
+    let cleanup = if removed > 0 {
+        tr!(" (removed {} for apps no longer installed)", removed)
+    } else {
+        String::new()
+    };
+    println!("{}", tr!("Synced {} shortcuts into the Start Menu folder \"Orchard macOS Apps\"{}", created.len(), cleanup));
     Ok(())
 }
 
@@ -2985,28 +3016,28 @@ async fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceComma
         DeviceCommands::List => {
             println!("{}", tr!("=== Orchard (wsm-rs) Host Device Passthrough ==="));
             println!(
-                "{}", tr!("  Audio Output (Speakers):  {}", if config.audio.enabled && config.devices.audio_output { "ENABLED" } else { "DISABLED" }));
+                "{}", tr!("  Audio Output (Speakers):  {}", if config.audio.enabled && config.devices.audio_output { tr!("ENABLED") } else { tr!("DISABLED") }));
             println!(
                 "{}", tr!("  Audio Input (Microphone): {}", if config.audio.enabled && config.audio.enable_microphone && config.devices.audio_input {
-                    "ENABLED"
+                    tr!("ENABLED")
                 } else {
-                    "DISABLED"
+                    tr!("DISABLED")
                 }));
             println!(
-                "{}", tr!("  Bluetooth Passthrough:    {} ({})", if config.devices.bluetooth_passthrough { "ENABLED" } else { "DISABLED" }, config.devices.bluetooth_usb.as_deref().unwrap_or("not assigned")));
+                "{}", tr!("  Bluetooth Passthrough:    {} ({})", if config.devices.bluetooth_passthrough { tr!("ENABLED") } else { tr!("DISABLED") }, config.devices.bluetooth_usb.as_deref().unwrap_or(tr!("not assigned"))));
             println!(
-                "{}", tr!("  Webcam Passthrough:       {} ({})", if config.devices.webcam_passthrough { "ENABLED" } else { "DISABLED" }, config.devices.webcam_usb.as_deref().unwrap_or("not assigned")));
+                "{}", tr!("  Webcam Passthrough:       {} ({})", if config.devices.webcam_passthrough { tr!("ENABLED") } else { tr!("DISABLED") }, config.devices.webcam_usb.as_deref().unwrap_or(tr!("not assigned"))));
             println!(
                 "{}", tr!("  Extra USB Devices:        {}", if config.devices.usb_passthrough.is_empty() {
-                    "none".to_string()
+                    tr!("none").to_string()
                 } else {
                     config.devices.usb_passthrough.join(", ")
                 }));
             println!(
-                "{}", tr!("  iPhone/iPad Auto-Attach:  {}{}", if config.devices.auto_attach_ios { "ENABLED" } else { "DISABLED" }, if config.devices.keep_on_host.is_empty() {
+                "{}", tr!("  iPhone/iPad Auto-Attach:  {}{}", if config.devices.auto_attach_ios { tr!("ENABLED") } else { tr!("DISABLED") }, if config.devices.keep_on_host.is_empty() {
                     String::new()
                 } else {
-                    format!(" (kept on host: {})", config.devices.keep_on_host.join(", "))
+                    tr!(" (kept on host: {})", config.devices.keep_on_host.join(", "))
                 }));
             println!();
             println!("{}", tr!("Detected Host PC Hardware:"));
@@ -3014,25 +3045,26 @@ async fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceComma
             #[cfg(target_os = "windows")]
             {
                 let ps = r#"
-                    Write-Output "  [Audio Endpoints]"
+                    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+                    Write-Output $env:ORCHARD_HEADER_0
                     Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyContinue |
                         Select-Object -First 8 |
                         ForEach-Object { Write-Output ("    - " + $_.FriendlyName) }
-                    Write-Output "  [Bluetooth Adapters]"
+                    Write-Output $env:ORCHARD_HEADER_1
                     Get-PnpDevice -Class Bluetooth -Status OK -ErrorAction SilentlyContinue |
                         Where-Object { $_.InstanceId -match 'USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})' } |
                         ForEach-Object {
                             $null = $_.InstanceId -match 'VID_([0-9A-F]{4})&PID_([0-9A-F]{4})'
                             Write-Output ("    - " + $_.FriendlyName + "  [USB " + $Matches[1].ToLower() + ":" + $Matches[2].ToLower() + "]")
                         }
-                    Write-Output "  [Apple devices (iPhone, iPad)]"
+                    Write-Output $env:ORCHARD_HEADER_2
                     Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
                         Where-Object { $_.InstanceId -match '^USB\\VID_05AC&PID_([0-9A-F]{4})\\' } |
                         ForEach-Object {
                             $null = $_.InstanceId -match 'PID_([0-9A-F]{4})'
                             Write-Output ("    - " + $_.FriendlyName + "  [USB 05ac:" + $Matches[1].ToLower() + "]")
                         }
-                    Write-Output "  [Webcams / Cameras]"
+                    Write-Output $env:ORCHARD_HEADER_3
                     Get-PnpDevice -Class Camera,Image -Status OK -ErrorAction SilentlyContinue |
                         Where-Object { $_.InstanceId -match 'USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})' } |
                         ForEach-Object {
@@ -3042,6 +3074,10 @@ async fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceComma
                 "#;
                 if let Ok(out) = std::process::Command::new("powershell")
                     .args(["-NoProfile", "-Command", ps])
+                    .env("ORCHARD_HEADER_0", format!("  {}", tr!("[Audio Endpoints]")))
+                    .env("ORCHARD_HEADER_1", format!("  {}", tr!("[Bluetooth Adapters]")))
+                    .env("ORCHARD_HEADER_2", format!("  {}", tr!("[Apple devices (iPhone, iPad)]")))
+                    .env("ORCHARD_HEADER_3", format!("  {}", tr!("[Webcams / Cameras]")))
                     .output()
                 {
                     print!("{}", String::from_utf8_lossy(&out.stdout));
@@ -3053,15 +3089,15 @@ async fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceComma
                     .unwrap_or(false);
                 println!(
                     "{}", tr!("  [UsbDk driver]: {}", if wsm_hypervisor::usb::usbdk_installed() {
-                        "installed (QEMU for Windows can open USB devices)"
+                        tr!("installed (QEMU for Windows can open USB devices)")
                     } else {
-                        "not installed; QEMU for Windows needs it for USB passthrough (https://github.com/daynix/UsbDk/releases)"
+                        tr!("not installed; QEMU for Windows needs it for USB passthrough (https://github.com/daynix/UsbDk/releases)")
                     }));
                 println!(
                     "{}", tr!("  [USB/IP Bridge]: {}", if has_usbipd {
-                        "usbipd-win READY (supports USB & Bluetooth passthrough to WSL2 KVM)"
+                        tr!("usbipd-win READY (supports USB & Bluetooth passthrough to WSL2 KVM)")
                     } else {
-                        "install usbipd-win (`winget install dorssel.usbipd-win`) for USB/Bluetooth passthrough into WSL2 KVM"
+                        tr!("install usbipd-win (`winget install dorssel.usbipd-win`) for USB/Bluetooth passthrough into WSL2 KVM")
                     }));
             }
             #[cfg(not(target_os = "windows"))]
@@ -3091,7 +3127,7 @@ async fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceComma
                         config.devices.bluetooth_usb = Some(id);
                     }
                     println!(
-                        "{}", tr!("Enabled Bluetooth USB passthrough ({}).", config.devices.bluetooth_usb.as_deref().unwrap_or("pass --usb <vid:pid> to bind adapter")));
+                        "{}", tr!("Enabled Bluetooth USB passthrough ({}).", config.devices.bluetooth_usb.as_deref().unwrap_or(tr!("pass --usb <vid:pid> to bind adapter"))));
                 }
                 "webcam" | "camera" => {
                     config.devices.webcam_passthrough = true;
@@ -3099,7 +3135,7 @@ async fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceComma
                         config.devices.webcam_usb = Some(id);
                     }
                     println!(
-                        "{}", tr!("Enabled Webcam USB passthrough ({}).", config.devices.webcam_usb.as_deref().unwrap_or("pass --usb <vid:pid> to bind camera")));
+                        "{}", tr!("Enabled Webcam USB passthrough ({}).", config.devices.webcam_usb.as_deref().unwrap_or(tr!("pass --usb <vid:pid> to bind camera"))));
                 }
                 "ios" | "iphone" | "ipad" => {
                     config.devices.auto_attach_ios = true;
@@ -3171,7 +3207,7 @@ async fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceComma
                 None => {}
             }
             println!(
-                "{}", tr!("Removed {} from {}{}.", id, cfg_path.display(), if keep_on_host { " and added it to [devices] keep_on_host" } else { "" }));
+                "{}", tr!("Removed {} from {}{}.", id, cfg_path.display(), if keep_on_host { tr!(" and added it to [devices] keep_on_host") } else { "" }));
             Ok(())
         }
         DeviceCommands::UdevRule => {

@@ -56,7 +56,7 @@ use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Window, Windo
 use crate::agent_client::{AgentClient, GuestWindowInfo};
 use crate::rfb::{self, Framebuffer, Rect, RfbEvent, RfbOptions, RfbWriter};
 use crate::viewer::{
-    ChildWindowRole, ViewerOptions, classify_same_app_child, compute_desktop_initial_size,
+    ChildWindowRole, MenuFocus, PopupWin, ViewerOptions, app_popups, classify_same_app_child, compute_desktop_initial_size,
     select_primary_window_index,
 };
 use compose::{CaptionHit, CleanCache, Layer, Placed, Scene, Viewport};
@@ -88,8 +88,7 @@ struct ViewerConfig {
 
 impl ViewerConfig {
     fn load() -> Self {
-        let cfg = wsm_core::WsmConfig::load_or_default(&wsm_core::default_config_path())
-            .unwrap_or_default();
+        let cfg = crate::viewer::viewer_config();
         Self {
             remap: cfg.compositor.keyboard_remap,
             exempt: cfg.compositor.remap_exempt_bundles,
@@ -97,17 +96,6 @@ impl ViewerConfig {
             control_addr: cfg.daemon.control_addr,
         }
     }
-}
-
-/// Same-app popup (menu, dropdown, owned overlay dialog) in guest coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PopupWin {
-    id: u32,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    menubar_child: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,7 +111,8 @@ struct Geometry {
 
 enum UserEvent {
     Rfb(RfbEvent),
-    Geometry(Geometry, Instant),
+    Geometry(Geometry, Instant, bool),
+    MenuOwnerUnknown,
     /// Agent answered a programmatic resize with the new window rectangle.
     CropHint(Rect),
     AppGone,
@@ -158,6 +147,7 @@ enum AgentAction {
 /// State shared with background threads.
 struct Shared {
     closed: AtomicBool,
+    focused: AtomicBool,
     held_buttons: AtomicU8,
     user_resizing: AtomicBool,
     menubar_h: AtomicU32,
@@ -224,8 +214,14 @@ struct PopupPlace {
 }
 
 enum PopupKind {
-    X11 { window: Rc<Window>, surface: SoftSurface },
+    X11 { window: Rc<Window>, surface: SoftSurface, position: PhysicalPosition<i32> },
     Wl(Box<wl::WlPopup>),
+}
+
+// An X11 override-redirect window is positioned in screen coordinates. A move
+// of its parent alone changes this position, even with identical guest pixels.
+fn x11_popup_position(origin: PhysicalPosition<i32>, place: &Placed) -> PhysicalPosition<i32> {
+    PhysicalPosition::new(origin.x.saturating_add(place.x), origin.y.saturating_add(place.y))
 }
 
 /// A popup presented as its own surface (so it can extend past the app window).
@@ -280,7 +276,7 @@ struct App {
     wheel: WheelAccumulator,
     last_ptr: (u16, u16),
     last_caption_click: Option<Instant>,
-    focused: bool,
+    menu_focus: MenuFocus,
 
     // Window management
     expected_size: Option<(u32, u32)>,
@@ -396,7 +392,7 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
 
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
-        .context("could not open the Wayland/X11 display")?;
+        .context(tr!("could not open the Wayland/X11 display"))?;
     let proxy = event_loop.create_proxy();
 
     let fb = Arc::clone(&session.fb);
@@ -406,6 +402,7 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
     };
     let shared = Arc::new(Shared {
         closed: AtomicBool::new(false),
+        focused: AtomicBool::new(false),
         held_buttons: AtomicU8::new(0),
         user_resizing: AtomicBool::new(false),
         menubar_h: AtomicU32::new(25),
@@ -458,7 +455,7 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
         wheel: WheelAccumulator::default(),
         last_ptr: (0, 0),
         last_caption_click: None,
-        focused: false,
+        menu_focus: MenuFocus::default(),
         expected_size: None,
         last_user_resize: None,
         agent_tx: None,
@@ -502,16 +499,16 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
                 fb: Arc::clone(&app.fb),
                 children: Arc::clone(&app.children),
             });
-            if !is_child {
-                app.agent_tx = Some(spawn_agent_worker(Arc::clone(&shared), proxy.clone(), ag.clone(), app_name));
-            }
+            // Detached windows also need to activate their owner in macOS.
+            // Resize requests remain restricted to the primary window.
+            app.agent_tx = Some(spawn_agent_worker(Arc::clone(&shared), proxy.clone(), ag.clone(), app_name));
         }
         if !is_child && cfg.clipboard_sync {
             app.clip_tx = Some(spawn_clipboard_sync(Arc::clone(&shared), ag, Arc::clone(&app.clip_state)));
         }
     }
 
-    event_loop.run_app(&mut app).context("Linux viewer event loop failed")?;
+    event_loop.run_app(&mut app).context(tr!("Linux viewer event loop failed"))?;
     app.shutdown_inner();
     match app.fatal.take() {
         Some(e) => bail!("{e}"),
@@ -599,7 +596,7 @@ impl App {
         let instance = self.app_id.to_ascii_lowercase();
         attrs = WindowAttributesExtX11::with_name(attrs, self.app_id.clone(), instance.clone());
         attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, self.app_id.clone(), instance);
-        let window = Rc::new(el.create_window(attrs).context("creating the viewer window")?);
+        let window = Rc::new(el.create_window(attrs).context(tr!("could not create the viewer window"))?);
         let wl_presenter = self
             .wl
             .as_ref()
@@ -685,7 +682,7 @@ impl App {
         let Some(c) = self.crop else {
             return Vec::new();
         };
-        if self.is_child {
+        if !self.menu_focus.allowed {
             return Vec::new();
         }
         let fb = self.fb_size();
@@ -728,7 +725,7 @@ impl App {
     /// compositor can show them pixel-exact at the window's scale) instead of being clipped
     /// into the app window.
     fn popups_separate(&self) -> bool {
-        if !self.is_seamless || self.is_child {
+        if !self.is_seamless {
             return false;
         }
         let Some(hw) = &self.win else {
@@ -957,6 +954,7 @@ impl App {
                         self.menubar = mb;
                         self.shared.menubar_h.store(mb.2, Ordering::Relaxed);
                         if self.menubar_visible {
+                            self.popups_stale = true;
                             out.push(Rect::new(0, 0, w, 48));
                         }
                     }
@@ -990,6 +988,7 @@ impl App {
         }
         let size_changed = self.crop.map(|c| (c.w, c.h)) != Some((crop.w, crop.h));
         self.crop = Some(crop);
+        self.popups_stale = true;
         self.candidate.cancel();
         self.clean.reset(crop.w, crop.h);
         if size_changed {
@@ -1025,9 +1024,7 @@ impl App {
     /// Create, move or remove popup surfaces to match the tracked macOS popups.
     fn sync_popups(&mut self, el: &ActiveEventLoop) {
         self.popups_stale = false;
-        // X11 popup windows float above every app, so (like the Windows viewer) they are only
-        // shown while the app window is focused. Wayland sub-surfaces belong to the window.
-        let want: Vec<PopupPlace> = if self.popups_separate() && (self.is_wayland || self.focused) {
+        let want: Vec<PopupPlace> = if self.popups_separate() {
             self.popup_places()
         } else {
             Vec::new()
@@ -1058,9 +1055,19 @@ impl App {
                     (PopupKind::Wl(_), Some(ctx)) => ctx.popup_geom(p.place.x, p.place.y, p.place.w, p.place.h, scale),
                     _ => None,
                 };
-                let geom_same = match &ps.kind {
+                let geom_same = match &mut ps.kind {
                     PopupKind::Wl(w) => geom.is_none_or(|g| g == w.geom()),
-                    PopupKind::X11 { .. } => true,
+                    PopupKind::X11 { window, position, .. } => {
+                        if let Some(o) = origin {
+                            let target = x11_popup_position(o, &p.place);
+                            if *position != target {
+                                window.set_outer_position(target);
+                                *position = target;
+                            }
+                        }
+                        // A host-only move reuses the surface without another upload.
+                        true
+                    }
                 };
                 if ps.place == p.place && geom_same {
                     continue;
@@ -1068,12 +1075,7 @@ impl App {
                 ps.place = p.place;
                 ps.dirty = true;
                 match &mut ps.kind {
-                    PopupKind::X11 { window, .. } => {
-                        if let Some(o) = origin {
-                            window.set_outer_position(PhysicalPosition::new(o.x + p.place.x, o.y + p.place.y));
-                        }
-                        window.request_redraw();
-                    }
+                    PopupKind::X11 { window, .. } => window.request_redraw(),
                     PopupKind::Wl(w) => {
                         if let (Some(g), Some(ctx)) = (geom, self.wl.as_ref()) {
                             parent_commit |= w.configure(ctx, g, false);
@@ -1115,12 +1117,13 @@ impl App {
     }
 
     fn create_x11_popup(&mut self, el: &ActiveEventLoop, origin: PhysicalPosition<i32>, place: &Placed) -> Option<PopupKind> {
+        let position = x11_popup_position(origin, place);
         let attrs = Window::default_attributes()
             .with_title(self.opts.title.clone())
             .with_decorations(false)
             .with_resizable(false)
             .with_inner_size(PhysicalSize::new(place.w, place.h))
-            .with_position(PhysicalPosition::new(origin.x + place.x, origin.y + place.y))
+            .with_position(position)
             .with_transparent(self.alpha_ok)
             .with_active(false)
             .with_override_redirect(true)
@@ -1128,7 +1131,7 @@ impl App {
         let window = Rc::new(el.create_window(attrs).ok()?);
         let surface = self.soft_surface(el, &window).ok()?;
         window.request_redraw();
-        Some(PopupKind::X11 { window, surface })
+        Some(PopupKind::X11 { window, surface, position })
     }
 
     fn create_wl_popup(&self, place: &Placed, scale: f64) -> Option<PopupKind> {
@@ -1205,6 +1208,9 @@ impl App {
 
     /// Input on an X11 popup window, mapped back into main-window coordinates.
     fn popup_window_event(&mut self, idx: usize, event: WindowEvent) {
+        if !self.menu_focus.allowed && !matches!(&event, WindowEvent::MouseInput { state: ElementState::Released, .. }) {
+            return;
+        }
         let place = self.popup_surfaces[idx].place;
         let to_main = |p: PhysicalPosition<f64>| PhysicalPosition::new(p.x + place.x as f64, p.y + place.y as f64);
         match event {
@@ -1220,6 +1226,9 @@ impl App {
 
     /// Pointer input on a Wayland popup sub-surface, mapped back into main-window coordinates.
     fn on_wl_pointer(&mut self, ev: wl::PointerEv) {
+        if !self.menu_focus.allowed && !matches!(&ev, wl::PointerEv::Button { pressed: false, .. }) {
+            return;
+        }
         let sid = match &ev {
             wl::PointerEv::Motion { surface, .. }
             | wl::PointerEv::Leave { surface }
@@ -1698,16 +1707,26 @@ impl App {
         }
     }
 
+    fn reset_menus(&mut self) {
+        self.menubar_visible = false;
+        self.menubar_click_at = None;
+        self.menubar_hide_at = None;
+        self.menubar_dwell_since = None;
+        self.shared.menubar_active.store(false, Ordering::Relaxed);
+        self.popups_stale = true;
+        self.mark_full();
+    }
+
     /// Menu bar strip hover logic. Returns the next deadline to wake up for, if any.
     fn update_menubar(&mut self) -> Option<Instant> {
-        if !self.is_seamless || self.is_child || self.crop.is_none() {
+        if !self.is_seamless || !self.menu_focus.allowed || self.crop.is_none() {
             return None;
         }
         let now = Instant::now();
         let (mb_x0, mb_x1, mb_h) = self.menubar;
         let bar_w = mb_x1.saturating_sub(mb_x0).max(120) as f64;
         let bar_h = mb_h.clamp(18, 44) as f64;
-        let at_top = self.focused && self.cursor.map(|p| p.y < 3.0).unwrap_or(false);
+        let at_top = self.cursor.map(|p| p.y < 3.0).unwrap_or(false);
         let over_bar = self.menubar_visible
             && self.cursor.map(|p| p.x < bar_w && p.y < bar_h).unwrap_or(false);
         let over_menu = self.menubar_visible
@@ -1737,7 +1756,7 @@ impl App {
             self.menubar_dwell_since = None;
         }
         if self.menubar_visible {
-            if at_top || over_bar || over_menu || (has_dropdown && self.focused) || recent_click {
+            if at_top || over_bar || over_menu || has_dropdown || recent_click {
                 self.menubar_hide_at = Some(now + MENUBAR_GRACE);
             }
             match self.menubar_hide_at {
@@ -1862,7 +1881,18 @@ impl ApplicationHandler<UserEvent> for App {
                 self.clean.valid = false;
                 self.mark_full();
             }
-            UserEvent::Geometry(g, poll_started) => {
+            UserEvent::MenuOwnerUnknown => {
+                if self.menu_focus.allowed {
+                    self.menu_focus.observe(Instant::now(), false);
+                    self.reset_menus();
+                }
+            }
+            UserEvent::Geometry(g, poll_started, owns_menu) => {
+                let allowed = self.menu_focus.allowed;
+                self.menu_focus.observe(poll_started, owns_menu);
+                if allowed != self.menu_focus.allowed {
+                    self.reset_menus();
+                }
                 let changed = self.geometry.as_ref() != Some(&g);
                 if self.geometry.as_ref().is_some_and(|prev| prev.id != g.id) {
                     self.clean.valid = false;
@@ -1941,14 +1971,18 @@ impl ApplicationHandler<UserEvent> for App {
                 self.mark_full();
             }
             WindowEvent::Focused(f) => {
-                self.focused = f;
-                self.popups_stale = true;
+                self.shared.focused.store(f, Ordering::Relaxed);
+                self.menu_focus.set_focus(f);
                 if f {
                     if let Some(tx) = &self.agent_tx {
                         let _ = tx.send(AgentAction::Focus);
                     }
                 } else {
                     self.flush_held_inputs();
+                }
+                // Clipped in-window menus also follow keyboard focus.
+                if self.is_seamless {
+                    self.reset_menus();
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
@@ -2146,8 +2180,7 @@ fn spawn_heartbeat(shared: Arc<Shared>, control_addr: String) {
         let addr: Option<SocketAddr> = control_addr
             .to_socket_addrs()
             .ok()
-            .and_then(|mut a| a.next())
-            .or_else(|| "127.0.0.1:47900".parse().ok());
+            .and_then(|mut a| a.next());
         let send = || {
             if let Some(a) = addr
                 && let Ok(mut s) = TcpStream::connect_timeout(&a, Duration::from_millis(400)) {
@@ -2233,7 +2266,7 @@ fn spawn_agent_worker(
             while let Ok(more) = rx.try_recv() {
                 handle(more);
             }
-            if focus {
+            if focus && shared.focused.load(Ordering::Relaxed) {
                 let _ = agent.focus_app(&app);
             }
             if let Some((w, h)) = resize
@@ -2390,9 +2423,11 @@ fn spawn_tracker(ctx: TrackerCtx) {
                 || Instant::now() < menu_recent_until;
             std::thread::sleep(Duration::from_millis(if fast { 60 } else { 180 }));
             let poll_started = Instant::now();
-            let Ok(all) = agent.list_all_windows() else {
+            let Ok(stack) = agent.window_stack() else {
+                let _ = proxy.send_event(UserEvent::MenuOwnerUnknown);
                 continue;
             };
+            let all = &stack.windows;
             let normal: Vec<&GuestWindowInfo> = all.iter().filter(|w| w.layer == 0).collect();
             let my_pos = match current_wid {
                 Some(wid) => normal.iter().position(|w| w.id == wid).or_else(|| {
@@ -2401,6 +2436,7 @@ fn spawn_tracker(ctx: TrackerCtx) {
                 None => select_primary_window_index(&normal, &app_lower),
             };
             let Some(my_idx) = my_pos else {
+                let _ = proxy.send_event(UserEvent::MenuOwnerUnknown);
                 missing += 1;
                 if missing >= if is_child { 2 } else { 3 } {
                     let _ = proxy.send_event(UserEvent::AppGone);
@@ -2440,30 +2476,11 @@ fn spawn_tracker(ctx: TrackerCtx) {
                 }
             }
 
-            // Menus / dropdowns (layer >= 20) and oversized attached dialogs.
-            let mut popups = Vec::new();
-            if !is_child {
-                let mb_h = shared.menubar_h.load(Ordering::Relaxed) as i32;
-                let menu_open = shared.menubar_active.load(Ordering::Relaxed);
-                let mut any_mb = false;
-                for (w_idx, w) in all.iter().enumerate() {
-                    if w.id == win.id || !w.owner.eq_ignore_ascii_case(&win.owner) {
-                        continue;
-                    }
-                    if w.layer >= 20 && w.w >= 40 && w.h >= 20 {
-                        let is_mb = w.y <= mb_h + 16 || any_mb || menu_open;
-                        any_mb |= is_mb;
-                        popups.push(PopupWin { id: w.id, x: w.x, y: w.y, w: w.w, h: w.h, menubar_child: is_mb });
-                    } else if w.layer < 20 && w.w >= 80 && w.h >= 60 {
-                        let above = all.iter().position(|p| p.id == win.id).map(|p| w_idx < p).unwrap_or(true);
-                        if classify_same_app_child(w, win, above) == ChildWindowRole::OwnedOverlayModal {
-                            popups.push(PopupWin { id: w.id, x: w.x, y: w.y, w: w.w, h: w.h, menubar_child: false });
-                        }
-                    }
-                }
-                if !popups.is_empty() {
-                    menu_recent_until = Instant::now() + Duration::from_secs(3);
-                }
+            let mb_h = shared.menubar_h.load(Ordering::Relaxed) as i32;
+            let menu_open = shared.menubar_active.load(Ordering::Relaxed);
+            let popups = app_popups(all, win, is_child, mb_h, menu_open);
+            if !popups.is_empty() {
+                menu_recent_until = Instant::now() + Duration::from_secs(3);
             }
 
             // Accidental macOS native fullscreen (Ctrl+Cmd+F): leave it again.
@@ -2492,7 +2509,7 @@ fn spawn_tracker(ctx: TrackerCtx) {
                 popups,
             };
             last_geom = Some(geom.clone());
-            let _ = proxy.send_event(UserEvent::Geometry(geom, poll_started));
+            let _ = proxy.send_event(UserEvent::Geometry(geom, poll_started, stack.owns_menu(win)));
 
             if is_child {
                 continue;
@@ -2514,11 +2531,10 @@ fn spawn_tracker(ctx: TrackerCtx) {
                 if spawned.insert(child.id) {
                     new_child = true;
                     if let Ok(exe) = std::env::current_exe() {
-                        let mut cmd = std::process::Command::new(exe);
-                        cmd.args(["run", &app_name, "--window-id", &child.id.to_string()]);
-                        if windows_frame {
-                            cmd.arg("--win-frame");
-                        }
+                        let mut cmd = crate::viewer::detached_command(
+                            &exe, crate::CONFIG_PATH.get().map(|p| p.as_path()),
+                            &app_name, child.id, windows_frame,
+                        );
                         if let Ok(p) = cmd.spawn() {
                             children.lock().unwrap_or_else(|e| e.into_inner()).push(p);
                         }
@@ -2594,6 +2610,15 @@ fn hid_tile(w: &RfbWriter, moves: &[wsm_integration::agent::HidTileMove], fw: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x11_popup_tracks_parent_across_monitors_without_guest_damage() {
+        let p = Placed::new((-15, 35), (120, 100, 200, 80), (1920, 1080)).unwrap();
+        let pos = PhysicalPosition::new;
+        assert_eq!(x11_popup_position(pos(100, 120), &p), pos(85, 155));
+        assert_eq!(x11_popup_position(pos(-1024, 40), &p), pos(-1039, 75));
+        assert_eq!(p.to_guest(-15, 35), (120, 100));
+    }
 
     #[test]
     fn crop_is_clamped_inside_the_framebuffer() {

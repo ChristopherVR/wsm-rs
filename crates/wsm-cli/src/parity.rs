@@ -240,10 +240,13 @@ pub fn cmd_sim_tune(config: &WsmConfig) -> Result<()> {
         bail!("{}", tr!("orchard-agent is not reachable at {}.", config.daemon.guest_agent_addr));
     }
 
+    tune_simulators(&agent)
+}
+
+pub fn tune_simulators(agent: &AgentClient) -> Result<()> {
     let script = r#"#!/bin/zsh
 devices=~/Library/Developer/CoreSimulator/Devices
 defaults write com.apple.iphonesimulator ShowChrome -bool false
-count=0
 xcrun simctl list devices booted 2>/dev/null | sed -nE 's/.*\(([0-9A-F-]{36})\) \(Booted\).*/\1/p' | while read -r udid; do
     run() { xcrun simctl spawn "$udid" "$@" >/dev/null 2>&1; }
     run defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
@@ -258,17 +261,17 @@ xcrun simctl list devices booted 2>/dev/null | sed -nE 's/.*\(([0-9A-F-]{36})\) 
     # Same marker orchard-agent uses, so it does not tune this device again.
     touch "$devices/$udid/data/Library/Preferences/.orchard-tuned" 2>/dev/null
     echo "TUNED $udid"
-    count=$((count + 1))
 done
-echo "Simulator chrome disabled; tuned $count booted device(s)."
 "#;
-    let b64 = b64_encode(script.as_bytes());
-    let run_cmd = format!(
-        "printf '%s' '{b64}' | base64 -D > /tmp/orchard-sim-tune.zsh && zsh /tmp/orchard-sim-tune.zsh; rc=$?; rm -f /tmp/orchard-sim-tune.zsh; exit $rc"
-    );
-    let (code, stdout, stderr) = exec_agent_long(&agent, &run_cmd, Duration::from_secs(60))?;
-    if !stdout.is_empty() {
-        print!("{stdout}");
+    let (code, stdout, stderr) = exec_agent_long(agent, script, Duration::from_secs(60))?;
+    let mut count = 0;
+    for line in stdout.lines() {
+        if let Some(udid) = line.strip_prefix("TUNED ") {
+            println!("{}", tr!("Simulator settings updated for {}", udid));
+            count += 1;
+        } else {
+            println!("{line}");
+        }
     }
     if !stderr.is_empty() {
         eprint!("{stderr}");
@@ -276,6 +279,7 @@ echo "Simulator chrome disabled; tuned $count booted device(s)."
     if code != 0 {
         bail!("{}", tr!("simulator tuning exited with code {}", code));
     }
+    println!("{}", tr!("Simulator device frame hidden. Booted devices tuned: {}.", count));
     Ok(())
 }
 

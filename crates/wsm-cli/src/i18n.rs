@@ -1,8 +1,9 @@
 //! Localize Orchard UI text before interpolating values. Commands, child output and
 //! structured protocols never pass through the translation catalog.
 use std::collections::HashMap;
-use std::fmt::{Display, Write};
+use std::fmt::Display;
 use std::sync::LazyLock;
+use wsm_core::locale::render;
 
 type Catalog = HashMap<String, String>;
 
@@ -31,19 +32,6 @@ fn catalog(language: &str) -> Catalog {
 pub(crate) fn translate(english: &str) -> &str {
     static CURRENT: LazyLock<Catalog> = LazyLock::new(|| catalog(language()));
     CURRENT.get(english).map(String::as_str).unwrap_or(english)
-}
-
-/// Only the literal "{}" is special. A path containing braces or any user-supplied
-/// text is written exactly once and cannot consume another argument.
-fn render(template: &str, values: &[&dyn Display]) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut parts = template.split("{}");
-    out.push_str(parts.next().unwrap_or_default());
-    for value in values {
-        let _ = write!(out, "{value}");
-        out.push_str(parts.next().unwrap_or_default());
-    }
-    out
 }
 
 pub(crate) const fn parameter_count(text: &str) -> usize {
@@ -97,6 +85,33 @@ mod tests {
         }
     }
 
+    fn check_literals(key: &str, text: &str, lang: &str) {
+        for literal in key.split('`').skip(1).step_by(2) {
+            assert!(text.contains(literal), "{lang}: {literal} missing from {text}");
+        }
+        let tokens = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_');
+        for word in key.split(tokens) {
+            if word.starts_with("WSM_") || word.starts_with("ORCHARD_")
+                || word.strip_prefix("--").is_some_and(|s| s.starts_with(|c: char| c.is_ascii_alphabetic()))
+            {
+                assert!(text.split(tokens).any(|part| part == word), "{lang}: {word} missing from {text}");
+            }
+        }
+        // A command can itself contain a version (e.g. wsm macos27). A single
+        // occurrence there should not hide a changed macOS version in the prose.
+        let non_digit = |c: char| !c.is_ascii_digit();
+        for suffix in key.split("macOS ").skip(1) {
+            let version = suffix.split(non_digit).next().unwrap_or_default();
+            if !version.is_empty() {
+                let count = |s: &str| s.split(non_digit).filter(|v| *v == version).count();
+                assert!(count(text) >= count(key), "{lang}: macOS {version} missing from {text}");
+            }
+        }
+        if key.contains("Type yes") || key.contains("Type \"yes\"") {
+            assert!(text.split(tokens).any(|part| part == "yes"), "{lang}: {text}");
+        }
+    }
+
     #[test]
     fn all_catalogs_cover_the_cli_and_preserve_parameters() {
         let reference = catalog("de");
@@ -106,20 +121,15 @@ mod tests {
             assert!(!messages.is_empty());
             assert_eq!(messages.len(), reference.len(), "{lang}");
             check_command(&cmd, lang, &messages);
+            for &key in crate::setup_text::MESSAGES {
+                assert!(messages.contains_key(key), "{lang} missing setup text for {key:?}");
+            }
             for (key, text) in &messages {
                 assert!(reference.contains_key(key), "{lang}: {key}");
                 assert!(!text.trim().is_empty(), "{lang}: {key}");
                 assert_eq!(key.matches("{}").count(), text.matches("{}").count(), "{lang}: {key}");
-                for literal in key.split('`').skip(1).step_by(2) {
-                    assert!(text.contains(literal), "{lang}: {literal} missing from {text}");
-                }
-                for suffix in key.split("--").skip(1) {
-                    let name = suffix.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                        .next().unwrap_or_default();
-                    if name.starts_with(|c: char| c.is_ascii_alphabetic()) {
-                        assert!(text.contains(&format!("--{name}")), "{lang}: --{name} missing from {text}");
-                    }
-                }
+                assert_eq!(key.matches('\n').count(), text.matches('\n').count(), "{lang}: {key}");
+                check_literals(key, text, lang);
             }
         }
     }

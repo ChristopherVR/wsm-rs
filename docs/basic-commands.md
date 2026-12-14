@@ -55,7 +55,9 @@ By default the program starts in the macOS path of your current host folder (for
 wsm exec [--user <USER>] [--cwd <DIR>] [--timeout <SECONDS>] <COMMAND> [ARGS]...
 ```
 
-The explicit form of `wsm <program>`. `--cwd` translates host paths like `--cd` does. `--timeout` kills the command after this many seconds (default 7200). Unlike the short form, `wsm exec` does not change into your current folder unless you pass `--cwd`. A single quoted argument runs through zsh, so pipes work: `wsm exec "ls | wc -l"`.
+Place Orchard options before the program name. For example, `wsm exec --timeout 30 git --help` gives Git 30 seconds to show its help. Every flag after the program name goes to the program. The default timeout is 7200 seconds.
+
+Use `--user` or `-u` to select the macOS user. Use `--cwd` or `--cd` to set the working folder. Orchard translates host paths. The short form `wsm <program>` starts in your current host folder when it is shared. With `wsm exec`, you need to request that folder explicitly. A single quoted command can use zsh pipes, as in `wsm exec "ls | wc -l"`.
 
 ### `wsm shell`
 

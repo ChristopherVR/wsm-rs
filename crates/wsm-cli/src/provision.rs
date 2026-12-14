@@ -167,7 +167,7 @@ impl<G: GuestIo> Provisioner<G> {
             self.last_print = now;
             self.last_printed_percent = self.state.percent;
             if self.opts.verbose {
-                println!("{}", self.state.progress_line(self.unix_now()));
+                println!("{}", crate::setup_text::progress(&self.state, self.unix_now()));
             }
         }
     }
@@ -198,11 +198,12 @@ impl<G: GuestIo> Provisioner<G> {
         let now = self.unix_now();
         self.state.fail(why, screen.clone(), now);
         self.save();
-        let mut msg = format!("{} failed: {why}", self.state.stage.title());
+        let stage = wsm_core::locale::messages().stage(self.state.stage);
+        let mut msg = tr!("{} failed: {}", stage, crate::setup_text::display(why));
         if let Some(p) = screen {
-            msg.push_str(&format!("\nThe last screen is saved as {}.", p.display()));
+            msg.push_str(&tr!("\nThe last screen is saved as {}.", p.display()));
         }
-        msg.push_str(&format!(
+        msg.push_str(&tr!(
             "\nLog: {}\nRun `wsm install-os` again to continue from this step, or `wsm install-os --manual` to finish by hand.",
             setup_state::provision_log_path(&self.opts.data_dir).display()
         ));
@@ -536,7 +537,7 @@ impl<G: GuestIo> Provisioner<G> {
         self.save();
         if self.opts.verbose {
             println!(
-                "{}", tr!("\n{}.\nOrchard opened Apple's installer in a window. In it: Continue, Agree, choose \"Macintosh HD\" (already prepared), Continue.\nOrchard takes over again when macOS has installed.\n", why));
+                "{}", tr!("\n{}.\nOrchard opened Apple's installer in a window. In it: Continue, Agree, choose \"Macintosh HD\" (already prepared), Continue.\nOrchard takes over again when macOS has installed.\n", crate::setup_text::display(why)));
         }
         self.io.show_screen();
         Ok(())
@@ -1396,10 +1397,11 @@ mod tests {
         let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
         p.on_stick = true;
         let err = p.stage_prepare_disk().unwrap_err().to_string();
-        assert!(err.contains("could not be prepared"), "{err}");
+        assert!(err.contains(&crate::setup_text::display("the disk could not be prepared (Red)")), "{err}");
         assert!(err.contains("wsm install-os --manual"));
         let saved = setup_state::load(&dir).unwrap().unwrap();
         assert_eq!(saved.stage, SetupStage::PreparingDisk);
+        assert_eq!(saved.error.as_deref(), Some("the disk could not be prepared (Red)"));
         let png = saved.error_screen.unwrap();
         assert!(std::fs::read(png).unwrap().starts_with(b"\x89PNG"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1499,7 +1501,7 @@ mod tests {
         let account = load_or_create_account(&dir).unwrap();
         let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
         let err = p.stage_first_boot_setup(&account).unwrap_err().to_string();
-        assert!(err.contains("first-boot setup script failed"), "{err}");
+        assert!(err.contains(&crate::setup_text::display("the first-boot setup script failed (Red)")), "{err}");
         drop(p);
         assert!(!fake.running);
         assert!(!setup_state::setup_stick_path(&dir).exists());

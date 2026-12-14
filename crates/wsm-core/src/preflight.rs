@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::locale::{FormatMessage, render};
 use crate::capabilities::{HostCapabilities, HostOs, HypervisorKind};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -52,15 +53,19 @@ pub fn disk_bytes_needed(disk_gb: u32, existing_image_bytes: u64) -> u64 {
 
 /// Free space check for one drive. `needed` is what the install will write there.
 pub fn check_disk_space(volume: &str, available: u64, needed: u64) -> PreflightCheck {
-    let detail = format!("{volume}: {} free, macOS needs {}", gib(available), gib(needed));
+    check_disk_space_with(volume, available, needed, render)
+}
+
+fn check_disk_space_with(volume: &str, available: u64, needed: u64, msg: FormatMessage) -> PreflightCheck {
+    let detail = msg("{}: {} free, macOS needs {}", &[&volume, &gib(available), &gib(needed)]);
     if available < needed {
         PreflightCheck::new(
             "Disk space",
             CheckStatus::Fail,
             detail,
-            Some(format!(
-                "Free at least {} on {volume}, or put the disk on a larger drive with `wsm setup --disk-image <path>` (or a smaller `--disk-gb`, 64 minimum).",
-                gib(needed - available)
+            Some(msg(
+                "Free at least {} on {}, or put the disk on a larger drive with `wsm setup --disk-image <path>` (or a smaller `--disk-gb`, 64 minimum).",
+                &[&gib(needed - available), &volume],
             )),
         )
     } else if available - needed < HEADROOM_BYTES {
@@ -68,9 +73,9 @@ pub fn check_disk_space(volume: &str, available: u64, needed: u64) -> PreflightC
             "Disk space",
             CheckStatus::Warn,
             detail,
-            Some(format!(
-                "Only {} would be left on {volume} once the macOS disk is full; Windows/Linux and app installs inside macOS need room too.",
-                gib(available - needed)
+            Some(msg(
+                "Only {} would be left on {} once the macOS disk is full; Windows/Linux and app installs inside macOS need room too.",
+                &[&gib(available - needed), &volume],
             )),
         )
     } else {
@@ -86,9 +91,20 @@ pub fn check_memory(
     available_mb: u64,
     commit_available_mb: u64,
 ) -> PreflightCheck {
+    check_memory_with(guest_mb, total_mb, available_mb, commit_available_mb, render)
+}
+
+fn check_memory_with(
+    guest_mb: u64,
+    total_mb: u64,
+    available_mb: u64,
+    commit_available_mb: u64,
+    msg: FormatMessage,
+) -> PreflightCheck {
     let need = guest_mb + QEMU_OVERHEAD_MB;
-    let detail = format!(
-        "macOS gets {guest_mb} MiB; host has {total_mb} MiB, {available_mb} MiB free, {commit_available_mb} MiB committable"
+    let detail = msg(
+        "macOS gets {} MiB; host has {} MiB, {} MiB free, {} MiB committable",
+        &[&guest_mb, &total_mb, &available_mb, &commit_available_mb],
     );
     // The host must keep at least 2 GiB for itself.
     if total_mb < need + 2048 {
@@ -96,8 +112,9 @@ pub fn check_memory(
             "Memory",
             CheckStatus::Fail,
             detail,
-            Some(format!(
-                "This host has too little RAM for {guest_mb} MiB of macOS. Lower it with `wsm resources --memory <MiB>` (4096 minimum) or set [vm] memory_mb."
+            Some(msg(
+                "This host has too little RAM for {} MiB of macOS. Lower it with `wsm resources --memory <MiB>` (4096 minimum) or set [vm] memory_mb.",
+                &[&guest_mb],
             )),
         );
     }
@@ -106,8 +123,9 @@ pub fn check_memory(
             "Memory",
             CheckStatus::Fail,
             detail,
-            Some(format!(
-                "QEMU could not reserve {need} MiB right now. Close programs, enlarge the page file (Windows) or swap (Linux), or lower [vm] memory_mb."
+            Some(msg(
+                "QEMU could not reserve {} MiB right now. Close programs, enlarge the page file (Windows) or swap (Linux), or lower [vm] memory_mb.",
+                &[&need],
             )),
         );
     }
@@ -116,7 +134,7 @@ pub fn check_memory(
             "Memory",
             CheckStatus::Warn,
             detail,
-            Some("Less RAM is free than macOS will use, so the host will page. Close programs for a faster install.".into()),
+            Some(msg("Less RAM is free than macOS will use, so the host will page. Close programs for a faster install.", &[])),
         );
     }
     PreflightCheck::new("Memory", CheckStatus::Ok, detail, None)
@@ -135,19 +153,23 @@ pub struct HypervisorFacts {
 }
 
 pub fn check_hypervisor(f: &HypervisorFacts) -> PreflightCheck {
+    check_hypervisor_with(f, render)
+}
+
+fn check_hypervisor_with(f: &HypervisorFacts, msg: FormatMessage) -> PreflightCheck {
     let name = "Hypervisor";
     match (f.os, f.kind, f.available) {
         (HostOs::Linux, _, false) => PreflightCheck::new(
             name,
             CheckStatus::Fail,
-            "/dev/kvm is missing".into(),
-            Some("Turn on Intel VT-x or AMD-V (SVM) in the BIOS/UEFI and load KVM (`sudo modprobe kvm_intel` or `kvm_amd`). In a VM, enable nested virtualization.".into()),
+            msg("/dev/kvm is missing", &[]),
+            Some(msg("Turn on Intel VT-x or AMD-V (SVM) in the BIOS/UEFI and load KVM (`sudo modprobe kvm_intel` or `kvm_amd`). In a VM, enable nested virtualization.", &[])),
         ),
         (HostOs::Linux, _, true) if f.kvm_permission_denied => PreflightCheck::new(
             name,
             CheckStatus::Fail,
-            "/dev/kvm exists but this user cannot open it".into(),
-            Some("Add yourself to the kvm group (`sudo usermod -aG kvm $USER`), then sign out and in again.".into()),
+            msg("/dev/kvm exists but this user cannot open it", &[]),
+            Some(msg("Add yourself to the kvm group (`sudo usermod -aG kvm $USER`), then sign out and in again.", &[])),
         ),
         (HostOs::Linux, _, true) => {
             PreflightCheck::new(name, CheckStatus::Ok, "KVM (/dev/kvm)".into(), None)
@@ -155,33 +177,33 @@ pub fn check_hypervisor(f: &HypervisorFacts) -> PreflightCheck {
         (HostOs::Windows, HypervisorKind::WslKvm, true) => PreflightCheck::new(
             name,
             CheckStatus::Ok,
-            "WSL2 with nested KVM (/dev/kvm)".into(),
+            msg("WSL2 with nested KVM (/dev/kvm)", &[]),
             None,
         ),
         (HostOs::Windows, HypervisorKind::Whpx, true) if f.reims_installed => PreflightCheck::new(
             name,
             CheckStatus::Ok,
-            "Windows Hypervisor Platform with reims-vgpu".into(),
+            msg("Windows Hypervisor Platform with reims-vgpu", &[]),
             None,
         ),
         (HostOs::Windows, HypervisorKind::Whpx, true) => PreflightCheck::new(
             name,
             CheckStatus::Warn,
-            "Windows Hypervisor Platform is on, but stock QEMU cannot boot macOS on WHPX".into(),
-            Some("Install reims-vgpu, or enable WSL2 with nested virtualization (`wsl --install`, then `nestedVirtualization=true` in %UserProfile%\\.wslconfig) so Orchard runs QEMU with KVM inside WSL2.".into()),
+            msg("Windows Hypervisor Platform is on, but stock QEMU cannot boot macOS on WHPX", &[]),
+            Some(msg("Install reims-vgpu, or enable WSL2 with nested virtualization (`wsl --install`, then `nestedVirtualization=true` in %UserProfile%\\.wslconfig) so Orchard runs QEMU with KVM inside WSL2.", &[])),
         ),
         (HostOs::Windows, _, _) => PreflightCheck::new(
             name,
             CheckStatus::Fail,
-            "neither Windows Hypervisor Platform nor WSL2 KVM is available".into(),
-            Some("Turn on Intel VT-x or AMD-V (SVM) in the BIOS/UEFI; enable the feature (`dism /online /enable-feature /featurename:HypervisorPlatform /all`, then restart); and make sure the hypervisor starts (`bcdedit /set hypervisorlaunchtype auto`). Or install WSL2 with nested virtualization.".into()),
+            msg("neither Windows Hypervisor Platform nor WSL2 KVM is available", &[]),
+            Some(msg("Turn on Intel VT-x or AMD-V (SVM) in the BIOS/UEFI; enable the feature (`dism /online /enable-feature /featurename:HypervisorPlatform /all`, then restart); and make sure the hypervisor starts (`bcdedit /set hypervisorlaunchtype auto`). Or install WSL2 with nested virtualization.", &[])),
         ),
         (_, _, true) => PreflightCheck::new(name, CheckStatus::Ok, format!("{:?}", f.kind), None),
         (_, _, false) => PreflightCheck::new(
             name,
             CheckStatus::Fail,
-            "no hardware hypervisor found".into(),
-            Some("Orchard needs WHPX/WSL2 KVM on Windows or KVM on Linux.".into()),
+            msg("no hardware hypervisor found", &[]),
+            Some(msg("Orchard needs WHPX/WSL2 KVM on Windows or KVM on Linux.", &[])),
         ),
     }
 }
@@ -263,6 +285,19 @@ pub fn install_preflight(
     recovery_dir: &Path,
     recovery_cached: bool,
 ) -> Vec<PreflightCheck> {
+    install_preflight_with(caps, guest_memory_mb, disk_image, disk_gb, recovery_dir, recovery_cached, render)
+}
+
+/// Format user-facing checks in the CLI language without changing the checks themselves.
+pub fn install_preflight_with(
+    caps: &HostCapabilities,
+    guest_memory_mb: u64,
+    disk_image: &Path,
+    disk_gb: u32,
+    recovery_dir: &Path,
+    recovery_cached: bool,
+    msg: FormatMessage,
+) -> Vec<PreflightCheck> {
     let mut checks = Vec::new();
 
     let existing = std::fs::metadata(disk_image).map(|m| m.len()).unwrap_or(0);
@@ -270,38 +305,55 @@ pub fn install_preflight(
     let recovery_need = if recovery_cached { 0 } else { RECOVERY_BYTES };
     match (volume_for(disk_image), volume_for(recovery_dir)) {
         (Some((dv, davail)), Some((rv, ravail))) if dv != rv => {
-            checks.push(check_disk_space(&dv, davail, disk_need));
+            checks.push(check_disk_space_with(&dv, davail, disk_need, msg));
             if recovery_need > 0 {
-                checks.push(check_disk_space(&rv, ravail, recovery_need));
+                checks.push(check_disk_space_with(&rv, ravail, recovery_need, msg));
             }
         }
         (Some((dv, davail)), _) => {
-            checks.push(check_disk_space(&dv, davail, disk_need + recovery_need));
+            checks.push(check_disk_space_with(&dv, davail, disk_need + recovery_need, msg));
         }
         (None, _) => checks.push(PreflightCheck::new(
             "Disk space",
             CheckStatus::Warn,
-            format!("could not tell which drive holds {}", disk_image.display()),
-            Some(format!("Make sure about {disk_gb} GiB are free there.")),
+            msg("could not tell which drive holds {}", &[&disk_image.display()]),
+            Some(msg("Make sure about {} GiB are free there.", &[&disk_gb])),
         )),
     }
 
     let (avail, commit) = memory_now();
-    checks.push(check_memory(guest_memory_mb, caps.total_memory_mb, avail, commit));
+    checks.push(check_memory_with(guest_memory_mb, caps.total_memory_mb, avail, commit, msg));
 
-    checks.push(check_hypervisor(&HypervisorFacts {
+    checks.push(check_hypervisor_with(&HypervisorFacts {
         os: caps.os,
         kind: caps.hypervisor,
         available: caps.hypervisor_available,
         reims_installed: caps.reims_rom_path.is_some(),
         kvm_permission_denied: kvm_permission_denied(),
-    }));
+    }, msg));
     checks
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translated_checks_preserve_limits_and_literal_paths() {
+        fn localize(key: &str, values: &[&dyn std::fmt::Display]) -> String {
+            format!("local/{}", render(key, values))
+        }
+        let volume = "/media/{}";
+        let disk = check_disk_space_with(volume, 5 * GIB, 10 * GIB, localize);
+        assert_eq!(disk.status, CheckStatus::Fail);
+        assert_eq!(disk.detail, "local//media/{}: 5.0 GiB free, macOS needs 10.0 GiB");
+        assert!(disk.fix.unwrap().starts_with("local/Free at least 5.0 GiB on /media/{}"));
+
+        let memory = check_memory_with(8192, 16384, 5000, 7000, localize);
+        assert_eq!(memory.status, CheckStatus::Fail);
+        assert!(memory.fix.unwrap().starts_with("local/QEMU could not reserve 8704 MiB"));
+        assert_eq!(memory.detail, format!("local/{}", check_memory(8192, 16384, 5000, 7000).detail));
+    }
 
     #[test]
     fn disk_space_thresholds() {

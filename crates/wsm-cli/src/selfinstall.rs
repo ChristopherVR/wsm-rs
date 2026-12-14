@@ -51,7 +51,7 @@ pub fn install(dir: Option<PathBuf>, no_qemu: bool) -> Result<()> {
     let exe = std::env::current_exe().context(crate::i18n::translate("cannot find the running wsm executable"))?;
     let src_dir = exe.parent().context(crate::i18n::translate("wsm has no parent folder"))?.to_path_buf();
     println!("{}", tr!("Installing Orchard (wsm {}) to {}", env!("CARGO_PKG_VERSION"), dir.display()));
-    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    std::fs::create_dir_all(&dir).with_context(|| tr!("cannot create {}", dir.display()))?;
 
     if same_dir(&src_dir, &dir) {
         println!("{}", tr!("  wsm is already in {}", dir.display()));
@@ -97,12 +97,12 @@ fn copy_replacing(from: &Path, to: &Path) -> Result<()> {
         let _ = std::fs::remove_file(&old);
         if std::fs::rename(to, &old).is_err() {
             std::fs::remove_file(to).with_context(|| {
-                format!("cannot replace {} (is wsm or wsmd running? Run `wsm --shutdown` first)", to.display())
+                tr!("cannot replace {} (is wsm or wsmd running? Run `wsm --shutdown` first)", to.display())
             })?;
         }
     }
     std::fs::copy(from, to)
-        .with_context(|| format!("cannot copy {} to {}", from.display(), to.display()))?;
+        .with_context(|| tr!("cannot copy {} to {}", from.display(), to.display()))?;
     Ok(())
 }
 

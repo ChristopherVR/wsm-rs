@@ -47,7 +47,7 @@ pub async fn cmd_wsl(config: WsmConfig, cfg_path: &Path, action: WslCommands) ->
             }
             println!("{}", tr!("  Folder: {}", s.install_dir.display()));
             println!(
-                "{}", tr!("  QEMU runs in: {}", wsl::distro().map_or("the default WSL distribution".to_string(), |d| format!("the {d} distribution"))));
+                "{}", tr!("  QEMU runs in: {}", wsl::distro().map_or_else(|| tr!("the default WSL distribution").to_string(), |d| tr!("the {} distribution", d))));
             let disk = &config.vm.disk_image;
             println!(
                 "{}", tr!("  This instance's disk: {}{}", disk.display(), if wsl::is_in_distro(disk) { "" } else { tr!(" (on the Windows drive; `wsm wsl move-disk` moves it)") }));
@@ -60,7 +60,7 @@ pub async fn cmd_wsl(config: WsmConfig, cfg_path: &Path, action: WslCommands) ->
                     "{}", tr!("this deletes the {} distribution and every macOS disk inside it; run `wsm wsl uninstall --yes` to confirm", DISTRO));
             }
             crate::wsl::cmd_shutdown().await?;
-            wsl_distro::uninstall()?;
+            wsl_distro::uninstall_with(crate::i18n::format_message)?;
             println!("{}", tr!("Removed the {} WSL distribution. QEMU runs in the default WSL distribution again.", DISTRO));
             Ok(())
         }
@@ -79,7 +79,7 @@ pub async fn ensure_distro(verbose: bool) -> Result<bool> {
         }
         return Ok(true);
     }
-    wsl_distro::install(|line| println!("      {line}")).await?;
+    wsl_distro::install_with(|line| println!("      {line}"), crate::i18n::format_message).await?;
     // Daemons started before decided on the default distribution; idle ones exit now and start
     // again with the new one on the next command.
     restart_idle_daemons().await;
@@ -157,7 +157,7 @@ async fn move_disk(mut config: WsmConfig, cfg_path: &Path, delete_original: bool
     let started = std::time::Instant::now();
     let rel = store_rel(&config, &name);
     let src = disk.clone();
-    let new_disk = tokio::task::spawn_blocking(move || wsl_distro::copy_into_store(&src, &rel)).await??;
+    let new_disk = tokio::task::spawn_blocking(move || wsl_distro::copy_into_store_with(&src, &rel, crate::i18n::format_message)).await??;
     let new_size = std::fs::metadata(&new_disk).map(|m| m.len()).unwrap_or(0);
     if new_size != size {
         bail!("{}", tr!("the copy has {} bytes, the original {}; the original is unchanged", new_size, size));
@@ -167,13 +167,13 @@ async fn move_disk(mut config: WsmConfig, cfg_path: &Path, delete_original: bool
     if let Some(media) = config.vm.install_media.clone().filter(|m| m.is_file() && !wsl::is_in_distro(m)) {
         let name = media.file_name().and_then(|n| n.to_str()).unwrap_or("BaseSystem.img").to_string();
         let rel = store_rel(&config, &name);
-        config.vm.install_media = Some(tokio::task::spawn_blocking(move || wsl_distro::copy_into_store(&media, &rel)).await??);
+        config.vm.install_media = Some(tokio::task::spawn_blocking(move || wsl_distro::copy_into_store_with(&media, &rel, crate::i18n::format_message)).await??);
     }
     config.save(cfg_path)?;
     // wsmd re-reads the config when it starts.
     let _ = wsm_daemon::send_daemon_request(&config.daemon.control_addr, &wsm_daemon::DaemonRequest::Shutdown).await;
     if delete_original {
-        std::fs::remove_file(&disk).with_context(|| format!("could not delete {}", disk.display()))?;
+        std::fs::remove_file(&disk).with_context(|| tr!("could not delete {}", disk.display()))?;
         println!("{}", tr!("Deleted {}.", disk.display()));
     } else {
         println!(

@@ -9,6 +9,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
+use wsm_core::locale::{FormatMessage, render};
 use wsm_core::wsl::{self, DISTRO, STORE_LINUX};
 
 const ALPINE_RELEASES: &str = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/";
@@ -88,45 +89,48 @@ pub fn status() -> Status {
     }
 }
 
-fn run(cmd: &mut Command, what: &str) -> Result<String> {
+fn run(cmd: &mut Command, failure: &str) -> Result<String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.env("WSL_UTF8", "1").output().with_context(|| format!("could not run wsl to {what}"))?;
+    let out = cmd.env("WSL_UTF8", "1").output().with_context(|| failure.to_owned())?;
     let text = |b: &[u8]| String::from_utf8_lossy(b).replace('\0', "");
     if !out.status.success() {
         let err = format!("{}{}", text(&out.stdout), text(&out.stderr));
         let tail: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).rev().take(6).collect();
-        bail!("could not {what}: {}", tail.into_iter().rev().collect::<Vec<_>>().join(" / "));
+        bail!("{failure}: {}", tail.into_iter().rev().collect::<Vec<_>>().join(" / "));
     }
     Ok(text(&out.stdout))
 }
 
-fn in_distro(script: &str, what: &str) -> Result<String> {
-    run(Command::new("wsl.exe").args(["-d", DISTRO, "-u", "root", "-e", "sh", "-c", script]), what)
+fn in_distro(script: &str, failure: &str) -> Result<String> {
+    run(Command::new("wsl.exe").args(["-d", DISTRO, "-u", "root", "-e", "sh", "-c", script]), failure)
 }
 
 /// Create (or finish creating) the distribution. `log` receives progress lines.
 pub async fn install(log: impl Fn(&str)) -> Result<()> {
-    ensure!(cfg!(windows), "Orchard's WSL distribution is for Windows hosts");
+    install_with(log, render).await
+}
+
+pub async fn install_with(log: impl Fn(&str), msg: FormatMessage) -> Result<()> {
+    ensure!(cfg!(windows), "{}", msg("Orchard's WSL distribution is only used on Windows hosts", &[]));
     let dir = wsl::install_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    std::fs::create_dir_all(&dir).with_context(|| msg("could not create the folder {}", &[&dir.display()]))?;
     let registered = wsl::installed_distros().iter().any(|d| d.eq_ignore_ascii_case(DISTRO));
     if registered && !dir.join("ext4.vhdx").is_file() {
         bail!(
-            "a WSL distribution named {DISTRO} exists but is not Orchard's (its disk is not in {}); rename or remove it first",
-            dir.display()
+            "{}", msg("a WSL distribution named {} already exists outside {}. Rename it or remove it first.", &[&DISTRO, &dir.display()])
         );
     }
     if !registered {
-        log("Downloading Alpine Linux (minimal root file system)...");
-        let tar = download_rootfs(&dir).await?;
-        log(&format!("Creating the {DISTRO} WSL distribution in {}...", dir.display()));
+        log(&msg("Downloading Alpine Linux (minimal root file system)...", &[]));
+        let tar = download_rootfs(&dir, msg).await?;
+        log(&msg("Creating the {} WSL distribution in {}...", &[&DISTRO, &dir.display()]));
         let r = run(
             Command::new("wsl.exe").arg("--import").arg(DISTRO).arg(&dir).arg(&tar).args(["--version", "2"]),
-            "create the WSL distribution",
+            &msg("could not create the WSL distribution", &[]),
         );
         let _ = std::fs::remove_file(&tar);
         r?;
@@ -136,27 +140,30 @@ pub async fn install(log: impl Fn(&str)) -> Result<()> {
             "make the disk sparse",
         );
     }
-    log("Installing QEMU from Alpine's packages...");
+    log(&msg("Installing QEMU from Alpine's packages...", &[]));
     let script = format!(
         "set -e; apk add --no-cache -q {pk} >/dev/null; mkdir -p {STORE_LINUX}/images {STORE_LINUX}/recovery; chmod 755 {STORE_LINUX}; qemu-system-x86_64 --version | head -1",
         pk = PACKAGES.join(" ")
     );
-    let version = in_distro(&script, "install QEMU in the WSL distribution")?;
+    let version = in_distro(&script, &msg("could not install QEMU in the WSL distribution", &[]))?;
     let version = version.lines().last().unwrap_or_default().trim().to_string();
-    let devices = in_distro("qemu-system-x86_64 -device help 2>&1", "list QEMU's devices")?;
+    let devices = in_distro("qemu-system-x86_64 -device help 2>&1", &msg("could not list QEMU devices", &[]))?;
     let missing: Vec<&str> = REQUIRED_DEVICES
         .iter()
         .copied()
         .filter(|d| !devices.contains(&format!("name \"{d}\"")))
         .collect();
-    ensure!(missing.is_empty(), "QEMU in the WSL distribution lacks the devices {}", missing.join(", "));
+    ensure!(
+        missing.is_empty(),
+        "{}", msg("QEMU in the WSL distribution lacks the following devices: {}", &[&missing.join(", ")])
+    );
     std::fs::write(wsl::ready_marker(), format!("{version}\n"))?;
     wsl::refresh();
-    log(&format!("Ready: {version}"));
+    log(&msg("Ready: {}", &[&version]));
     Ok(())
 }
 
-async fn download_rootfs(dir: &Path) -> Result<PathBuf> {
+async fn download_rootfs(dir: &Path, msg: FormatMessage) -> Result<PathBuf> {
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(600))
@@ -168,8 +175,8 @@ async fn download_rootfs(dir: &Path) -> Result<PathBuf> {
         .error_for_status()?
         .text()
         .await
-        .context("could not read Alpine's release list")?;
-    let (file, sha) = parse_latest_releases(&yaml).context("Alpine's release list has no minimal root file system")?;
+        .with_context(|| msg("could not read Alpine's release list", &[]))?;
+    let (file, sha) = parse_latest_releases(&yaml).with_context(|| msg("Alpine's release list has no minimal root file system", &[]))?;
     let gz = client
         .get(format!("{ALPINE_RELEASES}{file}"))
         .send()
@@ -177,14 +184,17 @@ async fn download_rootfs(dir: &Path) -> Result<PathBuf> {
         .error_for_status()?
         .bytes()
         .await
-        .with_context(|| format!("could not download {file}"))?;
-    ensure!(gz.len() < 64 << 20, "{file} is unexpectedly large");
+        .with_context(|| msg("could not download {}", &[&file]))?;
+    ensure!(gz.len() < 64 << 20, "{}", msg("{} is unexpectedly large", &[&file]));
     let got = Sha256::digest(&gz).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    ensure!(got == sha, "{file} does not match Alpine's SHA-256 (got {got}, expected {sha})");
+    ensure!(
+        got == sha,
+        "{}", msg("{} does not match Alpine's SHA-256 (got {}, expected {})", &[&file, &got, &sha])
+    );
     // `wsl --import` takes a plain tar on every WSL version.
     let mut tar = Vec::new();
     std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&gz[..]), &mut tar)
-        .with_context(|| format!("{file} is not a valid gzip file"))?;
+        .with_context(|| msg("{} is not a valid gzip file", &[&file]))?;
     let path = dir.join("rootfs.tar");
     std::fs::write(&path, tar)?;
     Ok(path)
@@ -193,7 +203,11 @@ async fn download_rootfs(dir: &Path) -> Result<PathBuf> {
 /// Copy `src` (any Windows path) into the distribution's store as `rel` (`images/macos.qcow2`)
 /// with Linux `cp`, and return its Windows path. Copies over WSL's file sharing at most once.
 pub fn copy_into_store(src: &Path, rel: &str) -> Result<PathBuf> {
-    ensure!(!rel.contains("..") && !rel.starts_with('/'), "bad store path {rel}");
+    copy_into_store_with(src, rel, render)
+}
+
+pub fn copy_into_store_with(src: &Path, rel: &str, msg: FormatMessage) -> Result<PathBuf> {
+    ensure!(!rel.contains("..") && !rel.starts_with('/'), "{}", msg("invalid storage path: {}", &[&rel]));
     let dest = format!("{STORE_LINUX}/{rel}");
     let script = format!(
         "set -e; mkdir -p \"$(dirname \"$2\")\"; cp --sparse=always \"$1\" \"$2.part\" 2>/dev/null || cp \"$1\" \"$2.part\"; mv \"$2.part\" \"$2\""
@@ -203,14 +217,21 @@ pub fn copy_into_store(src: &Path, rel: &str) -> Result<PathBuf> {
             .args(["-d", DISTRO, "-u", "root", "-e", "sh", "-c", &script, "orchard-copy"])
             .arg(wsl::linux_path(src))
             .arg(&dest),
-        "copy into the WSL distribution",
+        &msg("could not copy the file to the WSL distribution", &[]),
     )?;
     Ok(wsl::unc_path(DISTRO, &dest))
 }
 
 /// Remove the distribution and everything in it (its macOS disks too).
 pub fn uninstall() -> Result<()> {
-    run(Command::new("wsl.exe").args(["--unregister", DISTRO]), "remove the WSL distribution")?;
+    uninstall_with(render)
+}
+
+pub fn uninstall_with(msg: FormatMessage) -> Result<()> {
+    run(
+        Command::new("wsl.exe").args(["--unregister", DISTRO]),
+        &msg("could not remove the WSL distribution", &[]),
+    )?;
     let _ = std::fs::remove_file(wsl::ready_marker());
     wsl::refresh();
     Ok(())
@@ -219,6 +240,16 @@ pub fn uninstall() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn localized_store_errors_keep_the_callers_path() {
+        let source = Path::new("macos.qcow2");
+        let rel = "../images/test-{}.qcow2";
+        let err = copy_into_store_with(source, rel, |_, values| render("Path [{}]", values));
+        assert_eq!(err.unwrap_err().to_string(), format!("Path [{rel}]"));
+        let err = copy_into_store(source, rel);
+        assert_eq!(err.unwrap_err().to_string(), format!("invalid storage path: {rel}"));
+    }
 
     #[test]
     fn finds_the_minirootfs_in_alpines_release_list() {

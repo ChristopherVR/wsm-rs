@@ -638,20 +638,20 @@ fi
             .json(&body)
             .send()
             .await
-            .context("failed to create Safari WebDriver session")?;
+            .context(tr!("failed to create Safari WebDriver session"))?;
         let status = resp.status();
-        let val: Value = resp.json().await.context("invalid JSON from safaridriver")?;
+        let val: Value = resp.json().await.context(tr!("invalid JSON from safaridriver"))?;
         if !status.is_success() {
             let msg = val
                 .pointer("/value/message")
                 .and_then(Value::as_str)
-                .unwrap_or("failed to start Safari WebDriver session");
-            bail!("safaridriver session error ({status}): {msg}");
+                .unwrap_or(tr!("failed to create Safari WebDriver session"));
+            bail!("{}", tr!("safaridriver session error ({}): {}", status, msg));
         }
         let sid = val
             .pointer("/value/sessionId")
             .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("safaridriver response missing sessionId"))?
+            .ok_or_else(|| anyhow!("{}", tr!("safaridriver response missing sessionId")))?
             .to_string();
         self.session_id = Some(sid.clone());
         Ok(sid)
@@ -753,7 +753,7 @@ fi
         let v = self.wd_get("/screenshot").await?;
         v.as_str()
             .map(ToString::to_string)
-            .ok_or_else(|| anyhow!("screenshot response missing base64 data"))
+            .ok_or_else(|| anyhow!("{}", tr!("screenshot response missing base64 data")))
     }
 
     pub async fn element_screenshot_base64(&mut self, target: &str) -> Result<String> {
@@ -762,14 +762,14 @@ fi
         let v = self.wd_get(&format!("/element/{elem}/screenshot")).await?;
         v.as_str()
             .map(ToString::to_string)
-            .ok_or_else(|| anyhow!("element screenshot response missing base64 data"))
+            .ok_or_else(|| anyhow!("{}", tr!("element screenshot response missing base64 data")))
     }
 
     pub async fn print_pdf_base64(&mut self) -> Result<String> {
         let v = self.wd_post("/print", json!({})).await?;
         v.as_str()
             .map(ToString::to_string)
-            .ok_or_else(|| anyhow!("print PDF response missing base64 data"))
+            .ok_or_else(|| anyhow!("{}", tr!("print PDF response missing base64 data")))
     }
 
     pub async fn find_element_by_target(&mut self, target: &str) -> Result<String> {
@@ -788,7 +788,7 @@ fi
             {
                 return Ok(id.to_string());
             }
-        bail!("Element not found for target '{target}'")
+        bail!("{}", tr!("Element not found for target '{}'", target))
     }
 
     pub async fn element_send_keys(&mut self, elem_id: &str, text: &str) -> Result<()> {

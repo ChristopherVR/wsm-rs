@@ -74,6 +74,11 @@ fn affects_view(crop: Option<CropRect>, damage: CropRect) -> bool {
 }
 
 #[cfg(any(windows, test))]
+fn repaint_overlay(last: Option<CropRect>, source: CropRect, damage: CropRect) -> bool {
+    last != Some(source) || affects_view(Some(source), damage)
+}
+
+#[cfg(any(windows, test))]
 const CAPTION_HEIGHT: usize = 56;
 #[cfg(any(windows, test))]
 const CAPTION_RADIUS_Y: i32 = 5;
@@ -85,15 +90,103 @@ fn caption_snapshot_rows(height: usize) -> usize {
     height.min(CAPTION_HEIGHT + CAPTION_RADIUS_Y as usize + 1)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn viewer_config() -> wsm_core::WsmConfig {
+    let path = crate::CONFIG_PATH.get().cloned().unwrap_or_else(wsm_core::default_config_path);
+    wsm_core::WsmConfig::load_or_default(&path).unwrap_or_default()
+}
+
+/// The CGWindowID is local to this instance. A Terminal child must also
+/// bypass the inline shell code path, even when launched from a shortcut.
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) fn detached_command(
+    exe: &std::path::Path,
+    config: Option<&std::path::Path>,
+    app: &str,
+    window_id: u32,
+    windows_frame: bool,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(path) = config {
+        cmd.arg("--config").arg(path);
+    }
+    cmd.args(["run", "--gui", "--window-id"]).arg(window_id.to_string());
+    if windows_frame {
+        cmd.arg("--win-frame");
+    }
+    cmd.arg(app);
+    cmd
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PopupWin {
-    id: u32,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    menubar_child: bool,
+pub(crate) struct PopupWin {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub menubar_child: bool,
+}
+
+/// The menu strip is a crop of the guest's global menu bar. A poll that
+/// started before the host focus change cannot confirm its current owner.
+#[cfg(any(windows, target_os = "linux", test))]
+#[derive(Default)]
+pub(crate) struct MenuFocus {
+    focused_at: Option<std::time::Instant>,
+    pub allowed: bool,
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+impl MenuFocus {
+    pub fn set_focus(&mut self, focused: bool) {
+        self.focused_at = focused.then(std::time::Instant::now);
+        self.allowed = false;
+    }
+
+    pub fn observe(&mut self, poll: std::time::Instant, owns_menu: bool) {
+        self.allowed = owns_menu && self.focused_at.is_some_and(|start| poll >= start);
+    }
+}
+
+/// Core Graphics reports front to back, but the presenters create overlays
+/// bottom to top. A submenu can precede its parent in the guest's list.
+/// Detached viewers also need their app's menus, including pixels beyond the
+/// tracked window. Only the focused viewer presents them. The primary viewer
+/// keeps responsibility for identifying and managing attached modal dialogs.
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) fn app_popups(
+    all: &[crate::agent_client::GuestWindowInfo],
+    win: &crate::agent_client::GuestWindowInfo,
+    detached: bool,
+    bar_height: i32,
+    menu_active: bool,
+) -> Vec<PopupWin> {
+    let mut above = false;
+    let mut from_bar = menu_active;
+    let mut popups = Vec::new();
+    for w in all.iter().rev() {
+        if w.id == win.id {
+            above = true;
+            continue;
+        }
+        if !w.owner.eq_ignore_ascii_case(&win.owner) {
+            continue;
+        }
+        let menubar_child = if w.layer >= 20 && w.w >= 40 && w.h >= 20 {
+            from_bar |= w.y <= bar_height + 16;
+            from_bar
+        } else if !detached && w.layer < 20 && w.w >= 80 && w.h >= 60
+            && classify_same_app_child(w, win, above) == ChildWindowRole::OwnedOverlayModal
+        {
+            false
+        } else {
+            continue;
+        };
+        popups.push(PopupWin { id: w.id, x: w.x, y: w.y, w: w.w, h: w.h, menubar_child });
+    }
+    popups
 }
 
 #[cfg(any(windows, test))]
@@ -298,7 +391,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     let mut ver = [0u8; 12];
     stream.read_exact(&mut ver)?;
     if !ver.starts_with(b"RFB ") {
-        bail!("{} is not an RFB/VNC server", opts.vnc_addr);
+        bail!("{}", tr!("{} is not an RFB/VNC server", opts.vnc_addr));
     }
     stream.write_all(b"RFB 003.008\n")?;
 
@@ -378,7 +471,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         menubar_x0: u32,
         menubar_x1: u32,
         menubar_h: u32,
-        menubar_dirty: bool,
+        menu_focus: MenuFocus,
+        // Damage since the last overlay tick, independent of the main app crop.
+        overlay_damage: CropRect,
         // Active macOS dropdown/context menu popups (layer >= 20)
         active_popups: Vec<PopupWin>,
         // Live edge-resize state (WSM pattern: real HID edge-drag + anchor_right, zero stretch)
@@ -717,7 +812,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         menubar_x0: 36,
         menubar_x1: 560,
         menubar_h: 25,
-        menubar_dirty: true,
+        menu_focus: MenuFocus::default(),
+        overlay_damage: CropRect::default(),
         active_popups: Vec::new(),
         in_size_move: false,
         pre_move_size: (0, 0),
@@ -917,7 +1013,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 .store(pack_dims(g.width, g.height), Ordering::Relaxed);
                             g.pixels = vec![0u8; (g.width as usize) * (g.height as usize) * 4];
                             g.dirty = true;
-                            g.menubar_dirty = true;
+                            g.overlay_damage = CropRect::new(0, 0, g.width, g.height);
                         } else if enc == 1 {
                             let mut src_xy = [0u8; 4];
                             if stream.read_exact(&mut src_xy).is_err() {
@@ -945,7 +1041,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 g.pixels[off..off + w_px * 4]
                                     .copy_from_slice(&tmp[row * w_px * 4..(row + 1) * w_px * 4]);
                             }
-                            if affects_view(g.crop, CropRect::new(rx, ry, w_px as u32, h_px as u32)) {
+                            let damage = CropRect::new(rx, ry, w_px as u32, h_px as u32);
+                            g.overlay_damage = g.overlay_damage.union(&damage);
+                            if affects_view(g.crop, damage) {
                                 g.dirty = true;
                             }
                         } else if enc == 0 || enc == 6 {
@@ -1042,7 +1140,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             }
                             // Keep the entire guest framebuffer current for popups and future
                             // crops. A clock tick or a change in another app need not re-blit ours.
-                            if affects_view(g.crop, CropRect::new(rx, ry, rw, rh_px)) {
+                            let damage = CropRect::new(rx, ry, rw, rh_px);
+                            g.overlay_damage = g.overlay_damage.union(&damage);
+                            if affects_view(g.crop, damage) {
                                 g.dirty = true;
                             }
                         }
@@ -1051,7 +1151,6 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     // Detect macOS menu bar height and app menu span (between Apple logo and status icons)
                     if top_band_touched {
                         let mut g = fb_reader.lock().unwrap_or_else(|e| e.into_inner());
-                        g.menubar_dirty = true;
                         let fw = g.width as usize;
                         let fh = g.height as usize;
                         if fw > 200 && fh > 100 && g.pixels.len() >= fw * fh * 4 {
@@ -1133,9 +1232,14 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     {
         let fb_hb = Arc::clone(&fb);
         std::thread::spawn(move || {
+            use std::net::ToSocketAddrs;
+            let control_addr = viewer_config().daemon.control_addr;
+            let Some(addr) = control_addr.to_socket_addrs().ok().and_then(|mut addrs| addrs.next()) else {
+                return;
+            };
             let send_hb = || {
                 if let Ok(mut s) = TcpStream::connect_timeout(
-                    &"127.0.0.1:47900".parse().unwrap(),
+                    &addr,
                     Duration::from_millis(400),
                 ) {
                     let _ = s.set_write_timeout(Some(Duration::from_millis(400)));
@@ -1200,9 +1304,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 std::thread::sleep(Duration::from_millis(if fast { 60 } else { 180 }));
 
                 let poll_started = Instant::now();
-                let Ok(all_wins) = ag.list_all_windows() else {
+                let Ok(stack) = ag.window_stack() else {
+                    fb_track.lock().unwrap_or_else(|e| e.into_inner()).menu_focus.observe(poll_started, false);
                     continue;
                 };
+                let all_wins = &stack.windows;
 
                 // Separate layer-0 app windows from layer >= 20 menu/popup windows
                 let normal_wins: Vec<_> = all_wins.iter().filter(|w| w.layer == 0).collect();
@@ -1271,63 +1377,14 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         }
                     }
 
-                    // Collect active dropdown / context menu popups (layer >= 20) AND any
-                    // oversized attached modal dialogs (OwnedOverlayModal) that extend beyond
-                    // the parent window's bounds so they stay glued on top of the parent window!
-                    let mut popups = Vec::new();
-                    if !is_child_viewer {
-                        let mb_h = fb_track
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .menubar_h as i32;
-                        let clicked_recently = shared_track
-                            .menubar_click_at
-                            .lock()
-                            .ok()
-                            .and_then(|t| *t)
-                            .map(|t| t.elapsed() < Duration::from_secs(3))
-                            .unwrap_or(false);
-                        let mut any_mb_child = false;
-                        for (w_idx, w) in all_wins.iter().enumerate() {
-                            if w.id == win.id || !w.owner.eq_ignore_ascii_case(&win.owner) {
-                                continue;
-                            }
-                            if w.layer >= 20 && w.w >= 40 && w.h >= 20 {
-                                let is_mb = w.y <= mb_h + 16 || any_mb_child || clicked_recently;
-                                if is_mb {
-                                    any_mb_child = true;
-                                }
-                                popups.push(PopupWin {
-                                    id: w.id,
-                                    x: w.x,
-                                    y: w.y,
-                                    w: w.w,
-                                    h: w.h,
-                                    menubar_child: is_mb,
-                                });
-                            } else if w.layer < 20 && w.w >= 80 && w.h >= 60 {
-                                let above_parent = all_wins
-                                    .iter()
-                                    .position(|p| p.id == win.id)
-                                    .map(|p_idx| w_idx < p_idx)
-                                    .unwrap_or(true);
-                                if classify_same_app_child(w, win, above_parent)
-                                    == ChildWindowRole::OwnedOverlayModal
-                                {
-                                    popups.push(PopupWin {
-                                        id: w.id,
-                                        x: w.x,
-                                        y: w.y,
-                                        w: w.w,
-                                        h: w.h,
-                                        menubar_child: false,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    let mb_h = fb_track.lock().unwrap_or_else(|e| e.into_inner()).menubar_h;
+                    let clicked_recently = shared_track.menubar_click_at.lock().ok()
+                        .and_then(|t| *t)
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                    let popups = app_popups(all_wins, win, is_child_viewer, mb_h as i32, clicked_recently);
 
                     let mut g = fb_track.lock().unwrap_or_else(|e| e.into_inner());
+                    g.menu_focus.observe(poll_started, stack.owns_menu(win));
                     let fw = g.width;
                     let fh = g.height;
 
@@ -1443,16 +1500,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             if spawned_children.insert(child.id) {
                                 new_child_spawned = true;
                                 if let Ok(exe) = std::env::current_exe() {
-                                    let mut cmd = std::process::Command::new(exe);
-                                    cmd.args([
-                                        "run",
-                                        &app_name,
-                                        "--window-id",
-                                        &child.id.to_string(),
-                                    ]);
-                                    if win_frame_flag {
-                                        cmd.arg("--win-frame");
-                                    }
+                                    let mut cmd = detached_command(
+                                        &exe, crate::CONFIG_PATH.get().map(|p| p.as_path()),
+                                        &app_name, child.id, win_frame_flag,
+                                    );
                                     if let Ok(proc_handle) = cmd.spawn() {
                                         child_procs_track
                                             .lock()
@@ -1569,6 +1620,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         }
                     }
                 } else {
+                    fb_track.lock().unwrap_or_else(|e| e.into_inner()).menu_focus.observe(poll_started, false);
                     missing_streak += 1;
                     let threshold = if is_child_viewer { 2 } else { 3 };
                     if missing_streak >= threshold {
@@ -1580,21 +1632,22 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         });
     }
 
-    // Helper: present a rectangular macOS framebuffer crop to an overlay HWND (menu bar or dropdown)
-    // Crop rect and render targets are independent inputs; bundling them only adds noise.
-    #[allow(clippy::too_many_arguments)]
+    // DirectComposition retains the last successful frame. Retry after lock
+    // contention or presentation failure, and repaint GDI surfaces on every tick.
     fn present_overlay_crop(
-        hwnd: HWND,
+        overlay: &mut OverlayWin,
         dcomp_dev: Option<&DCompDevice>,
-        dcomp_surf: &mut Option<DCompSurface>,
         fb: &Arc<Mutex<FrameState>>,
-        gx: u32,
-        gy: u32,
-        gw: u32,
-        gh: u32,
-        radius: f64,
+        source: CropRect,
+        damage: CropRect,
         scratch: &mut Vec<u8>,
     ) {
+        if !repaint_overlay(overlay.presented, source, damage) {
+            return;
+        }
+        overlay.presented = None;
+        let hwnd = overlay.hwnd;
+        let CropRect { x: gx, y: gy, w: gw, h: gh } = source;
         let (cw, ch) = {
             let g = match fb.try_lock() {
                 Ok(g) => g,
@@ -1628,16 +1681,17 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             return;
         }
         if let Some(dev) = dcomp_dev {
-            apply_opaque_and_round_corners(scratch, cw, ch, radius);
-            if dcomp_surf.is_none() {
-                *dcomp_surf = dev.create_surface(hwnd, cw as u32, ch as u32);
+            apply_opaque_and_round_corners(scratch, cw, ch, 8.0);
+            if overlay.surf.is_none() {
+                overlay.surf = dev.create_surface(hwnd, cw as u32, ch as u32);
             }
-            if let Some(surf) = dcomp_surf.as_mut()
+            if let Some(surf) = overlay.surf.as_mut()
                 && surf.present_bgra(
                     dev, cw as u32, ch as u32, scratch, 0.0, 0.0,
                     bounds.right as f32 / cw as f32, bounds.bottom as f32 / ch as f32,
                 )
             {
+                overlay.presented = Some(source);
                 return;
             }
         }
@@ -2079,11 +2133,15 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             ) else {
                                 return LRESULT(0);
                             };
-                            let (fw, fh) = s
+                            let Some((fw, fh)) = s
                                 .fb
                                 .lock()
+                                .ok()
+                                .filter(|g| g.menu_focus.allowed || matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP))
                                 .map(|g| (g.width as i32, g.height as i32))
-                                .unwrap_or((1920, 1080));
+                            else {
+                                return LRESULT(0);
+                            };
                             let gx = (ox + cx).clamp(0, fw - 1) as u16;
                             let gy = (oy + cy).clamp(0, fh - 1) as u16;
                             let mut mask = s.held_buttons.load(Ordering::Relaxed);
@@ -3023,8 +3081,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         Focus,
     }
     let (agent_tx, agent_rx) = unbounded::<AgentAction>();
-    // Only a top-level seamless window with an agent sends focus requests worth waiting for.
-    let focus_waits = opts.seamless_app.is_some() && agent.is_some() && !is_child_viewer;
+    // Detached windows need their guest app's menu bar too. Only the primary
+    // viewer may resize the app's main window.
+    let focus_waits = opts.seamless_app.is_some() && agent.is_some();
     if let (Some(app_name), Some(ag)) = (opts.seamless_app.clone(), agent.clone()) {
         let app_hwnd = hwnd.0 as isize;
         let fb_act = Arc::clone(&fb);
@@ -3045,7 +3104,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     handle_ev(more);
                 }
                 // A resize can delay this request past an Alt+Tab to another application.
-                if want_focus && !is_child_viewer && unsafe { GetForegroundWindow() }.0 as isize == app_hwnd {
+                if want_focus && unsafe { GetForegroundWindow() }.0 as isize == app_hwnd {
                     let _ = ag.focus_app(&app_name);
                     // macOS raises the app's windows just after activation returns.
                     std::thread::sleep(Duration::from_millis(60));
@@ -3159,6 +3218,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     struct OverlayWin {
         hwnd: HWND,
         surf: Option<DCompSurface>,
+        presented: Option<CropRect>,
         rect: (i32, i32, i32, i32),
         visible: bool,
     }
@@ -3284,9 +3344,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         let is_foreground = unsafe { GetForegroundWindow() } == hwnd;
         if is_foreground && !was_foreground {
             NEEDS_FOCUS.store(true, Ordering::Relaxed);
+        } else if !is_foreground && was_foreground {
+            fb.lock().unwrap_or_else(|e| e.into_inner()).menu_focus.set_focus(false);
         }
         was_foreground = is_foreground;
         if NEEDS_FOCUS.swap(false, Ordering::Relaxed) && is_foreground {
+            fb.lock().unwrap_or_else(|e| e.into_inner()).menu_focus.set_focus(true);
             FOCUS_PENDING.store(focus_waits, Ordering::SeqCst);
             let _ = agent_tx.send(AgentAction::Focus);
         }
@@ -3515,6 +3578,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 // The click that activated this window: bring its app to the
                                 // front in macOS first.
                                 if NEEDS_FOCUS.swap(false, Ordering::Relaxed) || !was_foreground {
+                                    fb.lock().unwrap_or_else(|e| e.into_inner()).menu_focus.set_focus(true);
                                     FOCUS_PENDING.store(true, Ordering::SeqCst);
                                     let _ = agent_tx.send(AgentAction::Focus);
                                 }
@@ -4036,28 +4100,27 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
         // Update Floating Hover macOS Menu Bar Strip & Non-Activating Dropdown Menu Popups (~30 Hz)
         if is_seamless
-            && !is_child_viewer
             && window_shown
             && last_overlay_tick.elapsed() >= Duration::from_millis(32)
         {
             last_overlay_tick = Instant::now();
-            let (mb_x0, mb_x1, mb_h, mut popups, crop_opt, dragging_win, fb_size) = {
+            let (mb_x0, mb_x1, mb_h, mut popups, crop_opt, show_overlays, fb_size, damage) = {
                 let mut g = fb.lock().unwrap_or_else(|e| e.into_inner());
-                g.menubar_dirty = false;
                 (
                     g.menubar_x0,
                     g.menubar_x1,
                     g.menubar_h,
                     g.active_popups.clone(),
                     g.crop,
-                    g.in_size_move,
+                    !g.in_size_move && g.menu_focus.allowed,
                     (g.width, g.height),
+                    std::mem::take(&mut g.overlay_damage),
                 )
             };
 
             popups.retain_mut(|p| p.clip_to_frame(fb_size.0, fb_size.1));
             let is_fg = unsafe { GetForegroundWindow() == hwnd };
-            let visible_and_open = is_fg && !dragging_win
+            let visible_and_open = is_fg && show_overlays
                 && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
             if !visible_and_open {
                 menubar_hover_until = None;
@@ -4142,6 +4205,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     menubar_ov = Some(OverlayWin {
                         hwnd: h,
                         surf: None,
+                        presented: None,
                         rect: (strip_left, strip_top, bar_w, bar_h),
                         visible: false,
                     });
@@ -4150,6 +4214,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     let target_rect = (strip_left, strip_top, bar_w, bar_h);
                     if ov.rect != target_rect || !ov.visible {
                         ov.rect = target_rect;
+                        ov.presented = None;
                         unsafe {
                             let _ = SetWindowPos(
                                 ov.hwnd,
@@ -4171,15 +4236,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     }
                     if let Ok(p) = main_presenter.lock() {
                         present_overlay_crop(
-                            ov.hwnd,
+                            ov,
                             p.dev.as_ref(),
-                            &mut ov.surf,
                             &fb,
-                            mb_x0,
-                            0,
-                            bar_w as u32,
-                            bar_h as u32,
-                            8.0,
+                            CropRect::new(mb_x0, 0, bar_w as u32, bar_h as u32),
+                            damage,
                             &mut overlay_scratch,
                         );
                     }
@@ -4240,6 +4301,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         OverlayWin {
                             hwnd: h,
                             surf: None,
+                            presented: None,
                             rect: (px, py, pw_i, ph_i),
                             visible: false,
                         }
@@ -4250,6 +4312,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     let target_rect = (px, py, pw_i, ph_i);
                     if entry.rect != target_rect || !entry.visible {
                         entry.rect = target_rect;
+                        entry.presented = None;
                         unsafe {
                             let _ = SetWindowPos(
                                 entry.hwnd,
@@ -4271,15 +4334,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     }
                     if let Ok(p) = main_presenter.lock() {
                         present_overlay_crop(
-                            entry.hwnd,
+                            entry,
                             p.dev.as_ref(),
-                            &mut entry.surf,
                             &fb,
-                            pop.x.max(0) as u32,
-                            pop.y.max(0) as u32,
-                            pop.w,
-                            pop.h,
-                            8.0,
+                            CropRect::new(pop.x as u32, pop.y as u32, pop.w, pop.h),
+                            damage,
                             &mut overlay_scratch,
                         );
                     }
@@ -5349,6 +5408,85 @@ mod tests {
             h,
             layer,
         }
+    }
+
+    #[test]
+    fn detached_terminal_preserves_config_and_opens_a_gui_window() {
+        use clap::Parser;
+        use std::path::Path;
+        let config = Path::new("Other VM/wsm.toml");
+        let cmd = super::detached_command(Path::new("wsm"), Some(config), "Terminal", 71, true);
+        let cli = crate::Cli::try_parse_from(std::iter::once(cmd.get_program()).chain(cmd.get_args())).unwrap();
+        assert_eq!(cli.config.as_deref(), Some(config));
+        assert!(matches!(cli.command, crate::Commands::Run {
+            gui: true, win_frame: true, window_id: Some(71), target, args,
+        } if target == "Terminal" && args.is_empty()));
+    }
+
+    #[test]
+    fn menu_requires_a_new_guest_confirmation_after_host_focus_changes() {
+        use std::time::{Duration, Instant};
+        let stale = Instant::now() - Duration::from_secs(1);
+        let mut focus = super::MenuFocus::default();
+        focus.observe(Instant::now(), true);
+        assert!(!focus.allowed);
+        focus.set_focus(true);
+        focus.observe(stale, true);
+        assert!(!focus.allowed);
+        focus.observe(Instant::now(), true);
+        assert!(focus.allowed);
+        focus.observe(Instant::now(), false);
+        assert!(!focus.allowed);
+        focus.observe(Instant::now(), true);
+        assert!(focus.allowed);
+        focus.set_focus(false);
+        assert!(!focus.allowed);
+        focus.set_focus(true);
+        assert!(!focus.allowed);
+    }
+
+    #[test]
+    fn detached_inspector_collects_its_off_crop_menu_but_not_the_parent_dialog() {
+        let windows = [
+            mk(44, "Finder", "Other", 402, 330, 210, 90, 101),
+            mk(43, "Safari", "Inspect", 402, 330, 210, 90, 101),
+            mk(42, "Safari", "Save", 375, 305, 260, 232, 3),
+            mk(41, "Safari", "Web Inspector", 100, 100, 300, 320, 0),
+        ];
+        let popups = super::app_popups(&windows, &windows[3], true, 25, false);
+        assert_eq!(popups, [PopupWin {
+            id: 43, x: 402, y: 330, w: 210, h: 90, menubar_child: false,
+        }]);
+    }
+
+    #[test]
+    fn nested_menu_inherits_bar_anchor_and_stacks_above_parent() {
+        let windows = [
+            mk(3, "Safari", "Recent", 225, 130, 240, 130, 101),
+            mk(2, "Safari", "File", 25, 25, 210, 200, 101),
+            mk(1, "Safari", "Browser", 80, 60, 700, 420, 0),
+        ];
+        for detached in [false, true] {
+            let popups = super::app_popups(&windows, &windows[2], detached, 25, false);
+            assert_eq!(popups.iter().map(|p| p.id).collect::<Vec<_>>(), [2, 3]);
+            assert!(popups.iter().all(|p| p.menubar_child));
+        }
+    }
+
+    #[test]
+    fn overlay_damage_is_independent_of_app_damage_and_retries_failed_frames() {
+        use super::{CropRect, affects_view, repaint_overlay};
+        let app = CropRect::new(100, 100, 300, 320);
+        let menu = CropRect::new(402, 330, 210, 90);
+        let empty = CropRect::default();
+        let hover = CropRect::new(410, 335, 20, 10);
+        assert!(!affects_view(Some(app), hover));
+        assert!(repaint_overlay(Some(menu), menu, hover));
+        assert!(repaint_overlay(Some(menu), menu, hover.union(&app)));
+        assert!(!repaint_overlay(Some(menu), menu, app));
+        assert!(!repaint_overlay(Some(menu), menu, empty));
+        assert!(repaint_overlay(None, menu, empty));
+        assert!(repaint_overlay(Some(menu), CropRect { x: 410, ..menu }, empty));
     }
 
     #[test]

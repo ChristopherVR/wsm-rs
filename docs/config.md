@@ -13,6 +13,8 @@ Set `WSM_LANG` to choose the language for command help, prompts, progress, statu
 
 Orchard checks `WSM_LANG`, `LC_ALL`, `LC_MESSAGES` and `LANG` in order, then the Windows user locale on Windows. Unrecognized languages fall back to English. Commands, flags, confirmation words such as `yes`, JSON fields and saved state stay the same. Guest output, license text and some low-level diagnostics keep their original language.
 
+`wsm help`, `wsm help macos27 startup` and `wsm macos27 startup --help` run locally, even when macOS is stopped. To pass the word `help` to macOS, use `wsm -- help`. You can change languages between setup steps and run `wsm status` to read progress in the new language.
+
 ## Where `wsm.toml` lives
 
 | Host | Default instance (`macOS`) | Imported instance `<name>` |

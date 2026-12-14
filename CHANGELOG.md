@@ -3,6 +3,23 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+This download includes the changes listed under 0.1.15 and 0.1.16. The earlier tags did not publish release downloads.
+
+### Changed
+- Orchard reuses the first guest response for startup checks and resumes paused guests before probing them. Window launches skip a one-second wake command when the display is active. Run `wsm agent install` to update an existing guest to orchard-agent 2.1.4.
+- Installation checks, Recovery progress, first sign-in, USB devices and GPU diagnostics now use your CLI language. Set `WSM_LANG` to choose from 12 languages.
+- On Windows, unchanged menus and popups can reuse their last DirectComposition frame.
+
+### Fixed
+- `wsm help <command>` now opens local help. Use `wsm -- help` to pass the word to macOS. CLI errors also explain invalid numbers and suggest where to put misplaced options.
+- `wsm --terminate` rejects missing or conflicting instance names. `wsm exec` forwards flags after the program name, including `--help` and `--timeout`, to that program.
+- `wsm status` and `wsm macos27 status` skip the guest connection when macOS is paused.
+- `wsm ios setup` reports failed runtime checks and download errors. It only starts the runtime download when Xcode reports no usable iOS runtime.
+- Detached app windows, including Web Inspector, keep the selected instance. With orchard-agent 2.1.4, Windows and Linux show the menu bar only for the active macOS app. X11 popups follow their parent when it moves.
+- Release inventories include the unique serial number required for GitHub to sign them.
+
 ## [0.1.16] - 2026-12-14
 
 ### Added

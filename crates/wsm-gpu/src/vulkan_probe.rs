@@ -9,6 +9,7 @@
 use std::ffi::{c_char, c_void};
 
 use serde::{Deserialize, Serialize};
+use wsm_core::locale::{FormatMessage, render};
 
 /// reims-vgpu needs Vulkan 1.3 on the physical device.
 pub const REIMS_MIN_API: (u32, u32) = (1, 3);
@@ -135,25 +136,29 @@ pub fn select_device(devices: &[VulkanDeviceInfo]) -> Option<usize> {
 
 /// The overall verdict for a device list: `None` when a device meets the floor, else why not.
 pub fn floor_problem(devices: &[VulkanDeviceInfo]) -> Option<String> {
+    floor_problem_with(devices, render)
+}
+
+fn floor_problem_with(devices: &[VulkanDeviceInfo], msg: FormatMessage) -> Option<String> {
     if devices.iter().any(|d| d.meets_reims_floor) {
         return None;
     }
     let Some(best) = select_device(devices).and_then(|i| devices.get(i)) else {
-        return Some("the Vulkan driver reports no GPU".into());
+        return Some(msg("the Vulkan driver reports no GPU", &[]));
     };
     let mut why = Vec::new();
     if best.device_type == "cpu" {
-        why.push("it is a CPU renderer, not a GPU".to_string());
+        why.push(msg("it is a CPU renderer, not a GPU", &[]));
     }
     let parts: Vec<u32> = best.api_version.split('.').filter_map(|p| p.parse().ok()).collect();
     if parts.len() >= 2 && (parts[0], parts[1]) < REIMS_MIN_API {
-        why.push(format!("Vulkan {} is below 1.3", best.api_version));
+        why.push(msg("Vulkan {} is below 1.3", &[&best.api_version]));
     }
     if !best.shader_int64 {
-        why.push("no shaderInt64".to_string());
+        why.push(msg("no shaderInt64", &[]));
     }
     if why.is_empty() {
-        why.push("below reims-vgpu's floor".to_string());
+        why.push(msg("below reims-vgpu's floor", &[]));
     }
     Some(format!("{} ({}): {}", best.name, best.vendor, why.join(", ")))
 }
@@ -334,6 +339,11 @@ unsafe fn enumerate_devices(
 /// floor (Vulkan 1.3, `shaderInt64`). `hardware_acceleration_ready` is true only when a real
 /// GPU passes.
 pub fn probe_vulkan() -> VulkanProbeInfo {
+    probe_vulkan_with(render)
+}
+
+/// Translate the GPU check for interactive use. Device and driver identifiers stay intact.
+pub fn probe_vulkan_with(msg: FormatMessage) -> VulkanProbeInfo {
     let lib_name = if cfg!(target_os = "windows") {
         "vulkan-1.dll"
     } else if cfg!(target_os = "macos") {
@@ -351,7 +361,7 @@ pub fn probe_vulkan() -> VulkanProbeInfo {
             devices: Vec::new(),
             selected_device: None,
             hardware_acceleration_ready: false,
-            problem: Some(format!("no Vulkan loader ({lib_name}); install your GPU driver")),
+            problem: Some(msg("no Vulkan loader ({}); install your GPU driver", &[&lib_name])),
         };
     };
 
@@ -369,7 +379,7 @@ pub fn probe_vulkan() -> VulkanProbeInfo {
 
     let (devices, problem) = match unsafe { enumerate_devices(&lib, instance_api) } {
         Ok(devices) => {
-            let problem = floor_problem(&devices);
+            let problem = floor_problem_with(&devices, msg);
             (devices, problem)
         }
         Err(e) => (Vec::new(), Some(e)),
@@ -411,6 +421,20 @@ mod tests {
             shader_int64: int64,
             meets_reims_floor: meets_reims_floor(raw, dtype, int64),
         }
+    }
+
+    #[test]
+    fn localizing_the_floor_check_preserves_hardware_names() {
+        let old = [dev("GPU {}", "discrete", "1.2.175", false)];
+        let problem = floor_problem_with(&old, |key, values| {
+            match key {
+                "Vulkan {} is below 1.3" => render("Vulkan {} ist älter als 1.3", values),
+                "no shaderInt64" => "kein shaderInt64".to_owned(),
+                _ => panic!("unexpected message {key}"),
+            }
+        }).unwrap();
+        assert!(problem.starts_with("GPU {}"));
+        assert!(problem.ends_with("Vulkan 1.2.175 ist älter als 1.3, kein shaderInt64"));
     }
 
     #[test]

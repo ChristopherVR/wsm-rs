@@ -25,9 +25,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wsm_core::{HypervisorKind, WsmConfig, detect_host_capabilities};
 use wsm_daemon::{DaemonRequest, DaemonResponse, send_daemon_request};
-use wsm_hypervisor::VmState;
+use wsm_hypervisor::{VmState, VmStatusReport};
 
-use crate::agent_client::AgentClient;
+use crate::agent_client::{AgentClient, Probe, ReadyGuest};
 
 /// `wsm macos27` subcommands.
 #[derive(Subcommand, Debug)]
@@ -234,7 +234,7 @@ impl BuildState {
     fn load(path: &Path) -> Result<Self> {
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("{} is damaged; delete it to start over", path.display())),
+                .with_context(|| tr!("{} is damaged; delete it to start over", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
@@ -451,13 +451,20 @@ pub enum KdkCheck {
     Unchecked(PathBuf),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentState {
+    Ready,
+    Paused,
+    Unavailable,
+}
+
 /// What the build checks before it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requirements {
     pub windows_host: bool,
     pub reims_vgpu: bool,
     pub host_free_gib: Option<u64>,
-    pub agent: bool,
+    pub agent: AgentState,
     pub macos_version: Option<String>,
     pub guest_free_gib: Option<u64>,
     pub autologin: Option<bool>,
@@ -503,15 +510,12 @@ pub fn check_requirements(r: &Requirements) -> Vec<Check> {
         ),
         None => check(false, tr!("free space on this PC could not be read")),
     });
-    out.push(check(
-        r.agent,
-        if r.agent {
-            tr!("orchard-agent answers")
-        } else {
-            tr!("orchard-agent does not answer: start macOS 26 and sign in (`wsm start`)")
-        },
-    ));
-    if r.agent {
+    out.push(match r.agent {
+        AgentState::Ready => check(true, tr!("orchard-agent answers")),
+        AgentState::Paused => check(false, format!("{} (wsm resume)", tr!("Paused"))),
+        AgentState::Unavailable => check(false, tr!("orchard-agent does not answer: start macOS 26 and sign in (`wsm start`)")),
+    });
+    if r.agent == AgentState::Ready {
         out.push(match r.macos_version.as_deref() {
             Some(v) if v.starts_with("26.") => check(true, format!("macOS {v}")),
             Some(v) if is_macos27_or_later(v) => {
@@ -859,29 +863,31 @@ fn ping_version(text: &str) -> Option<&str> {
     versions.next().is_none().then_some(version)
 }
 
-async fn probe_guest(agent: &AgentClient) -> (bool, Option<String>) {
-    let agent = agent.clone();
-    tokio::task::spawn_blocking(move || {
-        let Ok(ping) = agent.request(serde_json::json!({"cmd": "ping"})) else {
-            return (false, None);
-        };
-        if ping["ok"] != true {
-            return (false, None);
-        }
-        let version = ping["macos"].as_str().and_then(ping_version)
-            .map(str::to_owned).or_else(|| Guest::probe_version(&agent));
-        (true, version)
-    }).await.unwrap_or_default()
+async fn version_from_reply(reply: ReadyGuest) -> Option<String> {
+    if let Some(version) = reply.macos.as_deref().and_then(ping_version) {
+        return Some(version.to_owned());
+    }
+    tokio::task::spawn_blocking(move || Guest::probe_version(&reply.agent)).await.ok()?
 }
 
 /// Wait up to `minutes` for orchard-agent to answer; returns the macOS version.
 async fn wait_for_macos(guest: &Guest, minutes: u64) -> Option<String> {
+    wait_for_version(&guest.agent, minutes, None).await
+}
+
+async fn wait_for_version(agent: &AgentClient, minutes: u64, mut initial: Option<ReadyGuest>) -> Option<String> {
     let start = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(minutes * 60);
     let mut reported = 0;
     loop {
-        let (online, version) = tokio::time::timeout_at(deadline, probe_guest(&guest.agent)).await.ok()?;
-        if let Some(v) = version {
+        let reply = match initial.take() {
+            Some(reply) => Some(reply),
+            None => tokio::time::timeout_at(deadline, ReadyGuest::probe(agent, Probe::Agent)).await.ok()?,
+        };
+        let online = reply.is_some();
+        if let Some(reply) = reply
+            && let Some(v) = tokio::time::timeout_at(deadline, version_from_reply(reply)).await.ok()?
+        {
             eprintln!("{}", tr!("  orchard-agent reported macOS {} after {} s", v, start.elapsed().as_secs()));
             return Some(v);
         }
@@ -971,10 +977,15 @@ fn admin_password(given: Option<String>) -> Result<String> {
 // ---- Commands --------------------------------------------------------------------------------
 
 /// Run a `wsm macos27` command.
-pub async fn run(config: WsmConfig, cfg_path: &Path, cmd: Macos27Command) -> Result<()> {
+pub async fn run(
+    config: WsmConfig,
+    cfg_path: &Path,
+    cmd: Macos27Command,
+    initial_status: Option<VmStatusReport>,
+) -> Result<()> {
     match cmd {
         Macos27Command::Status => status(&config).await,
-        Macos27Command::Startup { reopen_apps } => startup(&config, reopen_apps).await,
+        Macos27Command::Startup { reopen_apps } => startup(&config, reopen_apps, initial_status).await,
         Macos27Command::BootImage { image } => {
             let paths = build_paths(&config);
             let _lock = BuildLock::take(&paths.lock)?;
@@ -996,26 +1007,21 @@ pub async fn run(config: WsmConfig, cfg_path: &Path, cmd: Macos27Command) -> Res
     }
 }
 
-async fn startup(config: &WsmConfig, reopen_apps: Option<ReopenApps>) -> Result<()> {
+async fn startup(config: &WsmConfig, reopen_apps: Option<ReopenApps>, initial_status: Option<VmStatusReport>) -> Result<()> {
     if !config.uses_macos27() {
         bail!("{}", tr!("Select the macOS 27 system image before measuring startup."));
     }
-    let state = match tokio::time::timeout(
-        Duration::from_secs(10),
-        crate::send_or_autostart(config, &DaemonRequest::Status),
-    ).await?? {
-        DaemonResponse::Status(st) => st.state,
-        DaemonResponse::Error { message } => bail!("{message}"),
-        _ => bail!("{}", tr!("Unexpected response to VM status request")),
+    let status = match initial_status {
+        Some(st) => st,
+        None => crate::guest_status(config).await?,
     };
+    let state = status.state;
     let start = Instant::now();
-    if !crate::wait_for_guest(config).await? {
+    let Some(reply) = crate::wait_for_guest_reply(config, Probe::Agent, Some(status)).await? else {
         bail!("{}", tr!("Startup measurement requires a macOS guest."));
-    }
+    };
     let elapsed = start.elapsed();
-    let guest = Guest::new(config, String::new());
-    let (_, version) = probe_guest(&guest.agent).await;
-    let version = version.filter(|v| is_macos27_or_later(v))
+    let version = version_from_reply(reply).await.filter(|v| is_macos27_or_later(v))
         .context(tr!("Could not confirm a running macOS 27 guest."))?;
     let kind = match state {
         VmState::Stopped => tr!("cold start"),
@@ -1025,6 +1031,7 @@ async fn startup(config: &WsmConfig, reopen_apps: Option<ReopenApps>) -> Result<
     };
     println!("{}", tr!("macOS {} ({}), time to orchard-agent response: {} s", version, kind, format_args!("{:.3}", elapsed.as_secs_f64())));
     if let Some(setting) = reopen_apps {
+        let guest = Guest::new(config, String::new());
         guest.configure_reopen(match setting {
             ReopenApps::On => "on",
             ReopenApps::Off => "off",
@@ -1045,6 +1052,17 @@ fn select_image(config: &mut WsmConfig, paths: &BuildPaths, image: BootImage) ->
     Ok(())
 }
 
+/// A paused guest can accept a TCP connection but cannot answer the agent request.
+async fn status_agent(state: Option<VmState>, client: &AgentClient) -> (AgentState, Option<String>) {
+    if state == Some(VmState::Paused) {
+        return (AgentState::Paused, None);
+    }
+    match ReadyGuest::probe(client, Probe::Agent).await {
+        Some(reply) => (AgentState::Ready, version_from_reply(reply).await),
+        None => (AgentState::Unavailable, None),
+    }
+}
+
 async fn status(config: &WsmConfig) -> Result<()> {
     let paths = build_paths(config);
     let state = BuildState::load(&paths.state)?;
@@ -1052,7 +1070,7 @@ async fn status(config: &WsmConfig) -> Result<()> {
     let state_text = match state.state {
         RunState::NotStarted => tr!("not started").to_string(),
         RunState::Running => tr!("running or interrupted at \"{}\"", state.step),
-        RunState::Failed => tr!("failed at \"{}\": {}", state.step, state.error),
+        RunState::Failed => tr!("failed at \"{}\": {}", state.step, crate::i18n::translate(&state.error)),
         RunState::Done => tr!(
             "done{}",
             state.macos27_version.as_deref().map(|v| format!(", macOS {v}")).unwrap_or_default()
@@ -1082,8 +1100,10 @@ async fn status(config: &WsmConfig) -> Result<()> {
         println!("  {:>2}. {:<12} {:<52} {mark}", i + 1, s.id, crate::i18n::translate(s.label));
     }
 
-    let guest = Guest::new(config, String::new());
-    let (agent, version) = probe_guest(&guest.agent).await;
+    let client = AgentClient::new(&config.daemon.guest_agent_addr);
+    // This is a passive check. A guest started without wsmd may still answer.
+    let vm = tokio::time::timeout(Duration::from_millis(300), vm_state(config)).await.ok().flatten();
+    let (agent, version) = status_agent(vm, &client).await;
     let kdk_done = step_index("kdk").is_some_and(|i| state.step_done(i));
     let req = Requirements {
         windows_host: cfg!(windows),
@@ -1100,7 +1120,12 @@ async fn status(config: &WsmConfig) -> Result<()> {
             None => KdkCheck::NotGiven,
         },
     };
-    println!("{}", tr!("  Running macOS: {}", req.macos_version.as_deref().unwrap_or(tr!("agent unavailable"))));
+    let version = match agent {
+        AgentState::Paused => tr!("Paused"),
+        AgentState::Ready => req.macos_version.as_deref().unwrap_or(tr!("the macOS version could not be read")),
+        AgentState::Unavailable => tr!("agent unavailable"),
+    };
+    println!("{}", tr!("  Running macOS: {}", version));
     if state.state != RunState::Done {
         println!("{}", tr!("\nBuild requirements:"));
         for c in check_requirements(&req) {
@@ -1115,12 +1140,12 @@ async fn status(config: &WsmConfig) -> Result<()> {
     let show = |label: &str, p: &Path| {
         println!("  {label:<22} {} {}", p.display(), if p.exists() { "" } else { tr!("(not there)") });
     };
-    show("Build state", &paths.state);
-    show("Work disk", &paths.work_disk);
+    show(tr!("Build state"), &paths.state);
+    show(tr!("Work disk"), &paths.work_disk);
     show("macOS 27 OpenCore", &paths.working_opencore);
     show("macOS 26 Recovery", &paths.recovery_opencore);
     if let Some(o) = &state.original_opencore {
-        show("OpenCore before build", o);
+        show(tr!("OpenCore before build"), o);
     }
     if paths.recovery_opencore.is_file() {
         println!("{}", tr!("After 'wsm --shutdown', select 'wsm macos27 boot-image recovery' for macOS 26 Recovery or 'wsm macos27 boot-image system' to return."));
@@ -1174,7 +1199,7 @@ async fn build(
         guest.check_sudo()?;
     }
     if start > 0 {
-        println!("{}", tr!("Resuming the macOS 27 build at step {} of {}: {}.", start + 1, STEPS.len(), STEPS[start].label));
+        println!("{}", tr!("Resuming the macOS 27 build at step {} of {}: {}.", start + 1, STEPS.len(), crate::i18n::translate(STEPS[start].label)));
     }
     for (i, s) in STEPS.iter().enumerate().skip(start) {
         println!("[{}/{}] {}...", i + 1, STEPS.len(), crate::i18n::translate(s.label));
@@ -1245,15 +1270,15 @@ async fn preflight(config: &WsmConfig, paths: &BuildPaths, state: &BuildState, g
             // A work disk left by an earlier try is part of the space the build may use.
             g + std::fs::metadata(&paths.work_disk).map(|m| m.len() >> 30).unwrap_or(0)
         }),
-        agent: false,
+        agent: AgentState::Unavailable,
         macos_version: None,
         guest_free_gib: None,
         autologin: None,
         kdk: state.kdk.as_deref().map(check_kdk).unwrap_or(KdkCheck::NotGiven),
     };
-    req.agent = crate::ensure_guest_ready(config).await;
-    if req.agent {
-        req.macos_version = wait_for_macos(guest, 5).await;
+    if let Some(reply) = crate::ensure_guest_reply(config, None).await {
+        req.agent = AgentState::Ready;
+        req.macos_version = wait_for_version(&guest.agent, 5, Some(reply)).await;
         guest.check_sudo()?;
         let probe = guest.agent.exec_shell(
             "df -g / | awk 'NR==2 {print $4}'; [ -f /private/etc/kcpassword ] && echo autologin-on || echo autologin-off",
@@ -1426,7 +1451,7 @@ async fn guest_step(s: &Step, config: &WsmConfig, state: &BuildState, guest: &Gu
         };
         match after_run(parse_build_output(&out, s.id).as_ref(), attempt, reboots) {
             AfterRun::Done => return Ok(()),
-            AfterRun::Fail(m) => bail!("{m}"),
+            AfterRun::Fail(m) => bail!("{}", crate::i18n::translate(&m)),
             AfterRun::RetryLater => {
                 if Instant::now() > deadline {
                     bail!("{}", tr!("macOS did not run Orchard's build script"));
@@ -1457,7 +1482,7 @@ async fn guest_step(s: &Step, config: &WsmConfig, state: &BuildState, guest: &Gu
                         AfterPoll::Done => return Ok(()),
                         AfterPoll::Wait(d) => {
                             if !d.is_empty() && d != last {
-                                println!("  {d}");
+                                println!("  {}", crate::i18n::translate(&d));
                                 last = d;
                             }
                         }
@@ -1494,7 +1519,7 @@ async fn remove_26(config: &WsmConfig, yes: bool, password: Option<String>) -> R
     guest.push_scripts()?;
     let dry = parse_remove26_output(&guest.run_script(REMOVE_SCRIPT, "", &[], Duration::from_secs(300))?);
     if !dry.error.is_empty() {
-        bail!("{}", dry.error);
+        bail!("{}", crate::i18n::translate(&dry.error));
     }
     if dry.nothing {
         println!("{}", tr!("macOS 26 is already gone."));
@@ -1517,10 +1542,10 @@ async fn remove_26(config: &WsmConfig, yes: bool, password: Option<String>) -> R
     }
     let done = parse_remove26_output(&guest.run_script(REMOVE_SCRIPT, "--apply", &[], Duration::from_secs(1800))?);
     if !done.ok {
-        bail!("{}", done.error);
+        bail!("{}", crate::i18n::translate(&done.error));
     }
     println!(
-        "{}", tr!("macOS 26 is removed: about {} GB freed inside macOS{}.", done.frees_mb / 1000, if done.recovery_kept { "; Recovery kept" } else { "" }));
+        "{}", tr!("macOS 26 is removed: about {} GB freed inside macOS{}.", done.frees_mb / 1000, if done.recovery_kept { tr!("; Recovery kept") } else { "" }));
     println!("{}", tr!("Run `wsm compact` while macOS is stopped to give the space back to this PC."));
     Ok(())
 }
@@ -1528,6 +1553,75 @@ async fn remove_26(config: &WsmConfig, yes: bool, password: Option<String>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    /// A loopback agent records every RPC until the readiness path returns.
+    async fn readiness_requests(purpose: Probe, ping: Value) -> Vec<Value> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent = AgentClient::with_token(listener.local_addr().unwrap().to_string(), None);
+        let check = async {
+            let reply = ReadyGuest::probe(&agent, purpose).await;
+            if ping["ok"] != true {
+                assert!(reply.is_none());
+            } else if purpose == Probe::Window {
+                reply.unwrap().wake_display_if_needed().await.unwrap();
+            } else {
+                let version = wait_for_version(&agent, 1, reply).await;
+                assert_eq!(version.as_deref(), Some("27.2"));
+            }
+        };
+        tokio::pin!(check);
+        let mut requests = Vec::new();
+        loop {
+            tokio::select! {
+                () = &mut check => return requests,
+                connection = listener.accept() => {
+                    let (mut socket, _) = connection.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&mut socket).read_line(&mut line).await.unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let reply = match request["cmd"].as_str() {
+                        Some("ping") => ping.clone(),
+                        Some("exec") => json!({"ok": true, "exit_code": 0, "stdout": "27.2\n"}),
+                        _ => panic!("unexpected request: {request}"),
+                    };
+                    requests.push(request);
+                    assert!(requests.len() <= 2);
+                    socket.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn build_reuses_readiness_ping_without_touching_the_display() {
+        let ping = json!({"ok": true, "macos": "Version 27.2 (Build 26B123)"});
+        let requests = readiness_requests(Probe::Agent, ping).await;
+        assert_eq!(requests, [json!({"cmd": "ping"})]);
+        let fallback = readiness_requests(Probe::Agent, json!({"ok": true})).await;
+        assert_eq!(fallback[0], json!({"cmd": "ping"}));
+        assert_eq!(fallback[1]["command"], "sw_vers -productVersion");
+    }
+
+    #[tokio::test]
+    async fn window_launch_only_skips_wake_for_a_confirmed_active_display() {
+        let query = json!({"cmd": "ping", "check_display": true});
+        let awake = json!({"ok": true, "display_awake": true});
+        assert_eq!(readiness_requests(Probe::Window, awake).await, [query.clone()]);
+        for reply in [
+            json!({"ok": true}),
+            json!({"ok": true, "display_awake": false}),
+            json!({"ok": true, "display_awake": "true"}),
+        ] {
+            let requests = readiness_requests(Probe::Window, reply).await;
+            assert_eq!(requests[0], query);
+            assert_eq!(requests[1]["command"], "caffeinate");
+            assert_eq!(requests[1]["args"], json!(["-u", "-t", "1"]));
+        }
+        let failure = json!({"ok": false, "display_awake": false});
+        assert_eq!(readiness_requests(Probe::Window, failure).await, [query]);
+    }
 
     #[test]
     fn steps_are_in_upstream_order() {
@@ -1745,12 +1839,27 @@ mod tests {
             windows_host: true,
             reims_vgpu: true,
             host_free_gib: Some(150),
-            agent: true,
+            agent: AgentState::Ready,
             macos_version: Some("26.7.3".into()),
             guest_free_gib: Some(80),
             autologin: Some(true),
             kdk: KdkCheck::Verified(PathBuf::from("KDK.dmg")),
         }
+    }
+
+    #[tokio::test]
+    async fn paused_status_never_connects_to_the_agent() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = AgentClient::with_token(listener.local_addr().unwrap().to_string(), None);
+        let (agent, version) = status_agent(Some(VmState::Paused), &client).await;
+        assert_eq!(agent, AgentState::Paused);
+        assert!(version.is_none());
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let mut r = ready();
+        r.agent = agent;
+        r.macos_version = version;
+        assert!(first_problem(&r).unwrap().contains("wsm resume"));
     }
 
     #[test]
@@ -1765,7 +1874,7 @@ mod tests {
         assert!(with(&|r| r.reims_vgpu = false).contains("reims-vgpu"));
         assert!(with(&|r| r.host_free_gib = Some(99)).contains(&BUILD_FREE_GIB.to_string()));
         assert_eq!(with(&|r| r.host_free_gib = None), tr!("free space on this PC could not be read"));
-        assert!(with(&|r| r.agent = false).contains("orchard-agent"));
+        assert!(with(&|r| r.agent = AgentState::Unavailable).contains("orchard-agent"));
         assert!(with(&|r| r.macos_version = Some("27.2".into())).contains("27.2"));
         assert!(with(&|r| r.macos_version = Some("15.7".into())).contains("15.7"));
         assert!(with(&|r| r.guest_free_gib = Some(10)).contains(&GUEST_FREE_GIB.to_string()));
@@ -1779,7 +1888,7 @@ mod tests {
         assert_eq!(with(&|r| r.kdk = KdkCheck::NotNeeded), "");
         // Without the agent the version checks are not reported at all.
         let mut r = ready();
-        r.agent = false;
+        r.agent = AgentState::Unavailable;
         r.macos_version = None;
         assert_eq!(check_requirements(&r).iter().filter(|c| !c.ok).count(), 1);
     }

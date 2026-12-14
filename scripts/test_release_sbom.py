@@ -7,6 +7,7 @@ import tarfile
 import tempfile
 import tomllib
 import unittest
+import uuid
 import zipfile
 
 import release_sbom as sbom
@@ -26,9 +27,19 @@ class InventoryTests(unittest.TestCase):
             entry.size = len(b"Linux")
             archive.addfile(entry, BytesIO(b"Linux"))
 
+    def test_cyclonedx_attestation_requires_a_serial_number(self):
+        # actions/attest recognizes CycloneDX by these three fields. A build
+        # can generate multiple inventories for the same commit.
+        reports = [sbom.inventory(self.folder, "a" * 40) for _ in range(2)]
+        for report in reports:
+            self.assertEqual(report["bomFormat"], "CycloneDX")
+            self.assertEqual(report["specVersion"], "1.6")
+            serial = report["serialNumber"]
+            self.assertEqual(serial, uuid.UUID(serial).urn)
+        self.assertNotEqual(reports[0]["serialNumber"], reports[1]["serialNumber"])
+
     def test_downloads_members_and_lockfile(self):
         report = sbom.inventory(self.folder, "a" * 40)
-        self.assertEqual(report["bomFormat"], "CycloneDX")
         files = {i["name"]: i for i in report["components"] if i["type"] == "file"}
         self.assertEqual(set(files), set(sbom.DOWNLOADS))
         for name, file in files.items():

@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tarfile
 import tomllib
+import uuid
 import zipfile
 
 
@@ -62,6 +63,7 @@ def inventory(folder, commit):
     return {
         "bomFormat": "CycloneDX",
         "specVersion": "1.6",
+        "serialNumber": uuid.uuid4().urn,
         "version": 1,
         "metadata": {"component": {
             "type": "application",
