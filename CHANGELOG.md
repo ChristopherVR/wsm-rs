@@ -19,6 +19,7 @@ into its GitHub release notes.
 - macOS could not start on the WSL2 backend when `/dev/kvm` was not yet open to the WSL user: the check ran as root, which can always write, so access was never granted and QEMU failed with "Permission denied".
 - A `wsm.toml` pointing to UEFI firmware, a QEMU or a reims-vgpu ROM that no longer exists (for example after removing reims-vgpu) now falls back to the defaults instead of leaving a VM that cannot start.
 - On the WSL2 backend, QEMU's errors are now written to `logs/qemu.log` like on the other backends.
+- `wsm install-os` waited at macOS's first-run setup until its 4-hour limit on the 1280x800 install screen: Setup Assistant's 800x600 card was larger than the three fifths of the screen it accepted. Up to four fifths now counts.
 - On the WSL2 backend, a QMP connection made while another client held QEMU's control socket (during `wsm install-os`, for example) waited forever and left its `wsl.exe` relay running. Hundreds piled up during a long install, until WSL refused new commands (`Wsl/Service/WSAENOBUFS`). The relay is now stopped when the handshake does not finish within 10 seconds.
 
 ### Changed
