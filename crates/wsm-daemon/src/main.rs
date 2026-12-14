@@ -18,8 +18,16 @@ struct Args {
     headless: bool,
 }
 
+fn main() -> Result<()> {
+    // QEMU starts this for each connection macOS makes to the host bridge on the WSL2 backend.
+    if let Some(port) = wsm_core::wsl::relay_port(std::env::args()) {
+        return Ok(wsm_core::wsl::run_tcp_relay(port)?);
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn serve() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
         .init();

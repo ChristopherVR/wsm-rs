@@ -372,9 +372,18 @@ pub fn build_macos_qemu_command_with_graphics(
     let net_queues = vcpus.min(8);
     let (_, agent_port) = split_host_port(&config.daemon.guest_agent_addr);
     let wd_port = config.daemon.webdriver_port;
+    let host_bridge = if is_wsl_kvm {
+        let exe = std::env::current_exe().unwrap_or_else(|_| "wsm.exe".into());
+        wsm_core::wsl::guest_forwards(
+            &exe,
+            &[config.daemon.bridge_drops_port, config.daemon.bridge_webdav_port],
+        )
+    } else {
+        String::new()
+    };
     let netdev = match config.vm.network_mode {
         NetworkMode::UserSlirp => format!(
-            "user,id=net0,hostname=orchard,ipv6=off,hostfwd=tcp:127.0.0.1:{agent_port}-:47901,hostfwd=tcp:127.0.0.1:{wd_port}-:4444"
+            "user,id=net0,hostname=orchard,ipv6=off,hostfwd=tcp:127.0.0.1:{agent_port}-:47901,hostfwd=tcp:127.0.0.1:{wd_port}-:4444{host_bridge}"
         ),
         NetworkMode::Bridged => "bridge,id=net0,br=wsmbr0".to_string(),
         NetworkMode::VirtioVhost => {
@@ -382,7 +391,7 @@ pub fn build_macos_qemu_command_with_graphics(
                 format!("tap,id=net0,vhost=on,queues={net_queues}")
             } else {
                 format!(
-                    "user,id=net0,hostname=orchard,ipv6=off,hostfwd=tcp:127.0.0.1:{agent_port}-:47901,hostfwd=tcp:127.0.0.1:{wd_port}-:4444"
+                    "user,id=net0,hostname=orchard,ipv6=off,hostfwd=tcp:127.0.0.1:{agent_port}-:47901,hostfwd=tcp:127.0.0.1:{wd_port}-:4444{host_bridge}"
                 )
             }
         }
@@ -689,6 +698,9 @@ mod tests {
         let spec = build_macos_qemu_command(&cfg, HostOs::Windows, HypervisorKind::WslKvm);
         let cmd = spec.to_command_line();
         assert!(cmd.contains("pa,id=audio0,server=unix:/mnt/wslg/PulseServer"));
+        // macOS reaches the host bridge on Windows' loopback through a relay, not WSL's.
+        assert!(cmd.contains("guestfwd=tcp:10.0.2.2:47905-cmd:"), "{cmd}");
+        assert!(cmd.contains("__orchard-tcp-relay 47906"), "{cmd}");
         assert!(cmd.contains("hda-duplex,audiodev=audio0"));
         assert!(cmd.contains("usb-host,id=usb-8087-0033,bus=xhci.0,vendorid=0x8087,productid=0x0033"));
         assert!(cmd.contains("usb-host,id=usb-046d-085e,bus=xhci.0,vendorid=0x046d,productid=0x085e"));

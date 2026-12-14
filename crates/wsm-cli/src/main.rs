@@ -868,6 +868,10 @@ async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<()> 
 }
 
 fn main() -> Result<()> {
+    // QEMU starts this for each connection macOS makes to the host bridge on the WSL2 backend.
+    if let Some(port) = wsm_core::wsl::relay_port(std::env::args()) {
+        return Ok(wsm_core::wsl::run_tcp_relay(port)?);
+    }
     // Argument parsing and the command dispatcher need more stack than the 1 MiB main thread
     // Windows gives unoptimized builds, so run them on a thread with a larger stack there.
     // Linux keeps the main thread (8 MiB by default): winit's event loop must run on it.

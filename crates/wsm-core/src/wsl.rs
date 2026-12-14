@@ -176,6 +176,67 @@ pub fn is_in_distro(path: &Path) -> bool {
     s.starts_with("//wsl.localhost/") || s.starts_with("//wsl$/")
 }
 
+/// The hidden first argument `wsm` and `wsmd` answer before anything else: `<RELAY_ARG> <port>`
+/// copies stdin and stdout to a TCP connection to `127.0.0.1:<port>` (see [`guest_forwards`]).
+pub const RELAY_ARG: &str = "__orchard-tcp-relay";
+
+/// QEMU `-netdev user` options that carry macOS's connections to `10.0.2.2:<port>` (QEMU's
+/// address for the host) to wsmd's loopback listeners on Windows.
+///
+/// QEMU runs inside WSL, where `10.0.2.2` is WSL's own loopback. In WSL's default NAT
+/// networking that is not Windows' loopback, where the host bridge listens (file drops,
+/// `wsm install`, host drives), so those connections were refused. For each one, QEMU instead
+/// starts `exe` (a Windows program, through WSL interop) as a relay to that port. The bridge
+/// stays on loopback, and this works the same in NAT and mirrored networking.
+pub fn guest_forwards(exe: &Path, ports: &[u16]) -> String {
+    let exe = format!("'{}'", linux_path(exe).replace('\'', r"'\''"));
+    ports
+        .iter()
+        // QEMU option values double a literal comma.
+        .map(|p| format!(",guestfwd=tcp:10.0.2.2:{p}-cmd:{}", format!("{exe} {RELAY_ARG} {p}").replace(',', ",,")))
+        .collect()
+}
+
+/// The port of a `<RELAY_ARG> <port>` command line, if this process was started as a relay.
+pub fn relay_port(mut args: impl Iterator<Item = String>) -> Option<u16> {
+    let _program = args.next();
+    if args.next()? != RELAY_ARG {
+        return None;
+    }
+    args.next()?.parse().ok()
+}
+
+/// Relay stdin and stdout to `127.0.0.1:port` until the host side closes the connection.
+/// Data is written through as it arrives: the standard stdout buffers up to each newline, which
+/// would hold back HTTP bodies.
+pub fn run_tcp_relay(port: u16) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let to_host = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+    let _ = to_host.set_nodelay(true);
+    let mut up = to_host.try_clone()?;
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n @ 1..) = stdin.read(&mut buf) {
+            if up.write_all(&buf[..n]).is_err() {
+                break;
+            }
+        }
+        let _ = up.shutdown(std::net::Shutdown::Write);
+    });
+    let mut down = to_host;
+    let mut stdout = std::io::stdout().lock();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = down.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        stdout.write_all(&buf[..n])?;
+        stdout.flush()?;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +254,20 @@ mod tests {
         assert!(is_in_distro(Path::new(r"\\wsl.localhost\Orchard\x")));
         assert!(is_in_distro(Path::new(r"\\?\UNC\wsl$\Orchard\x")));
         assert!(!is_in_distro(Path::new(r"C:\x")));
+    }
+
+    #[test]
+    fn guest_forwards_start_the_relay_through_interop() {
+        let f = guest_forwards(Path::new(r"D:\Orchard, Inc\wsm.exe"), &[47905, 47906]);
+        assert_eq!(
+            f,
+            ",guestfwd=tcp:10.0.2.2:47905-cmd:'/mnt/d/Orchard,, Inc/wsm.exe' __orchard-tcp-relay 47905\
+             ,guestfwd=tcp:10.0.2.2:47906-cmd:'/mnt/d/Orchard,, Inc/wsm.exe' __orchard-tcp-relay 47906"
+        );
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
+        assert_eq!(relay_port(args(&["wsm.exe", RELAY_ARG, "47905"])), Some(47905));
+        assert_eq!(relay_port(args(&["wsm.exe", "status"])), None);
+        assert_eq!(relay_port(args(&["wsm.exe", RELAY_ARG, "x"])), None);
     }
 
     #[test]
