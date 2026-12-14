@@ -292,12 +292,13 @@ fn apply_orchard_config(root: &mut Dictionary, id: &MachineIdentity) -> Result<(
         q.insert("ResizeAppleGpuBars".into(), i(-1));
     }
 
-    // Kernel: no kexts, CPUID spoof for the virtual CPU.
+    // Kernel: no kexts, CPUID spoof for the virtual CPU, `kern.hv_vmm_present` hidden.
     {
         let kernel = dict(root, "Kernel")?;
-        for k in ["Add", "Block", "Force", "Patch"] {
+        for k in ["Add", "Block", "Force"] {
             kernel.insert(k.into(), Value::Array(vec![]));
         }
+        kernel.insert("Patch".into(), Value::Array(hide_vmm_patches()));
         let emulate = dict(kernel, "Emulate")?;
         emulate.insert(
             "Cpuid1Data".into(),
@@ -562,6 +563,52 @@ pub fn apply_macos27_sip(root: &mut Dictionary) -> Result<()> {
     let apple = dict(dict(dict(root, "NVRAM")?, "Add")?, APPLE_NVRAM_GUID)?;
     apple.insert("csr-active-config".into(), data(&MACOS27_CSR_ACTIVE_CONFIG));
     Ok(())
+}
+
+/// Kernel patches that make `kern.hv_vmm_present` read 0.
+///
+/// Since macOS 14 the Apple Account service (akd) refuses to provision a machine that reports a
+/// hypervisor: sign-in fails with "An unknown error occurred" and the log shows
+/// `Provisioning failed. No Anisette for you today! AKAnisetteError -8008` before the password
+/// is checked. These swap the names of the `hv_vmm_present` and `hibernatecount` sysctls in the
+/// kernel's string table (both 14 bytes), so the first reads the hibernation count: 0 while
+/// hibernation is off, which orchard-agent's guest settings keep. The kernel itself still sees
+/// the hypervisor CPUID bit. A point release that moves these strings only stops the patch from
+/// matching; OpenCore then boots unpatched. From the Proxmox community (forum.proxmox.com
+/// thread 153301, post 697832).
+fn hide_vmm_patches() -> Vec<Value> {
+    let patch = |comment: &str, min_kernel: &str, find: &[u8], replace: &[u8]| {
+        entry(&[
+            ("Arch", s("x86_64")),
+            ("Base", s("")),
+            ("Comment", s(comment)),
+            ("Count", i(1)),
+            ("Enabled", b(true)),
+            ("Find", data(find)),
+            ("Identifier", s("kernel")),
+            ("Limit", i(0)),
+            ("Mask", data(&[])),
+            ("MaxKernel", s("")),
+            ("MinKernel", s(min_kernel)),
+            ("Replace", data(replace)),
+            ("ReplaceMask", data(&[])),
+            ("Skip", i(0)),
+        ])
+    };
+    vec![
+        patch(
+            "Orchard: kern.hv_vmm_present reads 0 (1 of 2)",
+            "20.4.0",
+            b"hibernatehidready\0hibernatecount\0",
+            b"hibernatehidready\0hv_vmm_present\0",
+        ),
+        patch(
+            "Orchard: kern.hv_vmm_present reads 0 (2 of 2)",
+            "22.0.0",
+            b"boot session UUID\0hv_vmm_present\0",
+            b"boot session UUID\0hibernatecount\0",
+        ),
+    ]
 }
 
 /// Child dictionary `key` of `parent`, created when missing.
@@ -988,6 +1035,24 @@ mod tests {
         assert_eq!(get(&v, &[bq[0], bq[1], "ResizeAppleGpuBars"]), &i(-1));
         assert_eq!(get(&v, &["Kernel", "Add"]), &Value::Array(vec![]));
         assert_eq!(get(&v, &["Kernel", "Quirks", "XhciPortLimit"]), &b(false));
+        let patches = get(&v, &["Kernel", "Patch"]).as_array().unwrap();
+        assert_eq!(patches.len(), 2);
+        let field = |n: usize, k: &str| patches[n].as_dictionary().unwrap()[k].clone();
+        for n in 0..2 {
+            let (find, replace) = (field(n, "Find"), field(n, "Replace"));
+            let (find, replace) = (find.as_data().unwrap(), replace.as_data().unwrap());
+            assert_eq!(find.len(), replace.len(), "a kernel patch must keep the length");
+            assert_eq!(field(n, "Identifier"), s("kernel"));
+            assert_eq!(field(n, "Enabled"), b(true));
+        }
+        assert_eq!(
+            field(0, "Replace").as_data().unwrap(),
+            &b"hibernatehidready\0hv_vmm_present\0"[..]
+        );
+        assert_eq!(
+            field(1, "Find").as_data().unwrap(),
+            &b"boot session UUID\0hv_vmm_present\0"[..]
+        );
         assert_eq!(
             get(&v, &["Kernel", "Quirks", "ProvideCurrentCpuInfo"]),
             &b(true)
