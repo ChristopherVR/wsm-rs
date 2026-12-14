@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.16] - 2026-12-14
 
 ### Added
 - Command and option help, prompts, status messages and CLI errors are available in 12 languages. Set `WSM_LANG` to choose a language.
