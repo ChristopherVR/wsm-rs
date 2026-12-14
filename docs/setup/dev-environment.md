@@ -45,7 +45,7 @@ wsm update
 
 The Command Line Tools are already installed if you installed `orchard-agent`.
 
-`wsm install` on an Xcode `.xip` expands it into macOS, installs Xcode and runs its first-launch setup. `wsm run Xcode` checks again each time (`xcodebuild -checkFirstLaunchStatus`) and installs Xcode's additional components when they are missing, for example after Xcode updates itself from the App Store, so Xcode does not stop at its "Install additional components" password dialog. This needs `sudo` without a password in macOS; otherwise Xcode asks for your password once. `wsm run Xcode` also warns when macOS has less than 8192 MiB of memory.
+`wsm install` expands an Xcode archive in macOS. Open `wsm run Xcode` to review the license and finish installing components, including after updates. For unattended setup, `wsm install Xcode.xip --accept-xcode-license` explicitly accepts the license for that installation only and requires passwordless sudo. `wsm run Xcode` also warns when macOS has less than 8192 MiB of memory.
 
 iOS Simulator devices are tuned for a VM without a GPU (Reduce Motion and Transparency, background indexing and analysis off) however they are started: `wsm ios boot`, Xcode's Run button, the Simulator menu or `simctl`. `orchard-agent` checks for newly booted devices every 20 seconds and tunes each device once. Building SwiftUI apps with the Command Line Tools works today (the [Swift and Xcode tutorial](../tutorials/xcode-and-swift.md) builds an example in about 3 seconds from a host folder). Full Xcode and the iOS Simulator have **not been verified end to end** yet, because Xcode requires an Apple ID download. Xcode 26 needs macOS 26 Tahoe.
 

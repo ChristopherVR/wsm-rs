@@ -51,7 +51,9 @@ Most people only need the install command above. The files below are for manual 
 | `orchard-linux-x64.tar.gz` | Linux x86_64: `wsm` and `wsmd`. Needs glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora 36+) and QEMU and OVMF from your distribution. |
 | `orchard-agent-macos-x86_64` | The helper that runs inside macOS. `wsm install-os` downloads it and checks its hash; you never need it by hand. |
 | `install.ps1`, `install.sh` | The installers that the commands above run. |
-| `SHA256SUMS.txt` | Checksums of every file. |
+| `SHA256SUMS.txt` | Checksums of the five downloads, the inventory and its SBOM attestation. |
+| `orchard.cdx.json` | CycloneDX inventory of the downloads, files inside the archives and locked Rust packages. |
+| `orchard-provenance.sigstore.json`, `orchard-sbom.sigstore.json` | Attestation bundles for offline verification. |
 
 ## Requirements
 
@@ -66,6 +68,8 @@ Windows: `Get-FileHash orchard-windows-x64.zip -Algorithm SHA256`
 Linux: `sha256sum -c --ignore-missing SHA256SUMS.txt`
 
 Compare the result with `SHA256SUMS.txt`. The installers do this check automatically.
+
+To verify the build provenance, run `gh attestation verify SHA256SUMS.txt --repo ChristopherVR/wsm-rs --signer-workflow ChristopherVR/wsm-rs/.github/workflows/release.yml`. See [offline verification](https://christophervr.github.io/wsm-rs/install/manual/#verify-build-provenance) for the downloaded bundles.
 
 ## Licenses
 

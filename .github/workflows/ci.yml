@@ -24,6 +24,9 @@ jobs:
       - name: Test macOS 27 guest helpers
         run: bash scripts/test-macos27.sh
 
+      - name: Test release inventory with local files
+        run: python3 scripts/test_release_sbom.py
+
       - name: Verify zero em-dashes across repository
         run: |
           if grep -rn --include="*.md" --include="*.rs" --include="*.toml" --include="*.yml" $'\xe2\x80\x94' .; then

@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::agent::{AgentClient, InstalledGuestApp};
-use crate::shortcuts::ShortcutSyncReport;
+use crate::agent::{AgentClient, InstalledGuestApp, visible_icon};
+use crate::shortcuts::{ShortcutSyncReport, app_user_model_id};
+use wsm_core::config::write_file_atomically;
 
 /// Icon edge requested from the agent for launchers.
 pub const LAUNCHER_ICON_SIZE: u32 = 128;
@@ -21,14 +22,7 @@ pub const LAUNCHER_ICON_SIZE: u32 = 128;
 /// name, and `StartupWMClass`.
 pub fn host_app_id(app: Option<&str>) -> String {
     match app {
-        Some(name) => {
-            let clean: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-            if clean.is_empty() {
-                "Orchard.macOS.App".to_string()
-            } else {
-                format!("Orchard.macOS.App.{clean}")
-            }
-        }
+        Some(name) => app_user_model_id(name),
         None => "Orchard.macOS.Desktop".to_string(),
     }
 }
@@ -151,14 +145,13 @@ pub fn install_linux_launcher(
         .with_context(|| format!("creating {}", apps_dir.display()))?;
 
     let icon_file = match icon_bgra {
-        Some((size, bgra)) if bgra.len() == size as usize * size as usize * 4 => {
+        Some((size, bgra)) if visible_icon(size, bgra) => {
             let dir = icons_root
                 .join("hicolor")
                 .join(format!("{size}x{size}"))
                 .join("apps");
-            std::fs::create_dir_all(&dir)?;
             let path = dir.join(format!("{app_id}.png"));
-            std::fs::write(&path, encode_png_rgba(size, size, &bgra_to_rgba(bgra))?)?;
+            write_file_atomically(&path, &encode_png_rgba(size, size, &bgra_to_rgba(bgra))?)?;
             Some(path)
         }
         _ => None,
@@ -192,7 +185,7 @@ pub fn install_linux_launcher(
         app_value = entry_value(app),
     );
     let desktop_file = apps_dir.join(format!("{app_id}.desktop"));
-    std::fs::write(&desktop_file, content)
+    write_file_atomically(&desktop_file, content.as_bytes())
         .with_context(|| format!("writing {}", desktop_file.display()))?;
     #[cfg(unix)]
     {
@@ -292,6 +285,7 @@ mod tests {
     fn app_ids_match_the_windows_scheme() {
         assert_eq!(host_app_id(Some("Safari")), "Orchard.macOS.App.Safari");
         assert_eq!(host_app_id(Some("Visual Studio Code")), "Orchard.macOS.App.VisualStudioCode");
+        assert_ne!(host_app_id(Some("メモ")), host_app_id(Some("時計")));
         assert_eq!(host_app_id(None), "Orchard.macOS.Desktop");
     }
 

@@ -104,7 +104,7 @@ Some release downloads also contain third-party software (QEMU and OVMF/EDK2 in 
 
 ## Releases
 
-Maintainers publish a release by adding a section for the version to `CHANGELOG.md`, bumping `version` in `Cargo.toml`, and pushing a `v*` tag. The release workflow builds the downloads, the installers, `SHA256SUMS.txt`, the QEMU source for the Windows zip, and the Docker image on GHCR, and copies the changelog section into the GitHub release notes. See [Release notes](release-notes.md).
+Add user-facing changes under `## [Unreleased]` in `CHANGELOG.md`. After CI passes on a qualifying push to `main`, the automatic release workflow bumps the version, dates the notes and pushes a `v*` tag. The tag triggers builds of the downloads and the Docker image. The release job generates a CycloneDX inventory, checksums and [GitHub artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations). Test inventory generation locally with `python3 scripts/test_release_sbom.py` (Python 3.11 or later). See [Release notes](release-notes.md).
 
 ## Credits
 

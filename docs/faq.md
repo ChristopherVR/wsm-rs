@@ -123,7 +123,7 @@ To sign macOS in to your Apple Account once, run `wsm apple-id sign-in` (see [Si
 
 ### Can I use Xcode?
 
-The Xcode Command Line Tools work: you can build Swift and SwiftUI apps from a host folder. `wsm install Xcode_<version>.xip` installs full Xcode and runs its first-launch setup, but full Xcode has not been verified end to end, because it needs an Apple ID to download. See [Build apps with Swift and Xcode](tutorials/xcode-and-swift.md).
+The Xcode Command Line Tools work: you can build Swift and SwiftUI apps from a host folder. `wsm install Xcode_<version>.xip` installs full Xcode and leaves license review and setup to Xcode by default. However, full Xcode has not been verified end to end, because it needs an Apple ID to download. See [Build apps with Swift and Xcode](tutorials/xcode-and-swift.md).
 
 ## Graphics
 

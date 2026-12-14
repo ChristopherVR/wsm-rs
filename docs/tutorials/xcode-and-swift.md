@@ -101,15 +101,10 @@ Apple distributes Xcode as a `.xip` archive that you download with an Apple ID; 
    wsm install ./Xcode_16.4.xip
    ```
 
-   `wsm install` copies the archive into macOS, expands it with `xip --expand`, copies `Xcode.app` to `/Applications`, and then runs Xcode's first-launch steps: `xcode-select -s` to make it the active developer directory, `xcodebuild -license accept`, `xcodebuild -runFirstLaunch`, `DevToolsSecurity -enable`, and adding your user to the `_developer` group.
+   Orchard expands the archive in macOS and copies Xcode to `/Applications`.
+4. Run `wsm run Xcode` to review the license and install any required components. After an update Xcode may prompt again.
 
-These first-launch steps use `sudo -n`. If your macOS account needs a password for `sudo`, they are skipped silently. In that case open a macOS shell with `wsm shell` and run them yourself (`sudo` asks for your macOS password):
-
-```bash
-sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
-sudo xcodebuild -license accept
-sudo xcodebuild -runFirstLaunch
-```
+For unattended setup, use `wsm install ./Xcode_16.4.xip --accept-xcode-license` only if you agree to the license for that installation. The flag runs the license acceptance and first-launch commands with noninteractive sudo, selects the developer directory and requests developer tool access for the current guest user. If setup fails, open Xcode to finish. Orchard does not save consent for future installations.
 
 Then build projects from the host with `xcodebuild`, from the project folder:
 

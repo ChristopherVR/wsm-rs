@@ -19,10 +19,11 @@ Apple's iOS Simulator runs iPhone and iPad apps, and Mobile Safari, on a Mac. Or
 Without Xcode every `wsm ios` command stops with instructions:
 
 ```text
-The iOS Simulator comes with full Xcode, which is not installed in macOS (only the Command Line Tools are).
+The iOS Simulator needs full Xcode. The active developer tools cannot find simctl.
   1. Download Xcode (.xip) from https://developer.apple.com/download/all/ with your Apple ID.
-  2. wsm install Xcode_<version>.xip      (installs it and runs its first-launch setup)
-  3. wsm ios setup                        (downloads the iOS Simulator runtime)
+  2. wsm install Xcode_<version>.xip      (installs Xcode)
+  3. wsm run Xcode                        (review the license and finish setup)
+  4. wsm ios setup                        (downloads the iOS Simulator runtime)
 ```
 
 ## Commands

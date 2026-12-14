@@ -65,6 +65,54 @@ pub fn run_seamless_app_viewer(
     })
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PopupWin {
+    id: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    menubar_child: bool,
+}
+
+#[cfg(any(windows, test))]
+impl PopupWin {
+    // The guest may report shadow bounds beyond the screen. Display and hit-test
+    // exactly the same visible pixels, including when the left or top was clipped.
+    fn clip_to_frame(&mut self, width: u32, height: u32) -> bool {
+        let right = (i64::from(self.x) + i64::from(self.w)).min(i64::from(width));
+        let bottom = (i64::from(self.y) + i64::from(self.h)).min(i64::from(height));
+        self.x = self.x.max(0);
+        self.y = self.y.max(0);
+        self.w = (right - i64::from(self.x)).max(0) as u32;
+        self.h = (bottom - i64::from(self.y)).max(0) as u32;
+        self.w > 0 && self.h > 0
+    }
+
+    /// Project both edges independently so adjacent panels meet at fractional scales.
+    fn client_rect(
+        self,
+        layout: PresentLayout,
+        client: (i32, i32),
+        crop: (u32, u32, u32, u32),
+    ) -> (i32, i32, i32, i32) {
+        let (x, y, w, h) = crop;
+        let (ox, oy, vw, vh) = match layout {
+            PresentLayout::OneToOne { ox } => (ox as f64, 0.0, w as f64, h as f64),
+            PresentLayout::Fit => compute_viewport_rect(client.0, client.1, w, h),
+            PresentLayout::Stretch => (0.0, 0.0, client.0 as f64, client.1 as f64),
+        };
+        let sx = vw / w.max(1) as f64;
+        let sy = vh / h.max(1) as f64;
+        let left = ox + (self.x as f64 - x as f64) * sx;
+        let top = oy + (self.y as f64 - y as f64) * sy;
+        let width = (left + self.w as f64 * sx).round() - left.round();
+        let height = (top + self.h as f64 * sy).round() - top.round();
+        (left.round() as i32, top.round() as i32, width.max(1.0) as i32, height.max(1.0) as i32)
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     use std::collections::{HashMap, HashSet};
@@ -83,7 +131,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateBitmap, CreateSolidBrush,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, CreateBitmap, CreateSolidBrush,
         DIB_RGB_COLORS, DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW, HALFTONE,
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SRCCOPY,
         ScreenToClient, SetBrushOrgEx, SetDIBitsToDevice, SetStretchBltMode, StretchDIBits,
@@ -293,16 +341,6 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         y1: u32,
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct PopupWin {
-        id: u32,
-        x: i32,
-        y: i32,
-        w: u32,
-        h: u32,
-        menubar_child: bool,
-    }
-
     struct FrameState {
         width: u32,
         height: u32,
@@ -359,8 +397,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         held_keys: Mutex<HashSet<u32>>,
         held_buttons: AtomicU8,
         last_ptr_xy: Mutex<(u16, u16)>,
-        // Guest origin (gx, gy) for each non-activating menu/popup overlay HWND
-        overlay_origins: Mutex<HashMap<isize, (i32, i32, bool)>>,
+        // Visible guest source rectangle and menu-bar flag for each overlay HWND.
+        overlay_origins: Mutex<HashMap<isize, (i32, i32, u32, u32, bool)>>,
         menubar_click_at: Mutex<Option<Instant>>,
         is_seamless: bool,
         borderless: bool,
@@ -1565,13 +1603,20 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             (cw, ch)
         };
 
+        let mut bounds = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut bounds) }.is_err() || bounds.right <= 0 || bounds.bottom <= 0 {
+            return;
+        }
         if let Some(dev) = dcomp_dev {
             apply_opaque_and_round_corners(scratch, cw, ch, radius);
             if dcomp_surf.is_none() {
                 *dcomp_surf = dev.create_surface(hwnd, cw as u32, ch as u32);
             }
             if let Some(surf) = dcomp_surf.as_mut()
-                && surf.present_bgra(dev, cw as u32, ch as u32, scratch, 0.0, 0.0, 1.0, 1.0)
+                && surf.present_bgra(
+                    dev, cw as u32, ch as u32, scratch, 0.0, 0.0,
+                    bounds.right as f32 / cw as f32, bounds.bottom as f32 / ch as f32,
+                )
             {
                 return;
             }
@@ -1593,19 +1638,20 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             };
             let hdc = GetDC(Some(hwnd));
             if !hdc.is_invalid() {
-                let _ = SetDIBitsToDevice(
+                let _ = StretchDIBits(
                     hdc,
                     0,
                     0,
-                    cw as u32,
-                    ch as u32,
+                    bounds.right,
+                    bounds.bottom,
                     0,
                     0,
-                    0,
-                    ch as u32,
-                    scratch.as_ptr() as *const _,
+                    cw as i32,
+                    ch as i32,
+                    Some(scratch.as_ptr() as *const _),
                     &bmi,
                     DIB_RGB_COLORS,
+                    SRCCOPY,
                 );
                 let _ = ReleaseDC(Some(hwnd), hdc);
             }
@@ -1998,9 +2044,19 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             .lock()
                             .ok()
                             .and_then(|m| m.get(&(hwnd.0 as isize)).copied());
-                        if let Some((ox, oy, is_menubar)) = origin {
+                        if let Some((ox, oy, width, height, is_menubar)) = origin {
                             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
                             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                            let mut bounds = RECT::default();
+                            if GetClientRect(hwnd, &mut bounds).is_err() {
+                                return LRESULT(0);
+                            }
+                            let Some((cx, cy)) = map_client_to_source(
+                                PresentLayout::Stretch, cx, cy, bounds.right, bounds.bottom,
+                                width, height, true,
+                            ) else {
+                                return LRESULT(0);
+                            };
                             let (fw, fh) = s
                                 .fb
                                 .lock()
@@ -2720,9 +2776,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     // Menu shortcut show it.
     if let (Some(app_name), Some((sz, pixels))) = (&opts.seamless_app, &fetched_icon) {
         let ico = wsm_integration::shortcuts::app_icon_ico_path(app_name);
-        if !ico.is_file() {
-            let _ = crate::agent_client::write_bgra_as_ico(*sz, pixels, &ico);
-        }
+        let _ = crate::agent_client::write_bgra_as_ico(*sz, pixels, &ico);
     }
 
     let app_icon = unsafe {
@@ -2950,6 +3004,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     // Only a top-level seamless window with an agent sends focus requests worth waiting for.
     let focus_waits = opts.seamless_app.is_some() && agent.is_some() && !is_child_viewer;
     if let (Some(app_name), Some(ag)) = (opts.seamless_app.clone(), agent.clone()) {
+        let app_hwnd = hwnd.0 as isize;
         let fb_act = Arc::clone(&fb);
         let frame_tx_act = frame_tx.clone();
         std::thread::spawn(move || {
@@ -2967,7 +3022,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 while let Ok(more) = agent_rx.try_recv() {
                     handle_ev(more);
                 }
-                if want_focus && !is_child_viewer {
+                // A resize can delay this request past an Alt+Tab to another application.
+                if want_focus && !is_child_viewer && unsafe { GetForegroundWindow() }.0 as isize == app_hwnd {
                     let _ = ag.focus_app(&app_name);
                     // macOS raises the app's windows just after activation returns.
                     std::thread::sleep(Duration::from_millis(60));
@@ -3208,7 +3264,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             NEEDS_FOCUS.store(true, Ordering::Relaxed);
         }
         was_foreground = is_foreground;
-        if NEEDS_FOCUS.swap(false, Ordering::Relaxed) {
+        if NEEDS_FOCUS.swap(false, Ordering::Relaxed) && is_foreground {
             FOCUS_PENDING.store(focus_waits, Ordering::SeqCst);
             let _ = agent_tx.send(AgentAction::Focus);
         }
@@ -3963,7 +4019,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             && last_overlay_tick.elapsed() >= Duration::from_millis(32)
         {
             last_overlay_tick = Instant::now();
-            let (mb_x0, mb_x1, mb_h, popups, crop_opt, dragging_win) = {
+            let (mb_x0, mb_x1, mb_h, mut popups, crop_opt, dragging_win, fb_size) = {
                 let mut g = fb.lock().unwrap_or_else(|e| e.into_inner());
                 g.menubar_dirty = false;
                 (
@@ -3973,26 +4029,18 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     g.active_popups.clone(),
                     g.crop,
                     g.in_size_move,
+                    (g.width, g.height),
                 )
             };
 
-            // Hide floating menu bar immediately while the user is moving or resizing the window
-            if dragging_win {
-                if let Some(ov) = menubar_ov.as_mut()
-                    && ov.visible
-                {
-                    unsafe {
-                        let _ = ShowWindow(ov.hwnd, SW_HIDE);
-                    }
-                    ov.visible = false;
-                }
-                menubar_hover_until = None;
-                continue;
-            }
-
+            popups.retain_mut(|p| p.clip_to_frame(fb_size.0, fb_size.1));
             let is_fg = unsafe { GetForegroundWindow() == hwnd };
-            let visible_and_open =
-                unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+            let visible_and_open = is_fg && !dragging_win
+                && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+            if !visible_and_open {
+                menubar_hover_until = None;
+                menubar_edge_since = None;
+            }
             let mut wr = RECT::default();
             let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
             let mut cur = POINT::default();
@@ -4017,7 +4065,6 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
             let shown_now = menubar_ov.as_ref().map(|o| o.visible).unwrap_or(false);
             let mut over_space = visible_and_open
-                && (is_fg || shown_now)
                 && cur.x >= wr.left
                 && cur.x < wr.right
                 && if room_above {
@@ -4060,7 +4107,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 .unwrap_or(false);
 
             let now = Instant::now();
-            if over_space || over_bar || has_mb_dropdown || recent_click {
+            if visible_and_open && (over_space || over_bar || has_mb_dropdown || recent_click) {
                 menubar_hover_until = Some(now + Duration::from_millis(250));
             }
             let want_bar = visible_and_open
@@ -4098,7 +4145,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         }
                     }
                     if let Ok(mut map) = shared.overlay_origins.lock() {
-                        map.insert(ov.hwnd.0 as isize, (mb_x0 as i32, 0, true));
+                        map.insert(ov.hwnd.0 as isize, (mb_x0 as i32, 0, bar_w as u32, bar_h as u32, true));
                     }
                     if let Ok(p) = main_presenter.lock() {
                         present_overlay_crop(
@@ -4142,20 +4189,30 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 }
             }
 
-            if visible_and_open && is_fg {
+            let mut client = RECT::default();
+            let mut origin = POINT::default();
+            if visible_and_open
+                && unsafe { GetClientRect(hwnd, &mut client) }.is_ok()
+                && unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool()
+            {
+                let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
                 for pop in &popups {
-                    let (px, py) = if pop.menubar_child {
+                    let (px, py, pw_i, ph_i) = if pop.menubar_child {
                         (
                             menubar_strip_pos.0 + (pop.x - mb_x0 as i32),
                             menubar_strip_pos.1 + pop.y,
+                            pop.w as i32,
+                            pop.h as i32,
                         )
                     } else if let Some(c) = crop_opt {
-                        (wr.left + (pop.x - c.x as i32), wr.top + (pop.y - c.y as i32))
+                        let layout = present_layout(use_dcomp, true, zoomed, false, client.right, c.w as i32);
+                        let (x, y, w, h) = pop.client_rect(
+                            layout, (client.right, client.bottom), (c.x, c.y, c.w, c.h),
+                        );
+                        (origin.x + x, origin.y + y, w, h)
                     } else {
-                        (pop.x, pop.y)
+                        (origin.x + pop.x, origin.y + pop.y, pop.w as i32, pop.h as i32)
                     };
-                    let pw_i = pop.w as i32;
-                    let ph_i = pop.h as i32;
                     let entry = popup_ovs.entry(pop.id).or_insert_with(|| {
                         let h = create_overlay_hwnd(px, py, pw_i, ph_i).unwrap_or_default();
                         OverlayWin {
@@ -4188,7 +4245,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         }
                     }
                     if let Ok(mut map) = shared.overlay_origins.lock() {
-                        map.insert(entry.hwnd.0 as isize, (pop.x, pop.y, false));
+                        map.insert(entry.hwnd.0 as isize, (pop.x, pop.y, pop.w, pop.h, false));
                     }
                     if let Ok(p) = main_presenter.lock() {
                         present_overlay_crop(
@@ -5153,7 +5210,7 @@ pub(crate) fn syschar_should_type(unit: u32, altgr_active: bool, ctrl_down: bool
 #[cfg(test)]
 mod tests {
     use super::{
-        ChildWindowRole, DESKTOP_TOP_BAND, PresentLayout, ResizeEdge, accumulate_wheel,
+        ChildWindowRole, DESKTOP_TOP_BAND, PopupWin, PresentLayout, ResizeEdge, accumulate_wheel,
         choose_rfb_security, classify_same_app_child, compute_aspect_locked_rect,
         compute_desktop_initial_size, compute_viewport_rect, desktop_resize_hit, discard_exact,
         feed_utf16_unit, fit_aspect_rect_within, is_altgr_synthetic_ctrl, map_client_to_source,
@@ -5165,6 +5222,46 @@ mod tests {
         syschar_should_type,
     };
     use crate::agent_client::GuestWindowInfo;
+
+    #[test]
+    fn popup_clips_all_four_edges_and_skips_invisible_windows() {
+        let mut p = PopupWin { id: 1, x: -30, y: -15, w: 210, h: 95, menubar_child: false };
+        assert!(p.clip_to_frame(160, 70));
+        assert_eq!((p.x, p.y, p.w, p.h), (0, 0, 160, 70));
+        assert!(!PopupWin { x: -160, ..p }.clip_to_frame(160, 70));
+        assert!(!PopupWin { y: 70, ..p }.clip_to_frame(160, 70));
+        assert!(!PopupWin { x: i32::MAX, w: u32::MAX, ..p }.clip_to_frame(160, 70));
+    }
+
+    #[test]
+    fn popup_projection_matches_letterboxed_app_and_input() {
+        let p = PopupWin { id: 1, x: 200, y: 150, w: 200, h: 100, menubar_child: false };
+        let crop = (100, 50, 800, 600);
+        let client = (1600, 900);
+        let (x, y, w, h) = p.client_rect(PresentLayout::Fit, client, crop);
+        assert_eq!((x, y, w, h), (350, 150, 300, 150));
+        // The same point resolves to the same guest pixel through either window.
+        for (cx, cy) in [(0, 0), (150, 75), (299, 149)] {
+            let (rx, ry) = map_client_to_source(
+                PresentLayout::Fit, x + cx, y + cy, client.0, client.1, crop.2, crop.3, false,
+            ).unwrap();
+            let (dx, dy) = map_client_to_source(
+                PresentLayout::Stretch, cx, cy, w, h, p.w, p.h, true,
+            ).unwrap();
+            assert_eq!((rx + crop.0 as i32, ry + crop.1 as i32), (p.x + dx, p.y + dy));
+        }
+        assert_eq!(p.client_rect(PresentLayout::Stretch, client, crop), (200, 150, 400, 150));
+        assert_eq!(p.client_rect(PresentLayout::OneToOne { ox: 0 }, client, crop), (100, 100, 200, 100));
+    }
+
+    #[test]
+    fn fractional_scale_keeps_adjacent_popup_edges_together() {
+        let p = PopupWin { id: 1, x: 9, y: 12, w: 101, h: 80, menubar_child: false };
+        let next = PopupWin { id: 2, x: 110, ..p };
+        let project = |popup: PopupWin| popup.client_rect(PresentLayout::Fit, (1000, 750), (0, 0, 800, 600));
+        let (x, _, width, _) = project(p);
+        assert_eq!(x + width, project(next).0);
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn mk(id: u32, owner: &str, title: &str, x: i32, y: i32, w: u32, h: u32, layer: i32) -> GuestWindowInfo {

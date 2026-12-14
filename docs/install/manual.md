@@ -33,7 +33,9 @@ Open the [latest release](https://github.com/ChristopherVR/wsm-rs/releases/lates
 | `orchard-windows-x64.zip` | Windows x64: `wsm.exe`, `wsmd.exe`, `install.ps1`, `INSTALL.txt`, the README and license files. QEMU is installed separately (Step 5). |
 | `orchard-linux-x64.tar.gz` | Linux x86_64: `wsm` and `wsmd`. Needs glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora 36+) and QEMU and OVMF from your distribution. |
 | `install.ps1`, `install.sh` | The installer scripts that the one-line commands run. |
-| `SHA256SUMS.txt` | SHA-256 checksums of every file in the release. |
+| `SHA256SUMS.txt` | SHA-256 checksums of the downloads and inventory, including its SBOM attestation when present. |
+| `orchard.cdx.json` | CycloneDX inventory of the five downloads, archive contents and locked Rust packages. |
+| `orchard-provenance.sigstore.json`, `orchard-sbom.sigstore.json` | GitHub attestation bundles for releases that include the inventory. |
 
 Also download `SHA256SUMS.txt`.
 
@@ -56,6 +58,22 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 
 Do not use the file if the checksum does not match.
+
+### Verify build provenance
+
+For releases that include the inventory, use the [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) to check that the Orchard release workflow produced your download. Replace the zip name with the file you downloaded.
+
+```sh
+gh attestation verify orchard-windows-x64.zip --repo ChristopherVR/wsm-rs --signer-workflow ChristopherVR/wsm-rs/.github/workflows/release.yml
+```
+
+For offline verification, fetch the trusted roots on a connected machine using `gh attestation trusted-root > trusted_root.jsonl`. Transfer that file securely along with the download and `orchard-provenance.sigstore.json`. On the offline machine run
+
+```sh
+gh attestation verify orchard-windows-x64.zip --repo ChristopherVR/wsm-rs --signer-workflow ChristopherVR/wsm-rs/.github/workflows/release.yml --bundle orchard-provenance.sigstore.json --custom-trusted-root trusted_root.jsonl
+```
+
+The same command verifies `SHA256SUMS.txt` or `orchard.cdx.json` when you substitute that filename for the zip. The separate `orchard-sbom.sigstore.json` binds the inventory to the two archives, two installer scripts and macOS agent. The inventory covers all entries in `Cargo.lock`, including build, development and platform-specific dependencies. It excludes software installed separately, such as QEMU, firmware and macOS.
 
 ## Step 4: Extract and put `wsm` on your `PATH`
 

@@ -232,10 +232,8 @@ pub fn is_xcode_target(target: &str) -> bool {
 /// 8 GB guidance).
 pub const XCODE_MIN_MEMORY_MB: u64 = 8192;
 
-/// Before opening Xcode: warn when macOS has less memory than Xcode needs, and finish Xcode's
-/// first-launch setup (also needed after every Xcode update) so Xcode does not stop at the
-/// "Install additional components" password dialog. Never fatal.
-pub fn prepare_xcode_launch(config: &WsmConfig, agent: &AgentClient, target: &str) {
+/// Xcode presents its own license and component dialogs, including after an update.
+pub fn prepare_xcode_launch(config: &WsmConfig) {
     if config.vm.memory_mb < XCODE_MIN_MEMORY_MB {
         eprintln!(
             "warning: macOS has {} MB of memory; Xcode works best with at least {XCODE_MIN_MEMORY_MB} MB. \
@@ -243,52 +241,7 @@ pub fn prepare_xcode_launch(config: &WsmConfig, agent: &AgentClient, target: &st
             config.vm.memory_mb
         );
     }
-    let check = [("ORCHARD_XCODE", target), ("ORCHARD_CHECK_ONLY", "1")];
-    match agent.exec_shell_env(XCODE_FIRST_LAUNCH_SCRIPT, &check, Duration::from_secs(30)) {
-        Ok(r) if r.stdout.trim() == "NEEDED" => {}
-        _ => return,
-    }
-    println!(
-        "Xcode needs its first-launch components (first start or after an update); installing them..."
-    );
-    let env = [("ORCHARD_XCODE", target)];
-    match agent.exec_shell_env(XCODE_FIRST_LAUNCH_SCRIPT, &env, Duration::from_secs(900)) {
-        Ok(r) if r.timed_out => eprintln!("warning: Xcode's first-launch setup did not finish in 15 minutes."),
-        Ok(r) => match r.stdout.trim() {
-            "INSTALLED" | "READY" => println!("Xcode's components are installed."),
-            "NEEDS_ADMIN" => println!(
-                "Xcode will ask for your macOS password to install its components \
-                 (passwordless sudo is not set up)."
-            ),
-            other => eprintln!(
-                "warning: Xcode's first-launch setup failed ({other}): {}",
-                r.stderr.trim()
-            ),
-        },
-        Err(e) => eprintln!("warning: could not run Xcode's first-launch setup: {e:#}"),
-    }
 }
-
-/// Finds the Xcode bundle (`$ORCHARD_XCODE` if it is a path, else the default and versioned
-/// bundles in /Applications), checks `xcodebuild -checkFirstLaunchStatus`, and runs the
-/// first-launch setup with `sudo -n` when needed. With `$ORCHARD_CHECK_ONLY=1` it only prints
-/// `NEEDED` or `READY`. Prints `NOXCODE` when no Xcode is installed.
-const XCODE_FIRST_LAUNCH_SCRIPT: &str = r#"setopt NULL_GLOB
-a=""
-case "$ORCHARD_XCODE" in
-  /*.app|/*.app/) a="${ORCHARD_XCODE%/}" ;;
-  *) for c in "/Applications/${ORCHARD_XCODE%.app}.app" /Applications/Xcode.app /Applications/Xcode-*.app(On) /Applications/Xcode*.app; do
-       [[ -x "$c/Contents/Developer/usr/bin/xcodebuild" ]] && { a="$c"; break; }
-     done ;;
-esac
-x="$a/Contents/Developer/usr/bin/xcodebuild"
-[[ -n "$a" && -x "$x" ]] || { echo NOXCODE; exit 0; }
-if "$x" -checkFirstLaunchStatus >/dev/null 2>&1; then echo READY; exit 0; fi
-[[ "${ORCHARD_CHECK_ONLY:-0}" == 1 ]] && { echo NEEDED; exit 0; }
-sudo -n true >/dev/null 2>&1 || { echo NEEDS_ADMIN; exit 0; }
-sudo -n "$x" -license accept >/dev/null 2>&1
-if sudo -n "$x" -runFirstLaunch >/dev/null 2>&1; then echo INSTALLED; else echo FAILED; exit 1; fi
-"#;
 
 /// Tune booted iOS Simulator devices for lighter CPU usage (WSM `wsm-sim-tune.sh` parity).
 pub fn cmd_sim_tune(config: &WsmConfig) -> Result<()> {
@@ -337,8 +290,8 @@ echo "Simulator chrome disabled; tuned $count booted device(s)."
 }
 
 /// Real in-guest `.dmg`, `.pkg`, `.mpkg`, `.zip`, `.xip`, `.tar.*`, or `.app` installer
-/// matching `mxhm11cr/WSM`'s `wsm-install.sh`, including automatic Xcode first-launch setup.
-pub fn cmd_install_live(config: &WsmConfig, host_path: &Path) -> Result<()> {
+/// matching `mxhm11cr/WSM`'s `wsm-install.sh`, including optional Xcode first-launch setup.
+pub fn cmd_install_live(config: &WsmConfig, host_path: &Path, accept_xcode_license: bool) -> Result<()> {
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);
     if !agent.ping() {
         bail!(
@@ -390,7 +343,7 @@ pub fn cmd_install_live(config: &WsmConfig, host_path: &Path) -> Result<()> {
         config.daemon.bridge_drops_port
     );
 
-    let script = build_guest_install_script();
+    let script = build_guest_install_script(accept_xcode_license);
     let b64 = b64_encode(script.as_bytes());
     let run_cmd = format!(
         "f=$(mktemp /tmp/orchard-install.XXXXXX) && printf '%s' '{b64}' | base64 -D > \"$f\" && zsh \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
@@ -1209,7 +1162,18 @@ echo "Orchard guest trim applied ($ok background jobs trimmed, force=$FORCE)."
 /// The in-guest installer script. The package name and download URL arrive in the exec
 /// environment (`$ORCHARD_PKG_NAME`, `$ORCHARD_PKG_URL`) and are only ever expanded inside
 /// double quotes, so no file name can inject shell code.
-fn build_guest_install_script() -> String {
+fn build_guest_install_script(accept_xcode_license: bool) -> String {
+    // Leave the acceptance command out of the guest script unless this install opted in.
+    let xcode_setup = if accept_xcode_license {
+        r#"local dev="$a/Contents/Developer"
+    sudo -n xcode-select -s "$dev" 2>/dev/null || true
+    sudo -n "$dev/usr/bin/xcodebuild" -license accept || { echo "Xcode license acceptance failed. Open Xcode to finish setup." >&2; return 1; }
+    sudo -n "$dev/usr/bin/xcodebuild" -runFirstLaunch || { echo "Open Xcode to finish component setup." >&2; return 1; }
+    sudo -n /usr/sbin/DevToolsSecurity -enable 2>/dev/null || true
+    sudo -n dseditgroup -o edit -a "$(whoami)" -t user _developer 2>/dev/null || true"#
+    } else {
+        r#"echo "Open Xcode to review its license and finish first-launch setup.""#
+    };
     r#"#!/bin/zsh
 setopt NULL_GLOB
 work=$(mktemp -d /tmp/orchard-install.XXXXXX)
@@ -1241,12 +1205,7 @@ fixup_app() {
     codesign --force --deep --sign - "$a" >/dev/null 2>&1 || true
   fi
   if [[ "$bid" == com.apple.dt.Xcode ]]; then
-    local dev="$a/Contents/Developer"
-    sudo -n xcode-select -s "$dev" 2>/dev/null || true
-    sudo -n "$dev/usr/bin/xcodebuild" -license accept 2>/dev/null || true
-    sudo -n "$dev/usr/bin/xcodebuild" -runFirstLaunch 2>&1 || true
-    sudo -n /usr/sbin/DevToolsSecurity -enable 2>/dev/null || true
-    sudo -n dseditgroup -o edit -a "$(whoami)" -t user _developer 2>/dev/null || true
+    @XCODE_SETUP@
   fi
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$a" >/dev/null 2>&1 || true
   echo "INSTALLED: $a ($bid)"
@@ -1301,9 +1260,9 @@ case "${src:l}" in
 esac
 
 for a in ${(u)installed}; do
-  fixup_app "$a"
+  fixup_app "$a" || exit $?
 done
-"#.to_string()
+"#.replace("@XCODE_SETUP@", xcode_setup)
 }
 
 /// orchard-agent source and its in-guest installer, embedded so `wsm` can always deploy the
@@ -1533,6 +1492,17 @@ Software Update found the following full installers:\n\
         assert_eq!(newest_full_installer("No full installers found.", 26), None);
         assert_eq!(installer_app_name(26), Some("Tahoe"));
         assert_eq!(installer_app_name(27), None);
+    }
+
+    #[test]
+    fn xcode_install_defaults_to_interactive_consent() {
+        for consent in [false, true] {
+            let script = super::build_guest_install_script(consent);
+            for operation in ["-license accept", "-runFirstLaunch", "DevToolsSecurity -enable"] {
+                assert_eq!(script.contains(operation), consent, "{operation}");
+            }
+            assert_eq!(script.contains("review its license"), !consent);
+        }
     }
 
     #[test]

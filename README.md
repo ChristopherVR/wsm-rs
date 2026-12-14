@@ -412,7 +412,7 @@ The first tool call boots or resumes macOS if needed, which can take a few minut
 | `wsm safari [url] [--webdriver]` | Launch Safari for WebKit testing (+ optional safaridriver :4444) |
 | `wsm shell [--gui]` | Open an inline macOS zsh shell (or seamless Terminal.app with --gui) |
 | `wsm apps [--sync-shortcuts]` | List installed macOS apps & sync Start Menu / .desktop launchers |
-| `wsm install <file.dmg\|pkg\|app\|zip\|xip>` | Install Apple packages into macOS (incl. Xcode first-launch) |
+| `wsm install <file.dmg\|pkg\|app\|zip\|xip>` | Install Apple packages into macOS. Open Xcode to review its license or opt in with `--accept-xcode-license` |
 | `wsm exec [-u USER] [--cd DIR] -- <cmd> [args]` | Run a command in macOS (also `wsm <cmd>`) |
 | `wsm path <path> [--to-host]` | Translate Windows/Linux <-> macOS paths (wslpath-style) |
 | `wsm mount-host` | Mount host drives at /Volumes/Host now (normally automatic) |

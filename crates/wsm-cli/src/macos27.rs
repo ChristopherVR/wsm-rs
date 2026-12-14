@@ -571,8 +571,8 @@ binary translator. Read this before you continue:
 - Security: SIP is lowered (csr-active-config 0x00000A03) and code-signing enforcement is off in
   macOS 27. Treat it as a test system; Safari and WebKit results may differ from a real Mac.
 - Cost: several hours of CPU and disk work, about 100 GB free on this PC, a temporary 120 GB work
-  disk and a 27 GB download from Apple. Every start of macOS 27 then takes 9 to 30 minutes to
-  sign in.
+  disk and a 27 GB download from Apple. Sign-in can be slow. App launches allow up to 35 minutes
+  for a cold start of macOS 27.
 - Known gaps (from Liberator): Spotlight, Books, Journal, Maps, Reminders and Voice Memos do not
   work. It is a beta, tested upstream on one NVIDIA PC only.
 - macOS 26 stays installed next to 27 until you run `wsm macos27 remove-26`.
@@ -801,7 +801,11 @@ impl Guest {
     }
 
     fn version(&self) -> Option<String> {
-        let r = self.agent.exec_shell("sw_vers -productVersion", Duration::from_secs(20)).ok()?;
+        Self::probe_version(&self.agent)
+    }
+
+    fn probe_version(agent: &AgentClient) -> Option<String> {
+        let r = agent.exec_shell("sw_vers -productVersion", Duration::from_secs(20)).ok()?;
         let v = r.stdout.trim().to_string();
         (r.exit_code == 0 && !v.is_empty()).then_some(v)
     }
@@ -809,17 +813,28 @@ impl Guest {
 
 /// Wait up to `minutes` for orchard-agent to answer; returns the macOS version.
 async fn wait_for_macos(guest: &Guest, minutes: u64) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_secs(minutes * 60);
+    let start = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(minutes * 60);
+    let mut reported = 0;
     loop {
-        if guest.agent.ping()
-            && let Some(v) = guest.version()
-        {
+        let agent = guest.agent.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            let online = agent.ping();
+            let version = if online { Guest::probe_version(&agent) } else { None };
+            (online, version)
+        });
+        let (online, version) = tokio::time::timeout_at(deadline, probe).await.ok()?.ok()?;
+        if let Some(v) = version {
+            eprintln!("  orchard-agent reported macOS {v} after {} s", start.elapsed().as_secs());
             return Some(v);
         }
-        if Instant::now() > deadline {
-            return None;
+        let elapsed = start.elapsed().as_secs() / 60;
+        if elapsed > reported {
+            let pending = if online { "macOS version" } else { "orchard-agent" };
+            eprintln!("  Waiting for {pending} ({elapsed}/{minutes} min)");
+            reported = elapsed;
         }
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::timeout_at(deadline, tokio::time::sleep(Duration::from_secs(10))).await.ok()?;
     }
 }
 
@@ -1116,11 +1131,11 @@ async fn host_step(
                 return Ok(());
             }
             restart_vm(config).await?;
-            println!("  macOS 27 starts slowly the first time (about 9 minutes on an SSD, up to an hour on a hard disk)...");
+            println!("  Waiting up to {} minutes for macOS 27 to finish its first sign-in...", s.minutes);
             let Some(v) = wait_for_macos(guest, s.minutes).await else {
                 bail!(
                     "macOS 27 did not answer through orchard-agent within {} minutes. Look at the desktop with \
-                     `wsm view`. If macOS 27 is at its desktop but orchard-agent does not run there, install it \
+                     `wsm view --no-wait`. If macOS 27 is at its desktop but orchard-agent does not run there, install it \
                      (`wsm agent bootstrap`), then run `wsm macos27 build` again",
                     s.minutes
                 );

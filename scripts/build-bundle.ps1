@@ -13,7 +13,7 @@ $ErrorActionPreference = "Stop"
 
 if (-not $SkipBuild) {
     Write-Host "[1/2] Building wsm.exe and wsmd.exe (release)..."
-    cargo build --bin wsm --bin wsmd --release
+    cargo build --locked --bin wsm --bin wsmd --release
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 }
 

@@ -21,11 +21,11 @@ const NO_RUNTIME: i32 = 4;
 const PREFLIGHT: &str = "xcrun --find simctl >/dev/null 2>&1 || exit 3; \
      xcrun simctl list runtimes 2>/dev/null | grep -q '^iOS' || exit 4";
 
-pub const NEEDS_XCODE: &str = "The iOS Simulator comes with full Xcode, which is not installed in macOS \
-(only the Command Line Tools are).\n\
+pub const NEEDS_XCODE: &str = "The iOS Simulator needs full Xcode. The active developer tools cannot find simctl.\n\
   1. Download Xcode (.xip) from https://developer.apple.com/download/all/ with your Apple ID.\n\
-  2. wsm install Xcode_<version>.xip      (installs it and runs its first-launch setup)\n\
-  3. wsm ios setup                        (downloads the iOS Simulator runtime)";
+  2. wsm install Xcode_<version>.xip      (installs Xcode)\n\
+  3. wsm run Xcode                        (review the license and finish setup)\n\
+  4. wsm ios setup                        (downloads the iOS Simulator runtime)";
 
 pub const NEEDS_RUNTIME: &str = "Xcode is installed, but no iOS Simulator runtime is. Run `wsm ios setup` \
 to download it (about 8 GB).";

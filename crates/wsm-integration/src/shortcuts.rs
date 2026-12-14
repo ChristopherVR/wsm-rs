@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use wsm_core::config::write_file_atomically;
 use wsm_proto::MacAppInfo;
 
 use crate::apple_bundle::wrap_png_as_ico;
@@ -45,7 +47,7 @@ pub fn sync_app_shortcuts(
         if cfg!(target_os = "windows") {
             let icon_path = if let Some(png) = &app.icon_png {
                 let p = icons_dir.join(format!("{safe_id}.ico"));
-                let _ = std::fs::write(&p, wrap_png_as_ico(png));
+                write_file_atomically(&p, &wrap_png_as_ico(png))?;
                 Some(p)
             } else {
                 None
@@ -68,7 +70,7 @@ pub fn sync_app_shortcuts(
         } else {
             let icon_path = if let Some(png) = &app.icon_png {
                 let p = icons_dir.join(format!("{safe_id}.png"));
-                let _ = std::fs::write(&p, png);
+                write_file_atomically(&p, png)?;
                 p.display().to_string()
             } else {
                 "application-x-executable".to_string()
@@ -102,11 +104,21 @@ pub fn sync_app_shortcuts(
     })
 }
 
+/// Keep existing IDs for ordinary ASCII names. Use a stable, bounded ASCII key for
+/// names that would otherwise collapse to the same ID after filtering.
+fn hashed_id(app: &str) -> String {
+    format!("u{:x}", Sha256::digest(app.as_bytes()))
+}
+
 /// Windows taskbar identity (AppUserModelID) of a macOS app: the same for its running windows
 /// (`wsm run <app>`) and its Start Menu shortcut, so they group on one taskbar button and pinning
 /// a running window pins the app.
 pub fn app_user_model_id(app: &str) -> String {
-    let clean: String = app.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let clean: String = if !app.is_ascii() || app.len() > 110 {
+        hashed_id(app)
+    } else {
+        app.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+    };
     if clean.is_empty() {
         "Orchard.macOS.App".to_string()
     } else {
@@ -118,18 +130,26 @@ pub fn app_user_model_id(app: &str) -> String {
 pub fn app_shortcut_label(app: &str) -> String {
     let safe: String = app
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
         .collect();
     let safe = safe.trim();
-    if safe.is_empty() { "macOS App".to_string() } else { safe.to_string() }
+    if safe.is_empty() && !app.is_ascii() {
+        format!("macOS App {}", &hashed_id(app)[..9])
+    } else if safe.is_empty() {
+        "macOS App".to_string()
+    } else {
+        safe.to_string()
+    }
 }
 
 /// Where the app's `.ico` (extracted from its `.icns`) is cached for shortcuts and the taskbar.
 pub fn app_icon_ico_path(app: &str) -> PathBuf {
-    wsm_core::default_data_dir().join("icons").join(format!(
-        "{}.ico",
+    let stem = if app.len() <= 110 && app.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
         app_shortcut_label(app).to_ascii_lowercase().replace(' ', "_")
-    ))
+    } else {
+        hashed_id(app)
+    };
+    wsm_core::default_data_dir().join("icons").join(format!("{stem}.ico"))
 }
 
 /// The command that opens `app` again: what a pinned taskbar button runs.
@@ -155,6 +175,9 @@ fn default_shortcuts_dir() -> PathBuf {
 }
 
 fn sanitize_filename(s: &str) -> String {
+    if !s.is_ascii() {
+        return hashed_id(s);
+    }
     s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
@@ -169,6 +192,20 @@ fn sanitize_filename(s: &str) -> String {
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    #[test]
+    fn localized_shortcuts_keep_their_names_and_distinct_icons() {
+        let names = ["メモ", "時計", "📅"];
+        assert_eq!(app_shortcut_label(names[0]), names[0]);
+        assert_eq!(app_shortcut_label(names[1]), names[1]);
+        for pair in names.windows(2) {
+            assert_ne!(app_user_model_id(pair[0]), app_user_model_id(pair[1]));
+            assert_ne!(app_shortcut_label(pair[0]), app_shortcut_label(pair[1]));
+            assert_ne!(app_icon_ico_path(pair[0]), app_icon_ico_path(pair[1]));
+        }
+        assert_ne!(app_icon_ico_path("A B"), app_icon_ico_path("A_B"));
+        assert!(app_user_model_id(&"A".repeat(200)).len() <= 128);
+    }
 
     #[test]
     fn window_and_shortcut_share_one_identity() {

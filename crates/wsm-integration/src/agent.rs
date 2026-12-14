@@ -6,6 +6,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -14,6 +15,7 @@ use anyhow::{Context, Result, bail};
 pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use wsm_core::config::write_file_atomically;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuestWindowInfo {
@@ -585,41 +587,65 @@ impl AgentClient {
         self.request(json!({ "cmd": "version" }))
     }
 
-    /// Fetch the real macOS app icon (64x64 32-bit BGRA) from `orchard-agent`, with local disk caching.
+    /// Fetch an app icon in 32-bit BGRA. The agent endpoint identifies the instance.
     pub fn get_app_icon_bgra(&self, app: &str, size: u32) -> Option<(u32, Vec<u8>)> {
-        let safe: String = app
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let cache_dir = wsm_core::default_data_dir().join("icons");
-        let _ = std::fs::create_dir_all(&cache_dir);
-        let cache_bin = cache_dir.join(format!("{}_{size}.bgra", safe.to_ascii_lowercase()));
-        let expected_len = (size as usize) * (size as usize) * 4;
-        if let Ok(bytes) = std::fs::read(&cache_bin)
-            && bytes.len() == expected_len
-        {
-            return Some((size, bytes));
-        }
-
-        let v = self
-            .request(json!({ "cmd": "app_icon", "app": app, "size": size }))
-            .ok()?;
-        let b64 = v.get("bgra_b64")?.as_str()?;
-        let raw = decode_base64(b64)?;
-        if raw.len() != expected_len {
+        if !(8..=1024).contains(&size) {
             return None;
         }
-        let _ = std::fs::write(&cache_bin, &raw);
-        Some((size, raw))
+        let file = wsm_core::default_data_dir()
+            .join("icons")
+            .join(icon_cache_name(&self.addr, app, size));
+        cached_icon(&file, size, || {
+            let response = self
+                .request(json!({ "cmd": "app_icon", "app": app, "size": size }))
+                .ok()?;
+            decode_base64(response.get("bgra_b64")?.as_str()?)
+        })
+        .map(|pixels| (size, pixels))
     }
+}
+
+fn icon_cache_name(addr: &str, app: &str, size: u32) -> String {
+    use sha2::{Digest, Sha256};
+    // Preserve the entire target (name, bundle id or path), including Unicode and punctuation.
+    let key = Sha256::new().chain_update(addr).chain_update([0]).chain_update(app).finalize();
+    format!("app-{key:x}-{size}.bgra")
+}
+
+/// LaunchServices can supply a correctly sized image whose pixels are all transparent.
+pub(crate) fn visible_icon(size: u32, bgra: &[u8]) -> bool {
+    (1..=1024).contains(&size)
+        && bgra.len() == (size * size * 4) as usize
+        && bgra.chunks_exact(4).any(|pixel| pixel[3] != 0)
+}
+
+fn cached_icon(file: &Path, size: u32, fetch: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    const REFRESH_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+    let meta = std::fs::metadata(file).ok();
+    let saved = meta.as_ref()
+        .filter(|m| m.len() == u64::from(size) * u64::from(size) * 4)
+        .and_then(|_| std::fs::read(file).ok())
+        .filter(|bytes| visible_icon(size, bytes));
+    if saved.is_some() && meta.and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < REFRESH_AFTER)
+    {
+        return saved;
+    }
+    // An app update can change its icon. Keep a usable copy during transient guest failures.
+    let Some(bytes) = fetch().filter(|bytes| visible_icon(size, bytes)) else {
+        return saved;
+    };
+    let _ = write_file_atomically(file, &bytes);
+    Some(bytes)
 }
 
 /// Write a top-down 32-bit BGRA icon buffer as a standard Windows `.ico` file.
 pub fn write_bgra_as_ico(size: u32, bgra: &[u8], out_path: &std::path::Path) -> Result<()> {
     let w = size as usize;
     let h = size as usize;
-    if bgra.len() != w * h * 4 {
-        bail!("invalid BGRA buffer length for {size}x{size} icon");
+    if size > 256 || !visible_icon(size, bgra) {
+        bail!("invalid or empty BGRA buffer for {size}x{size} icon");
     }
     let and_row_bytes = w.div_ceil(32) * 4;
     let and_mask_len = and_row_bytes * h;
@@ -662,11 +688,12 @@ pub fn write_bgra_as_ico(size: u32, bgra: &[u8], out_path: &std::path::Path) -> 
     // AND mask (all 0s; alpha channel controls transparency)
     ico.resize(ico.len() + and_mask_len, 0u8);
 
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if std::fs::metadata(out_path).is_ok_and(|m| m.len() == ico.len() as u64)
+        && std::fs::read(out_path).is_ok_and(|old| old == ico)
+    {
+        return Ok(());
     }
-    std::fs::write(out_path, ico)?;
-    Ok(())
+    write_file_atomically(out_path, &ico)
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -691,6 +718,56 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn icon_keys_preserve_instance_target_and_size() {
+        let key = icon_cache_name("127.0.0.1:47901", "時計", 64);
+        assert_ne!(key, icon_cache_name("127.0.0.1:47901", "メモ", 64));
+        assert_ne!(key, icon_cache_name("127.0.0.1:47902", "時計", 64));
+        assert_ne!(key, icon_cache_name("127.0.0.1:47901", "時計", 128));
+        assert_ne!(icon_cache_name("a", "A B", 64), icon_cache_name("a", "AB", 64));
+        assert_eq!(Path::new(&icon_cache_name("a", "/Applications/時計.app", 64)).components().count(), 1);
+    }
+
+    #[test]
+    fn repair_transparent_and_truncated_cache_and_keep_last_good_icon() {
+        let path = std::env::temp_dir().join(format!("orchard-{}.bgra", crate::random_token_hex(8).unwrap()));
+        let good = vec![10, 20, 30, 255];
+        let blank = vec![10, 20, 30, 0];
+        for bad in [blank.clone(), vec![0]] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(cached_icon(&path, 1, || Some(good.clone())).unwrap(), good);
+            assert_eq!(std::fs::read(&path).unwrap(), good);
+        }
+        assert_eq!(cached_icon(&path, 1, || panic!("fresh entry fetched twice")).unwrap(), good);
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(90_000)).unwrap();
+        assert_eq!(cached_icon(&path, 1, || Some(blank)).unwrap(), good);
+        assert_eq!(cached_icon(&path, 1, || None).unwrap(), good);
+        let changed = vec![1, 2, 3, 255];
+        assert_eq!(cached_icon(&path, 1, || Some(changed.clone())).unwrap(), changed);
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn repair_damaged_ico_without_replacing_it_with_empty_pixels() {
+        let path = std::env::temp_dir().join(format!("orchard-{}.ico", crate::random_token_hex(8).unwrap()));
+        let pixels = [10, 20, 30, 255];
+        write_bgra_as_ico(1, &pixels, &path).unwrap();
+        let icon = std::fs::read(&path).unwrap();
+        std::fs::write(&path, vec![0; icon.len()]).unwrap();
+        write_bgra_as_ico(1, &pixels, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), icon);
+        assert!(write_bgra_as_ico(1, &[0; 4], &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), icon);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[cfg(test)]

@@ -75,18 +75,7 @@ impl SetupStage {
 
     /// Short human title.
     pub fn title(self) -> &'static str {
-        match self {
-            SetupStage::Preparing => "Preparing",
-            SetupStage::Downloading => "Downloading macOS Recovery from Apple",
-            SetupStage::CreatingDisk => "Creating the virtual disk",
-            SetupStage::BootingRecovery => "Starting macOS Recovery",
-            SetupStage::PreparingDisk => "Preparing the disk",
-            SetupStage::StartingInstaller => "Starting the macOS installer",
-            SetupStage::Installing => "Installing macOS",
-            SetupStage::FirstBootSetup => "Setting up the macOS account",
-            SetupStage::FirstSignIn => "Waiting for the first sign-in",
-            SetupStage::Ready => "macOS is ready",
-        }
+        crate::locale::EN.stage(self)
     }
 
     /// The recovery image must stay attached in this stage (macOS is not installed yet).
@@ -291,8 +280,12 @@ impl SetupState {
 
     /// One progress line: `[ 46%] Preparing the disk - detail (12m 03s)`.
     pub fn progress_line(&self, now: u64) -> String {
+        self.progress_in(now, crate::locale::messages())
+    }
+
+    fn progress_in(&self, now: u64, messages: &crate::locale::Messages) -> String {
         let elapsed = now.saturating_sub(self.started_at);
-        let mut s = format!("[{:>3.0}%] {}", self.percent.floor(), self.stage.title());
+        let mut s = format!("[{:>3.0}%] {}", self.percent.floor(), messages.stage(self.stage));
         if !self.detail.is_empty() {
             s.push_str(" - ");
             s.push_str(&self.detail);
@@ -551,7 +544,7 @@ mod tests {
         s.enter(SetupStage::PreparingDisk, 1000);
         s.progress(0.0, "erasing", 1000);
         assert_eq!(
-            s.progress_line(1000 + 723),
+            s.progress_in(1000 + 723, &crate::locale::EN),
             "[ 15%] Preparing the disk - erasing (12m 03s)"
         );
         assert_eq!(format_elapsed(45), "45s");

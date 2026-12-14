@@ -144,7 +144,7 @@ wsm install ./MyApp.dmg --inspect-only   # check the package on the host, do not
 | `.zip`, `.xip`, `.tar*` | Extracted, then handled like the contents of a `.dmg` |
 | `.app` (a folder on the host) | Packed with `tar`, transferred, copied to `/Applications` |
 
-After copying, Orchard removes the quarantine attribute, ad-hoc signs third-party apps that fail signature verification, and registers the app with Launch Services. If an app contains only Apple silicon (arm64) code, it reports an error and skips these steps: Orchard's macOS is an Intel (x86_64) Mac, so the app cannot run. When the app is Xcode it also runs Xcode's license acceptance and first-launch setup (see [Build apps with Swift and Xcode](tutorials/xcode-and-swift.md)).
+After copying, Orchard removes the quarantine attribute, ad-hoc signs third-party apps that fail signature verification, and registers the app with Launch Services. If an app contains only Apple silicon (arm64) code, it reports an error and skips these steps: Orchard's macOS is an Intel (x86_64) Mac, so the app cannot run. For Xcode, run `wsm run Xcode` to review the license and finish setup, or explicitly pass `--accept-xcode-license` at install time (see [Build apps with Swift and Xcode](tutorials/xcode-and-swift.md)).
 
 `.pkg` installers, and the Xcode first-launch steps, run through `sudo -n`. They only succeed if your macOS account can use `sudo` without a password prompt; otherwise the install stops with `ERROR: package installer failed`. In that case, install the package from the macOS desktop (`wsm view`) instead.
 

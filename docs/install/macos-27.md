@@ -72,7 +72,8 @@ wsm compact
 ## Costs
 
 - **Time.** Several hours of sustained CPU and disk work. The 40 to 60 minute macOS 26 setup estimate does not apply.
-- **Every start is slow.** Each sign-in to macOS 27 takes about 9 minutes on an SSD and up to about 30 minutes on a hard disk, because everything runs through the translator. A first-login watchdog ends stuck setup helpers. Prefer pausing macOS (`wsm pause`) over shutting it down.
+- **Allow time for sign-in.** The conversion allows 90 minutes for the first boot. On subsequent cold starts, commands such as `wsm run` and `wsm safari` wait up to 35 minutes for orchard-agent. A command joining an ongoing boot subtracts the VM uptime from that allowance, with a minimum wait budget of three minutes. A paused instance gets the usual three minutes to resume. These are time limits, not measured startup times.
+- **Check progress.** The CLI reports elapsed minutes while waiting. Press Ctrl+C to cancel the wait in a terminal. This leaves the guest running. Use `wsm status` or `wsm view --no-wait` to inspect sign-in immediately. A first-login watchdog ends stuck setup helpers. Prefer `wsm pause` over shutting down when you plan to return soon.
 - **Disk.** About 100 GB while it builds, then macOS 26 and 27 side by side until you run `remove-26`.
 - **GPU only.** macOS 27 needs reims-vgpu. Do not switch the runtime to the `vmware-svga` display.
 

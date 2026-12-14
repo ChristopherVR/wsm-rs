@@ -3,6 +3,20 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+- Setup stage names, recovery prompts and subsystem startup progress support 12 languages. Set `WSM_LANG` to override the host language.
+- Release downloads include a CycloneDX inventory, build provenance and attestation bundles for offline verification.
+
+### Fixed
+- Cold starts of experimental macOS 27 now allow up to 35 minutes for sign-in. Orchard shows progress, reports stopped guests and avoids launching an app twice after a failed start. Setup records guest agent and session readiness.
+- Windows popups follow the app's scaling and clipping. Background windows stop sending delayed focus requests after you switch to another app.
+- Non-Latin launcher names retain their identities. Icon caching distinguishes guest endpoints, refreshes stale images and skips transparent placeholders.
+
+### Changed
+- Xcode now presents its license and component setup on first launch. To explicitly accept the license for an unattended installation, use `wsm install Xcode.xip --accept-xcode-license`.
+
 ## [0.1.14] - 2026-12-14
 
 ### Changed

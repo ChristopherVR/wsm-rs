@@ -557,7 +557,8 @@ impl<G: GuestIo> Provisioner<G> {
         loop {
             let t = (self.io.now() - start) as u64;
             self.check_host_space()?;
-            let running = self.io.vm_running().unwrap_or(false);
+            // A control-plane failure is not evidence that the VM powered off.
+            let running = self.io.vm_running()?;
             let disk = self.io.disk_bytes();
             let facts = if running { self.facts() } else { None };
             if watch.wake_due(t, facts.as_ref()) {
@@ -668,8 +669,9 @@ impl<G: GuestIo> Provisioner<G> {
     pub fn stage_first_sign_in(&mut self, user: &str) -> Result<bool> {
         self.enter(SetupStage::FirstSignIn);
         let expect_agent = self.opts.agent_binary.is_some();
+        let limits = SignInLimits::default();
         let mut watch = SignInWatch::new(
-            SignInLimits::default(),
+            limits,
             user,
             expect_agent,
             self.state.cold_restart_done,
@@ -683,7 +685,7 @@ impl<G: GuestIo> Provisioner<G> {
         loop {
             self.io.sleep(10.0);
             let t = (self.io.now() - start) as u64;
-            let running = self.io.vm_running().unwrap_or(false);
+            let running = self.io.vm_running()?;
             let agent = if running && expect_agent {
                 self.io.agent()
             } else {
@@ -695,7 +697,17 @@ impl<G: GuestIo> Provisioner<G> {
             self.state.welcome_restart_done = watch.stuck_done();
             self.state.reskips = watch.reskips();
             match action {
-                SignInAction::Wait(d) => self.progress((t as f32 / 600.0).min(0.9), d),
+                SignInAction::Wait(d) => {
+                    let detail = match &agent {
+                        AgentObservation::Answering { console_user, finder, setup_assistant } => format!(
+                            "{d} ({} min), orchard-agent online, expected session={}, Finder={}, Setup Assistant={}",
+                            t / 60, console_user.as_deref() == Some(user), finder, setup_assistant
+                        ),
+                        AgentObservation::NotAnswering if expect_agent => format!("{d}, awaiting orchard-agent"),
+                        AgentObservation::NotAnswering => d,
+                    };
+                    self.progress((t as f32 / limits.budget_secs as f32).min(0.9), detail);
+                }
                 SignInAction::StartVm => {
                     self.log("  the VM powered off; starting it again");
                     self.io.start_vm()?;
@@ -718,7 +730,10 @@ impl<G: GuestIo> Provisioner<G> {
                         self.log(&format!("  re-skip failed: {e:#}"));
                     }
                 }
-                SignInAction::Ready => return Ok(true),
+                SignInAction::Ready => {
+                    self.log(&format!("  orchard-agent confirmed sign-in and Finder after {t} s"));
+                    return Ok(true);
+                }
                 SignInAction::ReadyUnverified => return Ok(false),
                 SignInAction::Failed(why) => return Err(self.fail(&why)),
             }
@@ -1074,6 +1089,7 @@ mod tests {
     struct Fake {
         t: f64,
         running: bool,
+        lose_status_at: Option<f64>,
         show: Show,
         ready_at: Option<f64>,
         disk: u64,
@@ -1097,6 +1113,7 @@ mod tests {
             Self {
                 t: 0.0,
                 running: false,
+                lose_status_at: None,
                 show: Show::Off,
                 ready_at: None,
                 disk: 200 * 1024 * 1024,
@@ -1162,6 +1179,9 @@ mod tests {
             self.tick();
         }
         fn vm_running(&mut self) -> Result<bool> {
+            if self.lose_status_at.is_some_and(|t| self.t >= t) {
+                bail!("status unavailable");
+            }
             Ok(self.running)
         }
         fn start_vm(&mut self) -> Result<()> {
@@ -1283,6 +1303,37 @@ mod tests {
 
     fn state() -> SetupState {
         SetupState::new(SetupMode::Automatic, "sequoia", 80, setup_state::unix_now())
+    }
+
+    #[test]
+    fn lost_status_during_sign_in_does_not_restart_the_vm() {
+        let dir = tmp("sign-in-status");
+        let mut fake = Fake::new();
+        fake.running = true;
+        fake.lose_status_at = Some(10.0);
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        let err = p.stage_first_sign_in("orchard").unwrap_err();
+        assert_eq!(err.to_string(), "status unavailable");
+        assert_eq!(fake.boots, 0);
+        assert!(fake.stops.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_sign_in_reports_a_delayed_agent_without_restarting() {
+        let dir = tmp("sign-in-delay");
+        let mut fake = Fake::new();
+        fake.running = true;
+        fake.show = Show::Desktop;
+        fake.agent_up_at = Some(190.0);
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        assert!(p.stage_first_sign_in("orchard").unwrap());
+        let log = std::fs::read_to_string(setup_state::provision_log_path(&dir)).unwrap();
+        assert!(log.contains("3 min") && log.contains("awaiting orchard-agent"), "{log}");
+        assert!(log.contains("confirmed sign-in and Finder after 190 s"), "{log}");
+        assert_eq!(fake.boots, 0);
+        assert!(fake.stops.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -30,6 +30,7 @@ use anyhow::Result;
 use bytes::BytesMut;
 use clap::{CommandFactory, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
+use wsm_core::locale::messages;
 use wsm_core::{WsmConfig, default_config_path, detect_host_capabilities};
 use wsm_daemon::{DaemonRequest, DaemonResponse, WsmDaemon, send_daemon_request};
 use wsm_gpu::{ShaderCache, TileCompositorEngine, probe_vulkan};
@@ -309,12 +310,15 @@ enum Commands {
         #[command(subcommand)]
         action: DeviceCommands,
     },
-    /// Inspect and install a .dmg, .pkg, .zip, .xip, or .app bundle into macOS (with automatic Xcode first-launch setup).
+    /// Inspect and install a .dmg, .pkg, .zip, .xip, or .app bundle into macOS.
     Install {
         path: PathBuf,
         /// Only inspect the package locally without installing into macOS.
         #[arg(long, default_value_t = false)]
         inspect_only: bool,
+        /// Accept the Xcode license and install first-launch components for this installation.
+        #[arg(long, conflicts_with = "inspect_only")]
+        accept_xcode_license: bool,
     },
     /// Print the exact configured QEMU WHPX/KVM + reims-vgpu command line.
     VmCmd,
@@ -698,65 +702,136 @@ async fn send_or_autostart(config: &WsmConfig, req: &DaemonRequest) -> Result<Da
     send_daemon_request(&config.daemon.control_addr, req).await
 }
 
-/// Ensure the macOS VM is running (auto-resuming if paused or starting if stopped), wait for
-/// `orchard-agent` to come online past boot/login/standby, and wake the macOS display.
-/// Make sure macOS is running and orchard-agent answers, starting or resuming the VM if
-/// needed. Returns false if the agent is still unreachable after waiting.
-async fn ensure_guest_ready(config: &WsmConfig) -> bool {
+// Cold macOS 27 boots can take half an hour. A paused guest has already booted.
+// Joining a boot started elsewhere spends only the remaining part of its budget.
+fn guest_wait_secs(macos27: bool, state: wsm_hypervisor::VmState, uptime: u64) -> u64 {
+    use wsm_hypervisor::VmState;
+    const NORMAL: u64 = 180;
+    const COLD: u64 = 35 * 60;
+    match state {
+        VmState::Stopped | VmState::Starting if macos27 => COLD,
+        VmState::Running if macos27 => COLD.saturating_sub(uptime).max(NORMAL),
+        _ => NORMAL,
+    }
+}
+
+async fn agent_answers(agent: &agent_client::AgentClient) -> bool {
+    let agent = agent.clone();
+    tokio::task::spawn_blocking(move || agent.ping()).await.unwrap_or(false)
+}
+
+fn check_boot_state(state: wsm_hypervisor::VmState, last_exit: Option<&str>) -> Result<()> {
+    use wsm_hypervisor::VmState;
+    match state {
+        VmState::Starting | VmState::Running => Ok(()),
+        _ => anyhow::bail!("macOS is {state:?}. {}", last_exit.unwrap_or("Check `wsm status`.")),
+    }
+}
+
+/// Returns false only for the in-process simulator, which launches apps via wsmd.
+/// A failed real boot must never fall through to a second launch via the daemon.
+async fn wait_for_guest(config: &WsmConfig) -> Result<bool> {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use wsm_hypervisor::{VmBackendKind, VmState};
     let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-    // Fast path: the agent answers, so the VM is running (whoever started it).
-    if agent.ping() {
-        return true;
+    if agent_answers(&agent).await {
+        return Ok(true);
     }
 
-    if let Ok(DaemonResponse::Status(st)) =
-        send_or_autostart(config, &DaemonRequest::Status).await
-    {
-        match st.state {
-            wsm_hypervisor::VmState::Paused => {
-                eprintln!("Resuming paused macOS subsystem...");
-                let _ = send_or_autostart(config, &DaemonRequest::ResumeVm).await;
-            }
-            wsm_hypervisor::VmState::Stopped | wsm_hypervisor::VmState::Error => {
-                eprintln!("Starting macOS subsystem...");
-                if let Ok(DaemonResponse::Error { message }) =
-                    send_or_autostart(config, &DaemonRequest::StartVm { gui: false }).await
-                {
-                    eprintln!("wsm: could not start macOS: {message}");
-                    return false;
+    let addr = &config.daemon.control_addr;
+    let response = timeout(Duration::from_secs(10), send_or_autostart(config, &DaemonRequest::Status)).await??;
+    let st = match response {
+        DaemonResponse::Status(st) => st,
+        DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("Unexpected response to VM status request"),
+    };
+    let request = match st.state {
+        VmState::Paused => {
+            eprintln!("{}", messages().resume);
+            Some(DaemonRequest::ResumeVm)
+        }
+        VmState::Stopped => {
+            eprintln!("{}", messages().start);
+            Some(DaemonRequest::StartVm { gui: false })
+        }
+        VmState::Running | VmState::Starting => None,
+        VmState::Stopping => anyhow::bail!("macOS is shutting down."),
+        VmState::Error => anyhow::bail!("macOS failed. Check `wsm status` before restarting."),
+    };
+    if let Some(req) = request {
+        // Only status probes may autostart wsmd. Never retry a start on a lost reply.
+        match timeout(Duration::from_secs(60), send_daemon_request(addr, &req)).await?? {
+            DaemonResponse::Ok { .. } => {}
+            DaemonResponse::Error { message } => anyhow::bail!("Could not start macOS: {message}"),
+            _ => anyhow::bail!("Unexpected response to VM start request"),
+        }
+    }
+    if st.backend == VmBackendKind::InProcessSimulator {
+        return Ok(false);
+    }
+
+    let limit = guest_wait_secs(config.uses_macos27(), st.state, st.uptime_secs);
+    let started = Instant::now();
+    let mut next_status = 5;
+    let mut next_report = 60;
+    eprintln!("{}", messages().waiting);
+    let wait = async {
+        loop {
+            let elapsed = started.elapsed().as_secs();
+            if elapsed >= next_status {
+                let status = timeout(Duration::from_secs(5), send_daemon_request(addr, &DaemonRequest::Status)).await??;
+                match status {
+                    DaemonResponse::Status(st) => check_boot_state(st.state, st.last_exit.as_deref())?,
+                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                    _ => anyhow::bail!("Unexpected response to VM status request"),
                 }
+                next_status = elapsed + 5;
             }
-            _ => {}
+            if elapsed >= next_report {
+                eprintln!("{} ({}/{} min)", messages().waiting, elapsed / 60, limit.div_ceil(60));
+                next_report = (elapsed / 60 + 1) * 60;
+            }
+            if agent_answers(&agent).await {
+                return Ok(true);
+            }
+            tokio::time::sleep(Duration::from_millis(600)).await;
         }
-    }
+    };
+    timeout(Duration::from_secs(limit), wait).await.map_err(|_| {
+        anyhow::anyhow!("orchard-agent did not answer within {limit} seconds. Check `wsm status` or `wsm view --no-wait`.")
+    })?
+}
 
-    if agent.ping() {
-        return true;
-    }
-    eprintln!("Waiting for macOS to finish booting and sign in...");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    while std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        if agent.ping() {
-            return true;
-        }
-    }
-    false
+async fn ensure_guest_ready(config: &WsmConfig) -> bool {
+    wait_for_guest(config).await.unwrap_or_else(|e| {
+        eprintln!("wsm: {e}");
+        false
+    })
 }
 
 /// [`ensure_guest_ready`] plus waking the macOS display from standby, for commands that show
 /// macOS windows.
 async fn ensure_guest_display_ready(config: &WsmConfig) -> bool {
-    if !ensure_guest_ready(config).await {
-        return false;
+    prepare_app_launch(config).await.unwrap_or_else(|e| {
+        eprintln!("wsm: {e}");
+        false
+    })
+}
+
+async fn prepare_app_launch(config: &WsmConfig) -> Result<bool> {
+    if !wait_for_guest(config).await? {
+        return Ok(false);
     }
     let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-    let _ = agent.exec_argv(
-        "caffeinate",
-        &["-u".into(), "-t".into(), "1".into()],
-        std::time::Duration::from_secs(5),
-    );
-    true
+    tokio::task::spawn_blocking(move || {
+        let _ = agent.exec_argv(
+            "caffeinate",
+            &["-u".into(), "-t".into(), "1".into()],
+            std::time::Duration::from_secs(5),
+        );
+    }).await?;
+    Ok(true)
 }
 
 /// Commands that can start wsmd or the VM for this instance (and so need its ports).
@@ -1296,6 +1371,9 @@ async fn run() -> Result<()> {
                 "terminal" | "terminal.app" | "com.apple.terminal" | "zsh" | "bash" | "sh" | "shell"
             );
             if is_terminal && !gui {
+                if !wait_for_guest(&config).await? {
+                    anyhow::bail!("A macOS shell needs a running macOS guest.");
+                }
                 return shell::run_inline_macos_shell(&config.daemon.guest_agent_addr, None);
             }
             #[cfg(target_os = "windows")]
@@ -1323,7 +1401,7 @@ async fn run() -> Result<()> {
                         abs.display()
                     );
                 }
-                parity::cmd_install_live(&config, &abs)?;
+                parity::cmd_install_live(&config, &abs, false)?;
 
                 if let Some(app_info) = inspection.app_info {
                     app_info.name
@@ -1345,14 +1423,14 @@ async fn run() -> Result<()> {
             let args: Vec<String> = args.into_iter().map(|a| host_arg_to_guest(&config, &a)).collect();
             let first_arg = args.first().map(|s| s.as_str());
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-            if ensure_guest_display_ready(&config).await {
+            if prepare_app_launch(&config).await? {
                 if let Some(u) = first_arg
                     && let Some(port) = extract_localhost_port(u)
                 {
                     let _ = agent.forward_localhost_port(port);
                 }
                 if parity::is_xcode_target(&launch_target) {
-                    parity::prepare_xcode_launch(&config, &agent, &launch_target);
+                    parity::prepare_xcode_launch(&config);
                 }
                 println!(
                     "Launching '{launch_target}' in Seamless App-Only Mode (zero macOS desktop chrome)..."
@@ -1368,8 +1446,8 @@ async fn run() -> Result<()> {
                 return Ok(());
             }
 
-            let resp = send_or_autostart(
-                &config,
+            let resp = send_daemon_request(
+                &config.daemon.control_addr,
                 &DaemonRequest::LaunchApp {
                     target: launch_target,
                     args,
@@ -1381,7 +1459,9 @@ async fn run() -> Result<()> {
         }
         Commands::Shell { gui, win_frame, cd } => {
             let cd = cd.map(|d| translate_host_dir(&config, &d));
-            let _ = ensure_guest_display_ready(&config).await;
+            if !prepare_app_launch(&config).await? {
+                anyhow::bail!("A macOS shell needs a running macOS guest.");
+            }
             if gui {
                 viewer::run_seamless_app_viewer(
                     &config.daemon.vnc_addr,
@@ -1439,7 +1519,7 @@ async fn run() -> Result<()> {
         Commands::Airdrop { action } => airdrop::cmd_airdrop(&config, action).await,
         Commands::AppleId { action } => apple_id::cmd_apple_id(&config, action).await,
         Commands::Wsl { action } => wsl_store::cmd_wsl(config, &cfg_path, action).await,
-        Commands::Install { path, inspect_only } => {
+        Commands::Install { path, inspect_only, accept_xcode_license } => {
             if let Ok(inspection) = inspect_apple_package(&path) {
                 println!("Package Inspection:");
                 println!("  Path:      {}", inspection.path);
@@ -1454,7 +1534,7 @@ async fn run() -> Result<()> {
                         "macOS is not ready. Check `wsm status` and sign in with `wsm login`, then retry."
                     );
                 }
-                parity::cmd_install_live(&config, &path)?;
+                parity::cmd_install_live(&config, &path, accept_xcode_license)?;
             }
             Ok(())
         }
@@ -1717,7 +1797,7 @@ async fn run() -> Result<()> {
             win_frame,
         } => {
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-            let ready = ensure_guest_display_ready(&config).await;
+            let ready = prepare_app_launch(&config).await?;
             if webdriver {
                 if !ready {
                     anyhow::bail!("macOS is not ready, so safaridriver cannot start. Check `wsm status`.");
@@ -1746,8 +1826,8 @@ async fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            let resp = send_or_autostart(
-                &config,
+            let resp = send_daemon_request(
+                &config.daemon.control_addr,
                 &DaemonRequest::LaunchApp {
                     target: "com.apple.Safari".into(),
                     args: vec![url],
@@ -2294,7 +2374,7 @@ async fn cmd_install_os(
         );
     }
     if from > SetupStage::Preparing {
-        println!("Continuing the earlier install at: {}", from.title());
+        println!("{}: {}", messages().setup, messages().stage(from));
     }
     // 4. Apple's full installer on the host, so Recovery copies it instead of downloading
     //    macOS through the VM's slower network.
@@ -2497,19 +2577,20 @@ async fn cmd_repair(config: WsmConfig, cfg_path: &Path) -> Result<()> {
 /// Setup progress for `wsm status`.
 fn print_setup_status(st: &wsm_core::setup_state::SetupState) {
     let now = wsm_core::setup_state::unix_now();
-    let what = match st.mode {
-        wsm_core::setup_state::SetupMode::Repair => "Repair",
-        _ => "Setup",
+    let m = messages();
+    let (what, command) = match st.mode {
+        wsm_core::setup_state::SetupMode::Repair => (m.repair, "wsm repair"),
+        _ => (m.setup, "wsm install-os"),
     };
     println!("{what}: {}", st.progress_line(now));
     if let Some(e) = &st.error {
-        println!("  Stopped: {e}");
+        println!("  {}: {e}", m.stopped);
         if let Some(p) = &st.error_screen {
-            println!("  Last screen: {}", p.display());
+            println!("  {}: {}", m.last_screen, p.display());
         }
-        println!("  Run `wsm install-os` again to continue.");
-    } else if !st.in_progress(now) {
-        println!("  Not running right now: run `wsm install-os` to continue.");
+    }
+    if st.error.is_some() || (!st.is_ready() && !st.in_progress(now)) {
+        println!("  {} `{command}`", m.retry);
     }
 }
 
@@ -3507,6 +3588,50 @@ fn extract_localhost_port(url: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::{char_to_qmp_keys, extract_localhost_port, parse_virtual_gb};
+
+    #[test]
+    fn shutdown_or_crash_ends_a_pending_launch() {
+        use super::check_boot_state;
+        use wsm_hypervisor::VmState::*;
+        for state in [Starting, Running] {
+            assert!(check_boot_state(state, None).is_ok());
+        }
+        for state in [Stopped, Stopping, Paused, Error] {
+            assert!(check_boot_state(state, None).is_err());
+        }
+        let reason = check_boot_state(Error, Some("QEMU stopped")).unwrap_err();
+        assert!(reason.to_string().contains("QEMU stopped"));
+    }
+
+    #[test]
+    fn cold_boot_budget_is_specific_to_macos27() {
+        use super::guest_wait_secs;
+        use wsm_hypervisor::VmState::*;
+        assert_eq!(guest_wait_secs(false, Stopped, 0), 180);
+        assert_eq!(guest_wait_secs(true, Paused, 30), 180);
+        assert_eq!(guest_wait_secs(true, Stopped, 9999), 35 * 60);
+        assert_eq!(guest_wait_secs(true, Starting, 0), 35 * 60);
+        assert_eq!(guest_wait_secs(true, Running, 181), 35 * 60 - 181);
+        assert_eq!(guest_wait_secs(true, Running, 24 * 3600), 180);
+    }
+
+    #[test]
+    fn xcode_consent_is_explicit_and_incompatible_with_inspection() {
+        use clap::Parser;
+        for consent in [false, true] {
+            let mut args = vec!["wsm", "install", "Xcode.xip"];
+            if consent {
+                args.push("--accept-xcode-license");
+            }
+            let cli = super::Cli::try_parse_from(&args).unwrap();
+            let super::Commands::Install { accept_xcode_license, .. } = cli.command else {
+                panic!("expected install");
+            };
+            assert_eq!(accept_xcode_license, consent);
+            args.push("--inspect-only");
+            assert_eq!(super::Cli::try_parse_from(args).is_err(), consent);
+        }
+    }
 
     #[test]
     fn installer_file_is_for_unattended_cache_enabled_installs() {

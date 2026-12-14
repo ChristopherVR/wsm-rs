@@ -63,7 +63,7 @@ Working on both hosts today: the background VM with start, stop, pause and resum
 
 Not yet verified or limited:
 
-- **Full Xcode:** `wsm install Xcode_<version>.xip` installs it and runs its first-launch setup, but Xcode itself has not been verified end to end, because it needs an Apple ID to download.
+- **Full Xcode:** `wsm install Xcode_<version>.xip` installs it and leaves license review and setup to Xcode by default. However, Xcode itself has not been verified end to end, because it needs an Apple ID to download.
 - **iOS Simulator:** built in, but not verified end to end for the same reason.
 - **Memory reclaim:** idle auto-pause stops the vCPUs; it does not return guest memory to the host.
 - **Metal acceleration:** only when the separately installed third-party `reims-vgpu` QEMU device is present. See [GPU acceleration](gpu.md).

@@ -121,7 +121,7 @@ Opens the inline macOS zsh shell (the same as plain `wsm`). `--gui` opens the ma
 | `wsm windows` | Lists the macOS app windows the agent reports. |
 | `wsm apps [--sync-shortcuts]` | Lists installed macOS apps. `--sync-shortcuts` creates a launcher with the app's icon for every app: in the **Orchard macOS Apps** Start Menu folder on Windows, as `.desktop` entries on Linux. |
 | `wsm shortcut <APP> [--desktop]` | Creates a Start Menu launcher for one app that opens only that app. `--desktop` also puts a shortcut on the Desktop. |
-| `wsm install <PATH> [--inspect-only]` | Installs a `.dmg`, `.pkg`, `.app`, `.zip` or `.xip` from the host into macOS, including Xcode's first-launch setup. `--inspect-only` checks the package on the host without installing. |
+| `wsm install <PATH> [--inspect-only]` | Installs a `.dmg`, `.pkg`, `.app`, `.zip` or `.xip` from the host into macOS. Use `--accept-xcode-license` only to accept the license for this Xcode installation and run first-launch setup. `--inspect-only` checks the package on the host without installing. |
 | `wsm register-shell` | Windows only: adds per-user Explorer handlers so double-clicking a `.dmg`, `.pkg` or `.app` opens it with Orchard. |
 
 See [Run macOS GUI apps](gui-apps.md).
