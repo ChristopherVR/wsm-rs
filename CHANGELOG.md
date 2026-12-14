@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.10] - 2026-12-14
 
 **Upgrading:** a VM installed with an older release (for example `--macos sequoia`) moves to macOS 26 Tahoe with `wsm upgrade-macos`. Current App Store apps and Xcode 26 need macOS 26.
 
