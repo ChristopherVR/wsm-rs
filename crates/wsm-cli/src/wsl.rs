@@ -178,7 +178,7 @@ fn valid_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn instance_config_path(name: &str) -> PathBuf {
+pub(crate) fn instance_config_path(name: &str) -> PathBuf {
     if name.eq_ignore_ascii_case(DEFAULT_INSTANCE) {
         default_config_path()
     } else {
@@ -314,7 +314,7 @@ pub fn other_instance_ports(current_cfg: &Path) -> std::collections::BTreeSet<u1
     out
 }
 
-async fn instance_state(config: &WsmConfig) -> VmState {
+pub(crate) async fn instance_state(config: &WsmConfig) -> VmState {
     match tokio::time::timeout(
         std::time::Duration::from_secs(2),
         send_daemon_request(&config.daemon.control_addr, &DaemonRequest::Status),

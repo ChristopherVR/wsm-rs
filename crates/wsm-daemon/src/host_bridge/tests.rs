@@ -49,6 +49,7 @@ impl Fixture {
             roots_provider: None,
             drops_dir: dir.join("drops"),
             interop: true,
+            airdrop: None,
             excluded_ports: Vec::new(),
         };
         let bridge = start_host_bridge(cfg).await.unwrap();

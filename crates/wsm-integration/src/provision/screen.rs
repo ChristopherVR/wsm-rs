@@ -325,8 +325,10 @@ pub fn card_means_finished(
     if screen_w == 0 || screen_h == 0 {
         return false;
     }
-    let w_ok = c.width >= screen_w / 5 && c.width <= screen_w * 3 / 5;
-    let h_ok = c.height >= screen_h / 5 && c.height <= screen_h * 3 / 5;
+    // Setup Assistant's card is 800x600 at any resolution: 62 % by 75 % of the 1280x800
+    // screen the install runs at, so up to four fifths counts (a maximised window is larger).
+    let w_ok = c.width >= screen_w / 5 && c.width <= screen_w * 4 / 5;
+    let h_ok = c.height >= screen_h / 5 && c.height <= screen_h * 4 / 5;
     w_ok && h_ok && stable_secs >= 60 && quiet_secs >= 300
 }
 
@@ -523,6 +525,10 @@ mod tests {
         let c = detect_card(&f).expect("card");
         assert!(c.width.abs_diff(800) <= 4 && c.height.abs_diff(600) <= 6, "{c:?}");
         assert!(card_means_finished(Some(c), 1920, 1080, 60, 300));
+        // The same card on the 1280x800 install screen (seen in a live macOS 15.8 install).
+        let c = Card { x: 240, y: 100, width: 800, height: 600 };
+        assert!(card_means_finished(Some(c), 1280, 800, 60, 300));
+        assert!(!card_means_finished(Some(Card { x: 0, y: 0, width: 1280, height: 770 }), 1280, 800, 999, 999));
         // A pale coloured panel is not the card.
         let mut tinted = Frame::solid(1920, 1080, [40, 70, 30]);
         tinted.fill(558, 240, 800, 600, [236, 236, 200]);

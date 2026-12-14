@@ -127,7 +127,7 @@ fn detect_hypervisor(prefer_native_reims: bool) -> (HypervisorKind, bool) {
         }
 
         // Fallback: WSL2 nested KVM (/dev/kvm) when reims-vgpu is not installed.
-        let wsl_kvm = std::process::Command::new("wsl")
+        let wsl_kvm = crate::wsl::command()
             .args(["-e", "test", "-e", "/dev/kvm"])
             .status()
             .map(|s| s.success())

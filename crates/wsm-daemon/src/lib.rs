@@ -8,6 +8,7 @@
 //! - Clipboard, Audio, Filesystem, and Shortcut integration (`wsm-integration`)
 //! - Control-plane JSON-line RPC server for `wsm` CLI
 
+pub mod airdrop;
 pub mod control;
 pub mod host_bridge;
 pub mod service;

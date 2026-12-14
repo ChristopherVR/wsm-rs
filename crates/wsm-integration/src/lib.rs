@@ -9,19 +9,23 @@
 //! - OpenCore boot image builder (pinned OpenCorePkg release, GPT + FAT32 ESP, `config.plist`)
 
 pub mod agent;
+pub mod airdrop;
 pub mod apple_bundle;
+pub mod apple_installer;
 pub mod apple_recovery;
 pub mod audio;
 pub mod clipboard;
 pub mod efi_image;
 pub mod guest_settings;
 pub mod linux_launchers;
+pub mod mac_serial;
 pub mod opencore;
 pub mod path_bridge;
 pub mod provision;
 pub mod shortcuts;
 #[cfg(target_os = "windows")]
 pub mod win_shell;
+pub mod wsl_distro;
 
 pub use apple_bundle::{
     ApplePackageKind, PackageInspection, extract_png_from_icns, inspect_apple_package,

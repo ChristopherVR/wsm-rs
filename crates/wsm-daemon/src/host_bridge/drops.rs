@@ -39,6 +39,10 @@ pub(super) async fn handle(
         return super::interop::exec(state, req).await;
     }
 
+    if let Some(op) = rest.strip_prefix("airdrop/") {
+        return super::airdrop::handle(state, req, op).await;
+    }
+
     if let Some(raw) = rest.strip_prefix("to-macos/") {
         if method != Method::GET && method != Method::HEAD {
             return status(StatusCode::METHOD_NOT_ALLOWED);

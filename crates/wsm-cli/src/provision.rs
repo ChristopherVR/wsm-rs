@@ -460,6 +460,7 @@ impl<G: GuestIo> Provisioner<G> {
     /// Start `startosinstall`; fall back to the installer window when Recovery has none.
     pub fn stage_start_installer(&mut self) -> Result<()> {
         self.enter(SetupStage::StartingInstaller);
+        self.stage_full_installer();
         self.progress(
             0.2,
             "running Apple's installer (licence accepted in wsm install-os)",
@@ -497,6 +498,29 @@ impl<G: GuestIo> Provisioner<G> {
             }
         }
         unreachable!("the loop returns")
+    }
+
+    /// Copy Apple's full installer from the package disk (downloaded on the host by `wsm
+    /// install-os`) to Macintosh HD, so `startosinstall` needs no download. Any failure leaves
+    /// Recovery's own installer, which downloads macOS through the VM instead.
+    fn stage_full_installer(&mut self) {
+        let Some((_, bytes)) = wsm_core::setup_state::installer_link(&self.opts.data_dir) else {
+            return;
+        };
+        self.progress(
+            0.05,
+            format!("copying Apple's installer ({:.1} GiB) from the host", bytes as f64 / (1u64 << 30) as f64),
+        );
+        match self.run_step(Step::StageInstaller { bytes }, 1800.0) {
+            Ok(Verdict::Green) => self.log("  the full installer is on Macintosh HD; macOS needs no download"),
+            Ok(v) => {
+                let screen = self.save_screen("installer-copy-screen");
+                self.log(&format!(
+                    "  copying the full installer failed ({v:?}, screen {screen:?}); Recovery downloads macOS instead"
+                ));
+            }
+            Err(e) => self.log(&format!("  copying the full installer failed ({e:#}); Recovery downloads macOS instead")),
+        }
     }
 
     /// Fallback: open the installer window and let the user click through it; everything
@@ -1330,6 +1354,38 @@ mod tests {
         let png = saved.error_screen.unwrap();
         assert!(std::fs::read(png).unwrap().starts_with(b"\x89PNG"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_installer_is_copied_before_startosinstall() {
+        let dir = tmp("cached-installer");
+        let pkg = dir.join("InstallAssistant.pkg");
+        std::fs::write(&pkg, b"pkg-bytes").unwrap();
+        setup_state::set_installer_link(&dir, Some((&pkg, 9))).unwrap();
+        let mut fake = Fake::new();
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        p.run(SetupStage::Preparing).unwrap();
+        let typed: Vec<&str> = fake.typed.iter().map(|(t, _)| t.as_str()).collect();
+        let stage = typed.iter().position(|t| t.contains("orchard_stage_installer 9")).expect("staged");
+        let start = typed.iter().position(|t| t.contains("orchard_start_install")).expect("started");
+        assert!(stage < start);
+    }
+
+    #[test]
+    fn failed_installer_copy_falls_back_to_recovery_download() {
+        let dir = tmp("cached-installer-fails");
+        let pkg = dir.join("InstallAssistant.pkg");
+        std::fs::write(&pkg, b"pkg-bytes").unwrap();
+        setup_state::set_installer_link(&dir, Some((&pkg, 9))).unwrap();
+        let mut fake = Fake::new().reply("orchard_stage_installer", &[RED]);
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        p.run(SetupStage::Preparing).unwrap();
+        assert!(fake.typed.iter().any(|(t, _)| t.contains("orchard_start_install")));
+        // Without a link nothing is staged.
+        let dir = tmp("no-cached-installer");
+        let mut fake = Fake::new();
+        Provisioner::new(&mut fake, state(), opts(&dir, true)).run(SetupStage::Preparing).unwrap();
+        assert!(!fake.typed.iter().any(|(t, _)| t.contains("orchard_stage_installer")));
     }
 
     #[test]

@@ -48,6 +48,9 @@ pub enum Step {
     PrepDisk { disk_gb: u32 },
     /// Macintosh HD is mounted and writable.
     PickTarget,
+    /// Copy and expand Apple's full installer from the attached package disk of `bytes` bytes
+    /// (exit 3 when it is not attached).
+    StageInstaller { bytes: u64 },
     /// `startosinstall --agreetolicense` (exit 3 when Recovery has no such tool).
     StartInstall,
     /// Open the installer window for the user (fallback).
@@ -85,8 +88,20 @@ b=$(diskutil info $d|sed -n 's/.*Disk Size:.*(\\([0-9]*\\) Bytes).*/\\1/p');\
         }
         (Step::PickTarget, true) => from_stick("orchard_pick_target"),
         (Step::PickTarget, false) => "diskutil info '/Volumes/Macintosh HD'|grep -qE '(Volume Read-Only|Read-Only Volume): *No'".into(),
+        (Step::StageInstaller { bytes }, true) => from_stick(&format!("orchard_stage_installer {bytes}")),
+        (Step::StageInstaller { bytes }, false) => format!(
+            "V='/Volumes/Macintosh HD';S=;for d in $(diskutil list|grep '^/dev/disk'|cut -d' ' -f1);do \
+b=$(diskutil info $d|sed -n 's/.*Disk Size:.*(\\([0-9]*\\) Bytes).*/\\1/p');\
+[ \"${{b:-0}}\" -ge {bytes} ]&&[ \"${{b:-0}}\" -lt {end} ]&&S=$d;done;[ -n \"$S\" ]||exit 3;\
+ls \"$V\"/Applications/Install\\ macOS*.app/Contents/SharedSupport/SharedSupport.dmg&&exit 0;\
+P=\"$V/OrchardInstallAssistant.pkg\";dd if=/dev/r${{S#/dev/}} bs=8m|head -c {bytes} >\"$P\";\
+[ \"$(stat -f %z \"$P\")\" = {bytes} ]||exit 1;installer -pkg \"$P\" -target \"$V\";\
+A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app|tail -1);[ -x \"$A/Contents/Resources/startosinstall\" ]||exit 1;\
+mkdir -p \"$A/Contents/SharedSupport\";ln -f \"$P\" \"$A/Contents/SharedSupport/SharedSupport.dmg\"&&rm -f \"$P\"",
+            end = bytes + 512
+        ),
         (Step::StartInstall, true) => from_stick("orchard_start_install"),
-        (Step::StartInstall, false) => "A=;for a in /Install\\ macOS*.app;do [ -x \"$a/Contents/Resources/startosinstall\" ]&&A=$a;done;\
+        (Step::StartInstall, false) => "A=;for a in /Install\\ macOS*.app /Volumes/Macintosh\\ HD/Applications/Install\\ macOS*.app;do [ -x \"$a/Contents/Resources/startosinstall\" ]&&A=$a;done;\
 [ -n \"$A\" ]||exit 3;\"$A/Contents/Resources/startosinstall\" --agreetolicense --volume '/Volumes/Macintosh HD'".into(),
         (Step::OpenInstaller, true) => from_stick("orchard_open_installer"),
         (Step::OfflineSetup, true) => from_stick(&format!("orchard_offline_setup \"${{S%/*}}/{PAYLOAD_DIR}\"")),
@@ -112,6 +127,7 @@ mod tests {
             Step::StickPresent,
             Step::PrepDisk { disk_gb: 80 },
             Step::PickTarget,
+            Step::StageInstaller { bytes: 15_667_278_673 },
             Step::StartInstall,
             Step::OpenInstaller,
             Step::OfflineSetup,

@@ -113,6 +113,14 @@ Apple's macOS license agreement only permits running macOS on Apple-branded hard
 
 Only through Apple's iOS Simulator. `wsm ios` boots a simulator device as a native window, opens URLs in Mobile Safari, and installs and launches simulator builds (`.app`) you built. It needs full Xcode plus an iOS runtime (`wsm ios setup`), and it has not been verified end to end yet. The VM is an Intel Mac, so App Store iPhone and iPad apps, which need Apple silicon, do not run. See [iOS Simulator](tutorials/ios-simulator.md).
 
+### Can I use iMessage, FaceTime and AirDrop?
+
+iMessage and FaceTime: Orchard gives each VM what Apple's activation checks for (a unique serial number, board serial, ROM and system UUID, and a built-in `en0`), so you can sign in with your Apple ID in Messages and FaceTime. Apple can still refuse a sign-in from a new device for account reasons; if Messages says it cannot sign in, contact Apple Support with the code it shows. VMs from Orchard 0.1.7 and earlier need `wsm setup --rebuild-opencore` once first. See [Machine identity](install/install.md#machine-identity-imessage-and-facetime).
+
+AirDrop works through a supported Wi-Fi card on the host, because the VM itself has no Wi-Fi radio. Orchard runs [Owly](https://github.com/t4t5/owly), an open AirDrop implementation, on the host (inside WSL2 on Windows, with a USB Wi-Fi adapter) and hands the files to macOS: received files land in `~/Downloads`, and **Send with AirDrop (via PC)** in Finder sends files. iPhones must be set to **Everyone for 10 minutes**. It is off by default and experimental. See [AirDrop and Apple Account](airdrop.md).
+
+To sign macOS in to your Apple Account once, run `wsm apple-id sign-in` (see [Sign in to your Apple Account](airdrop.md#sign-in-to-your-apple-account)).
+
 ### Can I use Xcode?
 
 The Xcode Command Line Tools work: you can build Swift and SwiftUI apps from a host folder. `wsm install Xcode_<version>.xip` installs full Xcode and runs its first-launch setup, but full Xcode has not been verified end to end, because it needs an Apple ID to download. See [Build apps with Swift and Xcode](tutorials/xcode-and-swift.md).
