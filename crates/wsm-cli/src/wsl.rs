@@ -173,7 +173,7 @@ fn valid_name(name: &str) -> Result<()> {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
         || name.starts_with('.')
     {
-        bail!("invalid instance name '{name}': use letters, digits, '-', '_' or '.'");
+        bail!("{}", tr!("invalid instance name '{}': use letters, digits, '-', '_' or '.'", name));
     }
     Ok(())
 }
@@ -207,12 +207,12 @@ pub fn resolve_config_path(instance: Option<&str>) -> Result<PathBuf> {
     valid_name(&name)?;
     let path = instance_config_path(&name);
     if !path.is_file() {
-        bail!("there is no macOS instance named '{name}'. See `wsm --list`.");
+        bail!("{}", tr!("there is no macOS instance named '{}'. See `wsm --list`.", name));
     }
     // An instance imported before the firmware existed still points at the shared files;
     // give it private copies now, before anything can start it.
     if let Err(e) = isolate_instance_config_firmware(&path) {
-        eprintln!("warning: could not give {name} its own firmware copies: {e:#}");
+        eprintln!("{}", tr!("warning: could not give {} its own firmware copies: {}", name, format_args!("{:#}", e)));
     }
     Ok(path)
 }
@@ -254,14 +254,14 @@ fn isolate_instance_firmware(cfg: &mut WsmConfig, dir: &Path) -> Result<bool> {
         if let Err(e) = std::fs::copy(&*path, &partial) {
             let _ = std::fs::remove_file(&partial);
             return Err(e).with_context(|| {
-                format!("failed to copy {} to {}", path.display(), partial.display())
+                tr!("failed to copy {} to {}", path.display(), partial.display())
             });
         }
         if let Err(e) = std::fs::rename(&partial, &private) {
             let _ = std::fs::remove_file(&partial);
             // Typically the instance is running and holds its current copy open.
             return Err(e).with_context(|| {
-                format!("could not replace {} (is this instance running?)", private.display())
+                tr!("could not replace {} (is this instance running?)", private.display())
             });
         }
         *path = private;
@@ -272,7 +272,7 @@ fn isolate_instance_firmware(cfg: &mut WsmConfig, dir: &Path) -> Result<bool> {
 
 /// [`isolate_instance_firmware`] for the instance config at `cfg_path`, saving it if needed.
 fn isolate_instance_config_firmware(cfg_path: &Path) -> Result<()> {
-    let dir = cfg_path.parent().context("bad instance path")?;
+    let dir = cfg_path.parent().context(tr!("bad instance path"))?;
     let mut cfg = WsmConfig::load_or_default(cfg_path)?;
     if isolate_instance_firmware(&mut cfg, dir)? {
         cfg.save(cfg_path)?;
@@ -328,20 +328,20 @@ pub(crate) async fn instance_state(config: &WsmConfig) -> VmState {
 
 fn state_label(st: VmState) -> &'static str {
     match st {
-        VmState::Running => "Running",
-        VmState::Paused => "Paused",
-        VmState::Starting => "Starting",
-        VmState::Stopping => "Stopping",
-        VmState::Stopped => "Stopped",
-        VmState::Error => "Error",
+        VmState::Running => tr!("Running"),
+        VmState::Paused => tr!("Paused"),
+        VmState::Starting => tr!("Starting"),
+        VmState::Stopping => tr!("Stopping"),
+        VmState::Stopped => tr!("Stopped"),
+        VmState::Error => tr!("Error"),
     }
 }
 
 /// `wsm --list [--verbose] [--running] [--quiet] [--online]`.
 pub async fn cmd_list(verbose: bool, running: bool, quiet: bool, online: bool) -> Result<()> {
     if online {
-        println!("macOS releases that `wsm --install --macos <NAME>` can download from Apple:\n");
-        println!("  NAME       VERSION");
+        println!("{}", tr!("macOS releases that `wsm --install --macos <NAME>` can download from Apple:\n"));
+        println!("  {:<10} {}", tr!("NAME"), tr!("VERSION"));
         for (name, ver) in [
             ("tahoe", "macOS 26 (default)"),
             ("sequoia", "macOS 15"),
@@ -375,14 +375,16 @@ pub async fn cmd_list(verbose: bool, running: bool, quiet: bool, online: bool) -
         return Ok(());
     }
     if rows.is_empty() {
-        println!(
-            "No macOS instances{}. Install one with `wsm --install`.",
-            if running { " are running" } else { " are installed" }
-        );
+        let reason = if running {
+            tr!("No macOS instances are running.")
+        } else {
+            tr!("No macOS instances are installed. Install one with `wsm --install`.")
+        };
+        println!("{reason}");
         return Ok(());
     }
     if verbose {
-        println!("  {:<16} {:<9} {:<7} {:<6} DISK", "NAME", "STATE", "VCPUS", "RAM");
+        println!("  {:<16} {:<9} {:<7} {:<6} {}", tr!("NAME"), tr!("STATE"), "VCPUS", "RAM", tr!("DISK"));
         for (name, st, cfg) in rows {
             let mark = if name == default { '*' } else { ' ' };
             println!(
@@ -395,10 +397,10 @@ pub async fn cmd_list(verbose: bool, running: bool, quiet: bool, online: bool) -
             );
         }
     } else {
-        println!("Orchard macOS instances:");
+        println!("{}", tr!("Orchard macOS instances:"));
         for (name, _, _) in rows {
             if name == default {
-                println!("{name} (Default)");
+                println!("{}", tr!("{} (Default)", name));
             } else {
                 println!("{name}");
             }
@@ -418,7 +420,7 @@ pub async fn cmd_shutdown() -> Result<()> {
         };
         let state = instance_state(&cfg).await;
         if matches!(state, VmState::Running | VmState::Paused) {
-            println!("Shutting down {name}...");
+            println!("{}", tr!("Shutting down {}...", name));
             stopped += 1;
         }
         // Every reachable daemon exits, also with the VM already stopped, so config edits
@@ -426,11 +428,11 @@ pub async fn cmd_shutdown() -> Result<()> {
         if let Ok(DaemonResponse::Error { message }) =
             send_daemon_request(&cfg.daemon.control_addr, &DaemonRequest::Shutdown).await
         {
-            bail!("could not shut down {name}: {message}");
+            bail!("{}", tr!("could not shut down {}: {}", name, message));
         }
     }
     if stopped == 0 {
-        println!("No macOS instance is running.");
+        println!("{}", tr!("No macOS instance is running."));
     }
     Ok(())
 }
@@ -438,7 +440,7 @@ pub async fn cmd_shutdown() -> Result<()> {
 async fn require_stopped(name: &str, cfg: &WsmConfig) -> Result<()> {
     let st = instance_state(cfg).await;
     if st != VmState::Stopped && st != VmState::Error {
-        bail!("{name} is {}. Stop it first: wsm --terminate {name}", state_label(st));
+        bail!("{}", tr!("{} is {}. Stop it first: wsm --terminate {}", name, state_label(st), name));
     }
     Ok(())
 }
@@ -447,9 +449,9 @@ fn run_tar(args: &[&std::ffi::OsStr]) -> Result<()> {
     let status = std::process::Command::new("tar")
         .args(args)
         .status()
-        .context("failed to run `tar` (ships with Windows 10+ and every Linux distribution)")?;
+        .context(tr!("failed to run `tar` (ships with Windows 10+ and every Linux distribution)"))?;
     if !status.success() {
-        bail!("`tar` failed ({status})");
+        bail!("{}", tr!("`tar` failed ({})", status));
     }
     Ok(())
 }
@@ -479,12 +481,12 @@ pub async fn cmd_export(name: &str, file: &Path) -> Result<()> {
     require_stopped(name, &cfg).await?;
     let disk = &cfg.vm.disk_image;
     if !disk.is_file() {
-        bail!("{name} has no disk image at {}", disk.display());
+        bail!("{}", tr!("{} has no disk image at {}", name, disk.display()));
     }
-    println!("Exporting {name} to {} (this can take a while)...", file.display());
+    println!("{}", tr!("Exporting {} to {} (this can take a while)...", name, file.display()));
     if is_disk_image(file) {
         std::fs::copy(disk, file)
-            .with_context(|| format!("failed to copy {} to {}", disk.display(), file.display()))?;
+            .with_context(|| tr!("failed to copy {} to {}", disk.display(), file.display()))?;
     } else {
         let staging = std::env::temp_dir().join(format!(
             "wsm-export-{}",
@@ -493,8 +495,8 @@ pub async fn cmd_export(name: &str, file: &Path) -> Result<()> {
         std::fs::create_dir_all(&staging)?;
         let manifest = staging.join("wsm.toml");
         cfg.save(&manifest)?;
-        let disk_dir = disk.parent().context("disk image has no parent folder")?;
-        let disk_name = disk.file_name().context("disk image has no file name")?;
+        let disk_dir = disk.parent().context(tr!("disk image has no parent folder"))?;
+        let disk_name = disk.file_name().context(tr!("disk image has no file name"))?;
         let result = run_tar(&[
             "-cf".as_ref(),
             file.as_os_str(),
@@ -508,7 +510,7 @@ pub async fn cmd_export(name: &str, file: &Path) -> Result<()> {
         let _ = std::fs::remove_dir_all(&staging);
         result?;
     }
-    println!("Export complete.");
+    println!("{}", tr!("Export complete."));
     Ok(())
 }
 
@@ -528,29 +530,29 @@ fn next_instance_index() -> Result<u16> {
     }
     (1..=99)
         .find(|i| !used.contains(i))
-        .context("too many instances (99 maximum)")
+        .context(tr!("too many instances (99 maximum)"))
 }
 
 /// `wsm --import <instance> <install dir> <file> [--in-place]`.
 pub async fn cmd_import(name: &str, install_dir: &Path, file: &Path, in_place: bool) -> Result<()> {
     valid_name(name)?;
     if name.eq_ignore_ascii_case(DEFAULT_INSTANCE) || instance_config_path(name).is_file() {
-        bail!("an instance named '{name}' already exists");
+        bail!("{}", tr!("an instance named '{}' already exists", name));
     }
     if !file.is_file() {
-        bail!("{} does not exist", file.display());
+        bail!("{}", tr!("{} does not exist", file.display()));
     }
     let mut cfg = WsmConfig::default();
     let disk = if in_place {
         if !is_disk_image(file) {
-            bail!("--in-place needs a .qcow2 disk image");
+            bail!("{}", tr!("--in-place needs a .qcow2 disk image"));
         }
         absolute(file)?
     } else {
         std::fs::create_dir_all(install_dir)
             .with_context(|| format!("cannot create {}", install_dir.display()))?;
         let install_dir = absolute(install_dir)?;
-        println!("Importing {name} into {} (this can take a while)...", install_dir.display());
+        println!("{}", tr!("Importing {} into {} (this can take a while)...", name, install_dir.display()));
         if is_disk_image(file) {
             let dst = install_dir.join("macos.qcow2");
             std::fs::copy(file, &dst)?;
@@ -573,7 +575,7 @@ pub async fn cmd_import(name: &str, install_dir: &Path, file: &Path, in_place: b
                 .flatten()
                 .map(|e| e.path())
                 .find(|p| is_disk_image(p))
-                .context("the archive does not contain a .qcow2 disk image")?
+                .context(tr!("the archive does not contain a .qcow2 disk image"))?
         }
     };
     cfg.vm.name = name.to_string();
@@ -593,14 +595,12 @@ pub async fn cmd_import(name: &str, install_dir: &Path, file: &Path, in_place: b
         cfg.vm.opencore_image = default_cfg.vm.opencore_image;
     }
     let path = instance_config_path(name);
-    let instance_dir = path.parent().context("bad instance path")?;
+    let instance_dir = path.parent().context(tr!("bad instance path"))?;
     std::fs::create_dir_all(instance_dir)?;
     isolate_instance_firmware(&mut cfg, instance_dir)?;
     cfg.save(&path)?;
     println!(
-        "Imported {name}. Start it with `wsm -d {name}` (ports: control {}, VNC {}).",
-        cfg.daemon.control_addr, cfg.daemon.vnc_addr
-    );
+        "{}", tr!("Imported {}. Start it with `wsm -d {}` (ports: control {}, VNC {}).", name, name, cfg.daemon.control_addr, cfg.daemon.vnc_addr));
     Ok(())
 }
 
@@ -611,16 +611,14 @@ pub async fn cmd_unregister(name: &str, yes: bool) -> Result<()> {
     require_stopped(name, &cfg).await?;
     if !yes {
         if !std::io::stdin().is_terminal() {
-            bail!("refusing to delete {name} without confirmation; pass --yes");
+            bail!("{}", tr!("refusing to delete {} without confirmation; pass --yes", name));
         }
         eprint!(
-            "This permanently deletes {name} and its disk {}. Type the instance name to confirm: ",
-            cfg.vm.disk_image.display()
-        );
+            "{}", tr!("This permanently deletes {} and its disk {}. Type the instance name to confirm: ", name, cfg.vm.disk_image.display()));
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         if line.trim() != name {
-            bail!("not confirmed; nothing was deleted");
+            bail!("{}", tr!("not confirmed; nothing was deleted"));
         }
     }
     if cfg.vm.disk_image.is_file() {
@@ -628,13 +626,13 @@ pub async fn cmd_unregister(name: &str, yes: bool) -> Result<()> {
             .with_context(|| format!("could not delete {}", cfg.vm.disk_image.display()))?;
     }
     if name.eq_ignore_ascii_case(DEFAULT_INSTANCE) {
-        println!("Deleted the {DEFAULT_INSTANCE} disk. Reinstall with `wsm --install`.");
+        println!("{}", tr!("Deleted the {} disk. Reinstall with `wsm --install`.", DEFAULT_INSTANCE));
     } else {
-        std::fs::remove_dir_all(cfg_path.parent().context("bad instance path")?)?;
+        std::fs::remove_dir_all(cfg_path.parent().context(tr!("bad instance path"))?)?;
         if default_instance() == name {
             let _ = std::fs::remove_file(default_marker());
         }
-        println!("Unregistered {name}.");
+        println!("{}", tr!("Unregistered {}.", name));
     }
     Ok(())
 }
@@ -644,7 +642,7 @@ pub fn cmd_set_default(name: &str) -> Result<()> {
     resolve_config_path(Some(name))?;
     std::fs::create_dir_all(config_dir())?;
     std::fs::write(default_marker(), name)?;
-    println!("{name} is now the default instance.");
+    println!("{}", tr!("{} is now the default instance.", name));
     Ok(())
 }
 

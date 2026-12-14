@@ -41,14 +41,13 @@ pub fn validate_resource_limits(
 ) -> Result<(u32, u64)> {
     let max_cpus = (host_cpus as u32).clamp(2, 16);
     if cpus < 2 || cpus > max_cpus {
-        bail!("choose between 2 and {max_cpus} vCPU cores (host has {host_cpus} logical CPUs)");
+        bail!("{}", tr!("choose between 2 and {} vCPU cores (host has {} logical CPUs)", max_cpus, host_cpus));
     }
     let reserve = (host_memory_mb / 3).max(4096);
     let max_mb = host_memory_mb.saturating_sub(reserve).clamp(4096, 65536);
     if memory_mb < 4096 || memory_mb > max_mb {
         bail!(
-            "choose between 4096 MB and {max_mb} MB of RAM (host has {host_memory_mb} MB total)"
-        );
+            "{}", tr!("choose between 4096 MB and {} MB of RAM (host has {} MB total)", max_mb, host_memory_mb));
     }
     let aligned_mb = (memory_mb / 256) * 256;
     Ok((cpus, aligned_mb.max(4096)))
@@ -73,16 +72,14 @@ pub fn cmd_resources(
 ) -> Result<()> {
     let caps = detect_host_capabilities();
     if cpus.is_none() && memory_mb.is_none() && resolution.is_none() && ui_scale.is_none() {
-        println!("Orchard macOS Runtime Resources ({}):", cfg_path.display());
-        println!("  vCPUs:              {} (host: {})", config.vm.vcpus, caps.logical_cpus);
+        println!("{}", tr!("Orchard macOS Runtime Resources ({}):", cfg_path.display()));
+        println!("{}", tr!("  vCPUs:              {} (host: {})", config.vm.vcpus, caps.logical_cpus));
         println!(
-            "  Memory:             {} MB (host: {} MB)",
-            config.vm.memory_mb, caps.total_memory_mb
-        );
-        println!("  Display Resolution: {}", config.vm.display_resolution);
-        println!("  UI Scale:           {}", config.compositor.ui_scale);
-        println!("  Idle Auto-Pause:    {}s", config.vm.idle_pause_secs);
-        println!("  Idle Shutdown:      {}s", config.vm.idle_shutdown_secs);
+            "{}", tr!("  Memory:             {} MB (host: {} MB)", config.vm.memory_mb, caps.total_memory_mb));
+        println!("{}", tr!("  Display Resolution: {}", config.vm.display_resolution));
+        println!("{}", tr!("  UI Scale:           {}", config.compositor.ui_scale));
+        println!("{}", tr!("  Idle Auto-Pause:    {}s", config.vm.idle_pause_secs));
+        println!("{}", tr!("  Idle Shutdown:      {}s", config.vm.idle_shutdown_secs));
         return Ok(());
     }
 
@@ -103,7 +100,7 @@ pub fn cmd_resources(
             || parts[0].parse::<u32>().unwrap_or(0) < 800
             || parts[1].parse::<u32>().unwrap_or(0) < 600
         {
-            bail!("invalid resolution '{res}' (expected WxH such as 1920x1080 or 2560x1440)");
+            bail!("{}", tr!("invalid resolution '{}' (expected WxH such as 1920x1080 or 2560x1440)", res));
         }
         config.vm.display_resolution = res;
     }
@@ -116,18 +113,18 @@ pub fn cmd_resources(
                 .map(|p| (100..=300).contains(&p) && p % 25 == 0)
                 .unwrap_or(false);
         if !valid {
-            bail!("invalid ui-scale '{scale}' (use 'auto' or 100..300 in steps of 25)");
+            bail!("{}", tr!("invalid ui-scale '{}' (use 'auto' or 100..300 in steps of 25)", scale));
         }
         config.compositor.ui_scale = norm;
     }
 
     config.save(cfg_path)?;
-    println!("Updated runtime resources in {}:", cfg_path.display());
+    println!("{}", tr!("Updated runtime resources in {}:", cfg_path.display()));
     println!("  vCPUs:              {}", config.vm.vcpus);
-    println!("  Memory:             {} MB", config.vm.memory_mb);
-    println!("  Display Resolution: {}", config.vm.display_resolution);
-    println!("  UI Scale:           {}", config.compositor.ui_scale);
-    println!("Run `wsm --shutdown` to apply the changes; the next command starts macOS with them.");
+    println!("{}", tr!("  Memory:             {} MB", config.vm.memory_mb));
+    println!("{}", tr!("  Display Resolution: {}", config.vm.display_resolution));
+    println!("{}", tr!("  UI Scale:           {}", config.compositor.ui_scale));
+    println!("{}", tr!("Run `wsm --shutdown` to apply the changes; the next command starts macOS with them."));
     Ok(())
 }
 
@@ -138,7 +135,7 @@ pub fn cmd_resources(
 pub fn cmd_trim(config: &WsmConfig, sudo_password: Option<String>, force: bool) -> Result<()> {
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);
     if !agent.ping() {
-        bail!("orchard-agent is not reachable at {}. Start and sign in to macOS first.", config.daemon.guest_agent_addr);
+        bail!("{}", tr!("orchard-agent is not reachable at {}. Start and sign in to macOS first.", config.daemon.guest_agent_addr));
     }
 
     let script = build_guest_trim_script(sudo_password.as_deref(), force);
@@ -147,7 +144,7 @@ pub fn cmd_trim(config: &WsmConfig, sudo_password: Option<String>, force: bool) 
         "f=$(mktemp /tmp/orchard-trim.XXXXXX) && printf '%s' '{b64}' | base64 -D > \"$f\" && zsh \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
     );
 
-    println!("Applying Orchard / WSM guest performance profile inside macOS...");
+    println!("{}", tr!("Applying Orchard guest performance profile inside macOS..."));
     let env: Vec<(&str, &str)> = sudo_password
         .as_deref()
         .map(|pw| vec![("ORCHARD_SUDO_PW", pw)])
@@ -161,7 +158,7 @@ pub fn cmd_trim(config: &WsmConfig, sudo_password: Option<String>, force: bool) 
         eprint!("{stderr}");
     }
     if code != 0 {
-        bail!("guest trim script exited with code {code}");
+        bail!("{}", tr!("guest trim script exited with code {}", code));
     }
     apply_guest_settings(config, &agent, sudo_password.as_deref(), force);
     Ok(())
@@ -182,34 +179,30 @@ fn apply_guest_settings(
     };
     match apply_guest_profile(agent, config.input.natural_scrolling, sudo_password) {
         Ok(summary) if summary.contains("admin=0") => println!(
-            "macOS settings applied (scroll direction, no screensaver, Setup Assistant keys). \
-             Display sleep and the screen lock need administrator rights: run `wsm trim --password`."
-        ),
+            "{}", tr!("macOS settings applied (scroll direction, no screensaver, Setup Assistant keys). \
+             Display sleep and the screen lock need administrator rights: run `wsm trim --password`.")),
         Ok(_) => println!(
-            "macOS settings applied (scroll direction, no screensaver or display sleep, Setup Assistant keys)."
-        ),
-        Err(e) => eprintln!("warning: could not apply macOS settings: {e:#}"),
+            "{}", tr!("macOS settings applied (scroll direction, no screensaver or display sleep, Setup Assistant keys).")),
+        Err(e) => eprintln!("{}", tr!("warning: could not apply macOS settings: {}", format_args!("{:#}", e))),
     }
     if !config.guest.sync_time_zone {
         return;
     }
     let Some(zone) = host_time_zone() else {
-        eprintln!("warning: could not read this computer's time zone; macOS keeps its own.");
+        eprintln!("{}", tr!("warning: could not read this computer's time zone; macOS keeps its own."));
         return;
     };
     match apply_time_zone(agent, &zone, sudo_password, force_zone) {
-        Ok(TimeZoneOutcome::Set) => println!("macOS time zone set to {zone}."),
-        Ok(TimeZoneOutcome::Unchanged) => println!("macOS time zone: {zone}."),
+        Ok(TimeZoneOutcome::Set) => println!("{}", tr!("macOS time zone set to {}.", zone)),
+        Ok(TimeZoneOutcome::Unchanged) => println!("{}", tr!("macOS time zone: {}.", zone)),
         Ok(TimeZoneOutcome::KeptUserChoice) => println!(
-            "macOS time zone left as chosen in macOS (host: {zone}; `wsm trim --force` applies it)."
-        ),
+            "{}", tr!("macOS time zone left as chosen in macOS (host: {}; `wsm trim --force` applies it).", zone)),
         Ok(TimeZoneOutcome::NeedsAdmin) => println!(
-            "macOS needs an administrator password to set its time zone to {zone}: run `wsm trim --password`."
-        ),
+            "{}", tr!("macOS needs an administrator password to set its time zone to {}: run `wsm trim --password`.", zone)),
         Ok(TimeZoneOutcome::UnknownZone) => {
-            eprintln!("warning: macOS does not know the time zone {zone}.")
+            eprintln!("{}", tr!("warning: macOS does not know the time zone {}.", zone))
         }
-        Err(e) => eprintln!("warning: {e:#}"),
+        Err(e) => eprintln!("{}", tr!("warning: {}", format_args!("{:#}", e))),
     }
 }
 
@@ -236,10 +229,7 @@ pub const XCODE_MIN_MEMORY_MB: u64 = 8192;
 pub fn prepare_xcode_launch(config: &WsmConfig) {
     if config.vm.memory_mb < XCODE_MIN_MEMORY_MB {
         eprintln!(
-            "warning: macOS has {} MB of memory; Xcode works best with at least {XCODE_MIN_MEMORY_MB} MB. \
-             Change it with `wsm resources --memory {XCODE_MIN_MEMORY_MB}` and restart macOS (`wsm --shutdown`).",
-            config.vm.memory_mb
-        );
+            "{}", tr!("warning: macOS has {} MB of memory; Xcode works best with at least {} MB. Change it with `wsm resources --memory {}` and restart macOS (`wsm --shutdown`).", config.vm.memory_mb, XCODE_MIN_MEMORY_MB, XCODE_MIN_MEMORY_MB));
     }
 }
 
@@ -247,7 +237,7 @@ pub fn prepare_xcode_launch(config: &WsmConfig) {
 pub fn cmd_sim_tune(config: &WsmConfig) -> Result<()> {
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);
     if !agent.ping() {
-        bail!("orchard-agent is not reachable at {}.", config.daemon.guest_agent_addr);
+        bail!("{}", tr!("orchard-agent is not reachable at {}.", config.daemon.guest_agent_addr));
     }
 
     let script = r#"#!/bin/zsh
@@ -284,7 +274,7 @@ echo "Simulator chrome disabled; tuned $count booted device(s)."
         eprint!("{stderr}");
     }
     if code != 0 {
-        bail!("simulator tuning exited with code {code}");
+        bail!("{}", tr!("simulator tuning exited with code {}", code));
     }
     Ok(())
 }
@@ -295,17 +285,15 @@ pub fn cmd_install_live(config: &WsmConfig, host_path: &Path, accept_xcode_licen
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);
     if !agent.ping() {
         bail!(
-            "orchard-agent is not reachable at {}. Run `wsm start` and `wsm login` first.",
-            config.daemon.guest_agent_addr
-        );
+            "{}", tr!("orchard-agent is not reachable at {}. Run `wsm start` and `wsm login` first.", config.daemon.guest_agent_addr));
     }
 
     let abs = std::fs::canonicalize(host_path)
-        .with_context(|| format!("file not found: {}", host_path.display()))?;
+        .with_context(|| tr!("file not found: {}", host_path.display()))?;
     let file_name = abs
         .file_name()
         .and_then(|s| s.to_str())
-        .context("invalid file name")?
+        .context(tr!("invalid file name"))?
         .to_string();
 
     // Stage the file into drops/to-macos under a random ASCII name (so no file name can break
@@ -318,8 +306,8 @@ pub fn cmd_install_live(config: &WsmConfig, host_path: &Path, accept_xcode_licen
     let pkg_name = if abs.is_dir() {
         // A host-side `.app` folder: pack it (tar ships with Windows 10+ and every Linux) so
         // it reaches macOS intact; the guest script unpacks .tar.gz archives.
-        println!("Packing '{file_name}' for transfer...");
-        let parent = abs.parent().context("bundle has no parent directory")?;
+        println!("{}", tr!("Packing '{}' for transfer...", file_name));
+        let parent = abs.parent().context(tr!("bundle has no parent directory"))?;
         let status = std::process::Command::new("tar")
             .arg("-czf")
             .arg(&staged)
@@ -327,15 +315,15 @@ pub fn cmd_install_live(config: &WsmConfig, host_path: &Path, accept_xcode_licen
             .arg(parent)
             .arg(&file_name)
             .status()
-            .context("failed to run `tar` to pack the bundle")?;
+            .context(tr!("failed to run `tar` to pack the bundle"))?;
         if !status.success() {
-            bail!("`tar` could not pack {}", abs.display());
+            bail!("{}", tr!("`tar` could not pack {}", abs.display()));
         }
         format!("{file_name}.tar.gz")
     } else {
-        println!("Staging '{file_name}' to the host bridge...");
+        println!("{}", tr!("Staging '{}' to the host bridge...", file_name));
         std::fs::copy(&abs, &staged)
-            .with_context(|| format!("failed to copy {} to {}", abs.display(), staged.display()))?;
+            .with_context(|| tr!("failed to copy {} to {}", abs.display(), staged.display()))?;
         file_name.clone()
     };
     let url = format!(
@@ -349,7 +337,7 @@ pub fn cmd_install_live(config: &WsmConfig, host_path: &Path, accept_xcode_licen
         "f=$(mktemp /tmp/orchard-install.XXXXXX) && printf '%s' '{b64}' | base64 -D > \"$f\" && zsh \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
     );
 
-    println!("Installing '{file_name}' inside macOS...");
+    println!("{}", tr!("Installing '{}' inside macOS...", file_name));
     let result = exec_agent_long_env(
         &agent,
         &run_cmd,
@@ -365,7 +353,7 @@ pub fn cmd_install_live(config: &WsmConfig, host_path: &Path, accept_xcode_licen
         eprint!("{stderr}");
     }
     if code != 0 {
-        bail!("in-guest installation failed with exit code {code}");
+        bail!("{}", tr!("in-guest installation failed with exit code {}", code));
     }
     Ok(())
 }
@@ -374,7 +362,7 @@ pub fn cmd_install_live(config: &WsmConfig, host_path: &Path, accept_xcode_licen
 pub fn cmd_register_shell() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        let exe = std::env::current_exe().context("cannot resolve current wsm.exe path")?;
+        let exe = std::env::current_exe().context(tr!("cannot resolve current wsm.exe path"))?;
         let exe_str = exe.display().to_string();
         let assocs = [
             (".dmg", "Orchard.MacDiskImage", "macOS Disk Image (Orchard)"),
@@ -402,13 +390,13 @@ pub fn cmd_register_shell() -> Result<()> {
             use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
         }
-        println!("Registered Windows Explorer double-click handlers (HKCU) for .dmg, .pkg, and .app.");
-        println!("  Handler: \"{exe_str}\" install \"%1\"");
+        println!("{}", tr!("Registered Windows Explorer double-click handlers (HKCU) for .dmg, .pkg, and .app."));
+        println!("{}", tr!("  Handler: \"{}\" install \"%1\"", exe_str));
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        println!("Shell file associations on Linux are managed via XDG .desktop entries (`wsm apps --sync-shortcuts`).");
+        println!("{}", tr!("Shell file associations on Linux are managed via XDG .desktop entries (`wsm apps --sync-shortcuts`)."));
         Ok(())
     }
 }
@@ -431,7 +419,7 @@ fn reg_set_hkcu(subkey: &str, value_name: &str, data: &str) -> Result<()> {
         let mut hkey = HKEY::default();
         let rc = RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()), &mut hkey);
         if rc.is_err() {
-            bail!("failed to create HKCU\\{subkey}: {rc:?}");
+            bail!("{}", tr!("failed to create HKCU\\{}: {}", subkey, format_args!("{:?}", rc)));
         }
         let name_ptr = if value_name.is_empty() {
             PCWSTR::null()
@@ -441,7 +429,7 @@ fn reg_set_hkcu(subkey: &str, value_name: &str, data: &str) -> Result<()> {
         let set_rc = RegSetValueExW(hkey, name_ptr, None, REG_SZ, Some(data_bytes));
         let _ = RegCloseKey(hkey);
         if set_rc.is_err() {
-            bail!("failed to write HKCU\\{subkey}: {set_rc:?}");
+            bail!("{}", tr!("failed to write HKCU\\{}: {}", subkey, format_args!("{:?}", set_rc)));
         }
     }
     Ok(())
@@ -455,16 +443,16 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
         && state != "Stopped"
         && state != "Error"
     {
-        bail!("the macOS VM is {state}. Run `wsm stop` before `wsm compact`.");
+        bail!("{}", tr!("the macOS VM is {}. Run `wsm stop` before `wsm compact`.", state));
     }
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);
     if agent.ping() {
-        bail!("the macOS runtime is still running. Run `wsm stop` before `wsm compact`.");
+        bail!("{}", tr!("the macOS runtime is still running. Run `wsm stop` before `wsm compact`."));
     }
 
     let disk = &config.vm.disk_image;
     if !disk.is_file() {
-        bail!("macOS disk image not found at {}", disk.display());
+        bail!("{}", tr!("macOS disk image not found at {}", disk.display()));
     }
     let before = std::fs::metadata(disk)?.len();
     let qimg = find_qemu_img(config)?;
@@ -474,11 +462,7 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
     let _ = std::fs::remove_file(&tmp);
 
     println!(
-        "Compacting {} ({:.2} GiB) with zstd compression via {}...",
-        disk.display(),
-        before as f64 / (1024.0 * 1024.0 * 1024.0),
-        qimg.display()
-    );
+        "{}", tr!("Compacting {} ({} GiB) with zstd compression via {}...", disk.display(), format_args!("{:.2}", before as f64 / (1024.0 * 1024.0 * 1024.0)), qimg.display()));
 
     let status = std::process::Command::new(&qimg)
         .args([
@@ -495,38 +479,34 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
         .arg(disk)
         .arg(&tmp)
         .status()
-        .context("failed to run qemu-img convert")?;
+        .context(tr!("failed to run qemu-img convert"))?;
 
     if !status.success() {
         let _ = std::fs::remove_file(&tmp);
-        bail!("qemu-img convert failed with {status}");
+        bail!("{}", tr!("qemu-img convert failed with {}", status));
     }
 
     let check = std::process::Command::new(&qimg)
         .args(["check", "-q"])
         .arg(&tmp)
         .status()
-        .context("failed to run qemu-img check")?;
+        .context(tr!("failed to run qemu-img check"))?;
     if !check.success() {
         let _ = std::fs::remove_file(&tmp);
-        bail!("compacted image failed integrity check");
+        bail!("{}", tr!("compacted image failed integrity check"));
     }
 
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(disk, &old).context("failed to move original disk aside (is it in use?)")?;
+    std::fs::rename(disk, &old).context(tr!("failed to move original disk aside (is it in use?)"))?;
     if let Err(e) = std::fs::rename(&tmp, disk) {
         let _ = std::fs::rename(&old, disk);
-        bail!("failed to put compacted disk into place: {e}");
+        bail!("{}", tr!("failed to put compacted disk into place: {}", e));
     }
     let _ = std::fs::remove_file(&old);
 
     let after = std::fs::metadata(disk)?.len();
     println!(
-        "Compaction complete: {:.2} GiB -> {:.2} GiB (saved {:.2} GiB).",
-        before as f64 / (1024.0 * 1024.0 * 1024.0),
-        after as f64 / (1024.0 * 1024.0 * 1024.0),
-        before.saturating_sub(after) as f64 / (1024.0 * 1024.0 * 1024.0)
-    );
+        "{}", tr!("Compaction complete: {} GiB -> {} GiB (saved {} GiB).", format_args!("{:.2}", before as f64 / (1024.0 * 1024.0 * 1024.0)), format_args!("{:.2}", after as f64 / (1024.0 * 1024.0 * 1024.0)), format_args!("{:.2}", before.saturating_sub(after) as f64 / (1024.0 * 1024.0 * 1024.0))));
     Ok(())
 }
 
@@ -606,7 +586,7 @@ pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
         .unwrap_or_else(|| logs_dir.join(&fname));
 
     std::fs::write(&out_path, clean)?;
-    println!("Exported redacted diagnostic report to {}", out_path.display());
+    println!("{}", tr!("Exported redacted diagnostic report to {}", out_path.display()));
     Ok(())
 }
 
@@ -619,7 +599,7 @@ pub fn cmd_autologin(
 ) -> Result<()> {
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);
     if !agent.ping() {
-        bail!("orchard-agent is not reachable at {}. Sign in to macOS first.", config.daemon.guest_agent_addr);
+        bail!("{}", tr!("orchard-agent is not reachable at {}. Sign in to macOS first.", config.daemon.guest_agent_addr));
     }
 
     // Secrets travel in the exec environment ($ORCHARD_PW, $ORCHARD_KC_B64), never in a
@@ -652,7 +632,7 @@ pub fn cmd_autologin(
         eprint!("{stderr}");
     }
     if code != 0 {
-        bail!("failed to configure macOS automatic login (exit {code})");
+        bail!("{}", tr!("failed to configure macOS automatic login (exit {})", code));
     }
     Ok(())
 }
@@ -765,7 +745,7 @@ async fn stage_host_installer(
     let release = MacOsRelease::Tahoe;
     let (pkg, size) = crate::prepare_full_installer(release)
         .await
-        .ok_or_else(|| anyhow::anyhow!("Apple's installer could not be downloaded on this PC"))?;
+        .ok_or_else(|| anyhow::anyhow!("{}", tr!("Apple's installer could not be downloaded on this PC")))?;
     let version = wsm_integration::apple_installer::cached(&crate::installer_cache_dir(), release)
         .into_iter()
         .find(|(p, _)| *p == pkg)
@@ -778,7 +758,7 @@ async fn stage_host_installer(
     );
     let file = if in_wsl { wsm_core::wsl::linux_path(&pkg) } else { pkg.display().to_string() };
 
-    println!("Plugging the installer into macOS as a disk and copying it (no download inside macOS)...");
+    println!("{}", tr!("Plugging the installer into macOS as a disk and copying it (no download inside macOS)..."));
     {
         let mut qmp = crate::apple_id::connect_qmp(config)?;
         unplug_upgrade_disk(&mut qmp);
@@ -789,13 +769,13 @@ async fn stage_host_installer(
                 "file": { "driver": "file", "filename": file, "read-only": true }
             })),
         )
-        .map_err(|e| anyhow::anyhow!("QEMU could not open {file}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("{}", tr!("QEMU could not open {}: {}", file, e)))?;
         if let Err(e) = qmp.execute(
             "device_add",
             Some(serde_json::json!({ "driver": "usb-storage", "id": UPGRADE_NODE, "drive": UPGRADE_NODE, "bus": "xhci.0" })),
         ) {
             unplug_upgrade_disk(&mut qmp);
-            bail!("QEMU could not plug in the installer disk: {e}");
+            bail!("{}", tr!("QEMU could not plug in the installer disk: {}", e));
         }
     }
     let started = std::time::Instant::now();
@@ -808,10 +788,7 @@ async fn stage_host_installer(
         bail!("{} {}", stdout.trim(), stderr.trim());
     }
     println!(
-        "      {app} is ready ({:.1} GiB in {} s).",
-        size as f64 / (1u64 << 30) as f64,
-        started.elapsed().as_secs()
-    );
+        "{}", tr!("      {} is ready ({} GiB in {} s).", app, format_args!("{:.1}", size as f64 / (1u64 << 30) as f64), started.elapsed().as_secs()));
     Ok(version)
 }
 
@@ -832,15 +809,13 @@ pub async fn cmd_upgrade_macos(
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);
     if !agent.ping() {
         bail!(
-            "orchard-agent is not reachable at {}. Start and sign in to macOS first.",
-            config.daemon.guest_agent_addr
-        );
+            "{}", tr!("orchard-agent is not reachable at {}. Start and sign in to macOS first.", config.daemon.guest_agent_addr));
     }
 
     let (_, current, _) = exec_agent_long(&agent, "sw_vers -productVersion", Duration::from_secs(30))?;
     let current = current.trim().to_string();
     if version.is_none() && !list_only && major_of(&current).is_some_and(|m| m >= UPGRADE_MAJOR) {
-        println!("macOS {current} is already installed; nothing to upgrade.");
+        println!("{}", tr!("macOS {} is already installed; nothing to upgrade.", current));
         return Ok(());
     }
     if list_only {
@@ -851,11 +826,11 @@ pub async fn cmd_upgrade_macos(
             eprint!("{stderr}");
         }
         if code != 0 {
-            bail!("softwareupdate exited with code {code}");
+            bail!("{}", tr!("softwareupdate exited with code {}", code));
         }
         return Ok(());
     }
-    println!("macOS {current} is installed.");
+    println!("{}", tr!("macOS {} is installed.", current));
 
     // The installer (about 17.5 GB) and the upgrade itself need room on the system volume.
     let (_, free, _) = exec_agent_long(&agent, "df -g / | awk 'NR==2 {print $4}'", Duration::from_secs(30))?;
@@ -863,9 +838,7 @@ pub async fn cmd_upgrade_macos(
         && gb < 40
     {
         bail!(
-            "macOS has {gb} GB free; the upgrade needs about 40 GB. Free some space in macOS and run \
-             `wsm upgrade-macos` again."
-        );
+            "{}", tr!("macOS has {} GB free; the upgrade needs about 40 GB. Free some space in macOS and run `wsm upgrade-macos` again.", gb));
     }
 
     let (password, sudo) = guest_sudo(config);
@@ -881,35 +854,35 @@ pub async fn cmd_upgrade_macos(
     if version.is_none() {
         let app = format!("/Applications/Install macOS {}.app", installer_app_name(UPGRADE_MAJOR).unwrap_or("Tahoe"));
         if has_app(&app)? {
-            println!("{app} is already in macOS; using it.");
+            println!("{}", tr!("{} is already in macOS; using it.", app));
             ready = Some((UPGRADE_MAJOR.to_string(), app));
         } else {
             match stage_host_installer(config, &agent, sudo, &env, &app).await {
                 Ok(v) => ready = Some((v, app)),
-                Err(e) => println!("      Could not hand the installer to macOS ({e:#}); downloading it inside macOS instead."),
+                Err(e) => println!("{}", tr!("      Could not hand the installer to macOS ({}); downloading it inside macOS instead.", format_args!("{:#}", e))),
             }
         }
     }
     let (target, app) = match ready {
         Some(r) => r,
         None => {
-            println!("Asking Apple Software Update for full installers...");
+            println!("{}", tr!("Asking Apple Software Update for full installers..."));
             let (_, listing, _) =
                 exec_agent_long(&agent, "softwareupdate --list-full-installers 2>&1", Duration::from_secs(120))?;
             let target = match version {
                 Some(v) => v.trim().to_string(),
                 None => newest_full_installer(&listing, UPGRADE_MAJOR).ok_or_else(|| {
-                    anyhow::anyhow!("Apple Software Update offered no macOS {UPGRADE_MAJOR} installer to this Mac:\n{listing}")
+                    anyhow::anyhow!("{}", tr!("Apple Software Update offered no macOS {} installer to this Mac:\n{}", UPGRADE_MAJOR, listing))
                 })?,
             };
-            let major = major_of(&target).ok_or_else(|| anyhow::anyhow!("'{target}' is not a macOS version"))?;
+            let major = major_of(&target).ok_or_else(|| anyhow::anyhow!("{}", tr!("'{}' is not a macOS version", target)))?;
             let app_name =
-                installer_app_name(major).ok_or_else(|| anyhow::anyhow!("Orchard cannot upgrade to macOS {major}"))?;
+                installer_app_name(major).ok_or_else(|| anyhow::anyhow!("{}", tr!("Orchard cannot upgrade to macOS {}", major)))?;
             let app = format!("/Applications/Install macOS {app_name}.app");
             if has_app(&app)? {
-                println!("{app} is already in macOS; using it.");
+                println!("{}", tr!("{} is already in macOS; using it.", app));
             } else {
-                println!("Downloading macOS {target} from Apple inside macOS (about 17.5 GB; this can take a while)...");
+                println!("{}", tr!("Downloading macOS {} from Apple inside macOS (about 17.5 GB; this can take a while)...", target));
                 let cmd = format!(
                     "softwareupdate --fetch-full-installer --full-installer-version '{}' 2>&1",
                     target.replace('\'', "")
@@ -921,14 +894,14 @@ pub async fn cmd_upgrade_macos(
                     eprint!("{stderr}");
                 }
                 if code != 0 {
-                    bail!("downloading the macOS {target} installer failed (exit {code})");
+                    bail!("{}", tr!("downloading the macOS {} installer failed (exit {})", target, code));
                 }
             }
             (target, app)
         }
     };
     if fetch_only {
-        println!("{app} is ready. Run `wsm upgrade-macos` to install it.");
+        println!("{}", tr!("{} is ready. Run `wsm upgrade-macos` to install it.", app));
         return Ok(());
     }
 
@@ -945,16 +918,10 @@ pub async fn cmd_upgrade_macos(
     let (code, stdout, stderr) = exec_agent_long_env(&agent, &script, &env, Duration::from_secs(120))?;
     if code != 0 {
         bail!(
-            "the macOS installer did not start (exit {code}):\n{}{}",
-            stdout.trim(),
-            stderr.trim()
-        );
+            "{}", tr!("the macOS installer did not start (exit {}):\n{}{}", code, stdout.trim(), stderr.trim()));
     }
     println!(
-        "The upgrade to macOS {target} has started. macOS prepares it, restarts on its own and installs;\n\
-         this usually takes 30 to 60 minutes. Leave the VM running. Check progress with `wsm view`, and\n\
-         afterwards `wsm exec sw_vers` should report {target}."
-    );
+        "{}", tr!("The upgrade to macOS {} has started. macOS prepares it, restarts on its own and installs;\nthis usually takes 30 to 60 minutes. Leave the VM running. Check progress with `wsm view`, and\nafterwards `wsm exec sw_vers` should report {}.", target, target));
     Ok(())
 }
 
@@ -1048,7 +1015,7 @@ fn exec_agent_long_env(
 ) -> Result<(i32, String, String)> {
     let r = agent.exec_shell_env(script, env, timeout)?;
     if r.timed_out {
-        bail!("macOS command timed out after {}s", timeout.as_secs());
+        bail!("{}", tr!("macOS command timed out after {}s", timeout.as_secs()));
     }
     Ok((r.exit_code, r.stdout, r.stderr))
 }
@@ -1278,7 +1245,7 @@ pub(crate) fn push_guest_file(agent: &AgentClient, data: &[u8], guest_path: &str
     let q = crate::mcp::sh_quote(guest_path);
     let first = agent.exec_shell(&format!("umask 077; : > {q}.b64"), Duration::from_secs(30))?;
     if first.exit_code != 0 {
-        bail!("could not write {guest_path} in macOS: {}", first.stderr.trim());
+        bail!("{}", tr!("could not write {} in macOS: {}", guest_path, first.stderr.trim()));
     }
     for chunk in b64.as_bytes().chunks(40_000) {
         let chunk = std::str::from_utf8(chunk).expect("base64 is ASCII");
@@ -1287,7 +1254,7 @@ pub(crate) fn push_guest_file(agent: &AgentClient, data: &[u8], guest_path: &str
             Duration::from_secs(30),
         )?;
         if r.exit_code != 0 {
-            bail!("upload to {guest_path} failed: {}", r.stderr.trim());
+            bail!("{}", tr!("upload to {} failed: {}", guest_path, r.stderr.trim()));
         }
     }
     let r = agent.exec_shell(
@@ -1295,7 +1262,7 @@ pub(crate) fn push_guest_file(agent: &AgentClient, data: &[u8], guest_path: &str
         Duration::from_secs(30),
     )?;
     if r.exit_code != 0 {
-        bail!("decoding {guest_path} failed: {}", r.stderr.trim());
+        bail!("{}", tr!("decoding {} failed: {}", guest_path, r.stderr.trim()));
     }
     Ok(())
 }
@@ -1309,25 +1276,24 @@ pub fn cmd_agent_install(config: &WsmConfig) -> Result<()> {
     let agent = AgentClient::new(addr);
     if !agent.ping() {
         bail!(
-            "orchard-agent is not reachable at {addr}. For a first install, run `wsm agent bootstrap` (see https://christophervr.github.io/wsm-rs/install/install/)."
-        );
+            "{}", tr!("orchard-agent is not reachable at {}. For a first install, run `wsm agent bootstrap` (see https://christophervr.github.io/wsm-rs/install/install/).", addr));
     }
     let before = agent.version().ok();
-    println!("Uploading orchard-agent to macOS...");
+    println!("{}", tr!("Uploading orchard-agent to macOS..."));
     let work = agent.exec_shell(
         "d=$HOME/.orchard/install; rm -rf \"$d\"; mkdir -p \"$d\" && chmod 700 \"$d\" && printf '%s' \"$d\"",
         Duration::from_secs(30),
     )?;
     let dir = work.stdout.trim().to_string();
     if work.exit_code != 0 || dir.is_empty() {
-        bail!("could not create a staging folder in macOS: {}", work.stderr.trim());
+        bail!("{}", tr!("could not create a staging folder in macOS: {}", work.stderr.trim()));
     }
     push_guest_file(&agent, AGENT_SOURCE.as_bytes(), &format!("{dir}/orchard-agent.swift"))?;
     push_guest_file(&agent, AGENT_INSTALLER.as_bytes(), &format!("{dir}/install-agent.sh"))?;
     push_guest_file(&agent, token.as_bytes(), &format!("{dir}/agent-token"))?;
     push_guest_file(&agent, WSMHOST_SHIM.as_bytes(), &format!("{dir}/wsmhost.py"))?;
 
-    println!("Compiling orchard-agent inside macOS (about a minute)...");
+    println!("{}", tr!("Compiling orchard-agent inside macOS (about a minute)..."));
     let q = crate::mcp::sh_quote(&dir);
     let port = config.daemon.bridge_drops_port;
     let r = agent.exec_shell(
@@ -1337,7 +1303,7 @@ pub fn cmd_agent_install(config: &WsmConfig) -> Result<()> {
         Duration::from_secs(900),
     )?;
     if r.exit_code != 0 {
-        bail!("installing orchard-agent failed (exit {}):\n{}", r.exit_code, r.stderr.trim());
+        bail!("{}", tr!("installing orchard-agent failed (exit {}):\n{}", r.exit_code, r.stderr.trim()));
     }
 
     // Wait for the restarted agent to answer with the new protocol and the host token.
@@ -1349,19 +1315,16 @@ pub fn cmd_agent_install(config: &WsmConfig) -> Result<()> {
             && v.get("protocol").and_then(serde_json::Value::as_u64).unwrap_or(0) >= 2
         {
             println!(
-                "orchard-agent {} is running (was {}).",
-                v.get("version").and_then(serde_json::Value::as_str).unwrap_or("?"),
-                before
+                "{}", tr!("orchard-agent {} is running (was {}).", v.get("version").and_then(serde_json::Value::as_str).unwrap_or("?"), before
                     .as_ref()
                     .and_then(|b| b.get("version").and_then(serde_json::Value::as_str))
-                    .unwrap_or("1.x")
-            );
+                    .unwrap_or("1.x")));
             request_guest_permissions(config, &fresh);
             apply_guest_settings(config, &fresh, None, false);
             return Ok(());
         }
         if std::time::Instant::now() > deadline {
-            bail!("orchard-agent was installed but did not come back within 60s; see /tmp/orchard-agent.log in macOS");
+            bail!("{}", tr!("orchard-agent was installed but did not come back within 60s; see /tmp/orchard-agent.log in macOS"));
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -1389,9 +1352,8 @@ fn request_guest_permissions(config: &WsmConfig, agent: &AgentClient) {
         Ok(false) => {}
     }
     println!(
-        "macOS is asking whether orchard-agent may use the host drives and your folders.\n\
-         Opening the macOS desktop: click Allow on each prompt (this is needed only once)."
-    );
+        "{}", tr!("macOS is asking whether orchard-agent may use the host drives and your folders.\n\
+         Opening the macOS desktop: click Allow on each prompt (this is needed only once)."));
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe)
             .arg("view")
@@ -1403,7 +1365,7 @@ fn request_guest_permissions(config: &WsmConfig, agent: &AgentClient) {
     let deadline = std::time::Instant::now() + Duration::from_secs(300);
     while std::time::Instant::now() < deadline {
         if matches!(granted(20), Ok(true)) {
-            println!("Permissions granted. You can close the macOS desktop window.");
+            println!("{}", tr!("Permissions granted. You can close the macOS desktop window."));
             return;
         }
         // A denied (not pending) folder or a briefly unreachable agent answers at once:
@@ -1411,9 +1373,8 @@ fn request_guest_permissions(config: &WsmConfig, agent: &AgentClient) {
         std::thread::sleep(Duration::from_secs(2));
     }
     println!(
-        "Some folders are still blocked. Run `wsm view` and click Allow, or allow orchard-agent in \
-         macOS System Settings > Privacy & Security > Files and Folders."
-    );
+        "{}", tr!("Some folders are still blocked. Run `wsm view` and click Allow, or allow orchard-agent in \
+         macOS System Settings > Privacy & Security > Files and Folders."));
 }
 
 /// `wsm agent bootstrap`: first-time install when no agent runs in macOS yet. Stages the agent
@@ -1435,13 +1396,13 @@ pub fn cmd_agent_bootstrap(config: &WsmConfig) -> Result<()> {
     }
     let port = config.daemon.bridge_drops_port;
     let base = format!("http://10.0.2.2:{port}/{token}/to-macos");
-    println!("Staged orchard-agent on the host bridge (wsmd must be running: `wsm start`).");
-    println!("In macOS, open Terminal and run this one line:\n");
+    println!("{}", tr!("Staged orchard-agent on the host bridge (wsmd must be running: `wsm start`)."));
+    println!("{}", tr!("In macOS, open Terminal and run this one line:\n"));
     println!(
         "  mkdir -p ~/.orchard/install && cd ~/.orchard/install && for f in swift sh token py; do curl -fsS -o a.$f {base}/agent-{id}.$f || break; done && zsh a.sh a.swift a.token {port} a.py && cd && rm -rf ~/.orchard/install\n"
     );
-    println!("The Command Line Tools are needed to compile it (`xcode-select --install`).");
-    println!("Then check it with `wsm agent status`.");
+    println!("{}", tr!("The Command Line Tools are needed to compile it (`xcode-select --install`)."));
+    println!("{}", tr!("Then check it with `wsm agent status`."));
     Ok(())
 }
 

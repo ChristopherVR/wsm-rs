@@ -41,33 +41,27 @@ pub async fn cmd_wsl(config: WsmConfig, cfg_path: &Path, action: WslCommands) ->
         }
         WslCommands::Status => {
             let s = wsl_distro::status();
-            println!("Orchard's WSL distribution ({DISTRO}): {}", if s.ready { "installed" } else if s.registered { "not finished (run `wsm wsl install`)" } else { "not installed" });
+            println!("{}", tr!("Orchard's WSL distribution ({}): {}", DISTRO, if s.ready { tr!("installed") } else if s.registered { tr!("not finished (run `wsm wsl install`)") } else { tr!("not installed") }));
             if let Some(v) = s.qemu_version.filter(|_| s.ready) {
                 println!("  QEMU: {v}");
             }
-            println!("  Folder: {}", s.install_dir.display());
+            println!("{}", tr!("  Folder: {}", s.install_dir.display()));
             println!(
-                "  QEMU runs in: {}",
-                wsl::distro().map_or("the default WSL distribution".to_string(), |d| format!("the {d} distribution"))
-            );
+                "{}", tr!("  QEMU runs in: {}", wsl::distro().map_or("the default WSL distribution".to_string(), |d| format!("the {d} distribution"))));
             let disk = &config.vm.disk_image;
             println!(
-                "  This instance's disk: {}{}",
-                disk.display(),
-                if wsl::is_in_distro(disk) { "" } else { " (on the Windows drive; `wsm wsl move-disk` moves it)" }
-            );
+                "{}", tr!("  This instance's disk: {}{}", disk.display(), if wsl::is_in_distro(disk) { "" } else { tr!(" (on the Windows drive; `wsm wsl move-disk` moves it)") }));
             Ok(())
         }
         WslCommands::MoveDisk { delete_original } => move_disk(config, cfg_path, delete_original).await,
         WslCommands::Uninstall { yes } => {
             if !yes {
                 bail!(
-                    "this deletes the {DISTRO} distribution and every macOS disk inside it; run `wsm wsl uninstall --yes` to confirm"
-                );
+                    "{}", tr!("this deletes the {} distribution and every macOS disk inside it; run `wsm wsl uninstall --yes` to confirm", DISTRO));
             }
             crate::wsl::cmd_shutdown().await?;
             wsl_distro::uninstall()?;
-            println!("Removed the {DISTRO} WSL distribution. QEMU runs in the default WSL distribution again.");
+            println!("{}", tr!("Removed the {} WSL distribution. QEMU runs in the default WSL distribution again.", DISTRO));
             Ok(())
         }
     }
@@ -77,11 +71,11 @@ pub async fn cmd_wsl(config: WsmConfig, cfg_path: &Path, action: WslCommands) ->
 /// Returns whether it is ready.
 pub async fn ensure_distro(verbose: bool) -> Result<bool> {
     if !cfg!(windows) {
-        bail!("Orchard's WSL distribution is only used on Windows hosts");
+        bail!("{}", tr!("Orchard's WSL distribution is only used on Windows hosts"));
     }
     if wsl_distro::status().ready && wsl::distro().as_deref() == Some(DISTRO) {
         if verbose {
-            println!("Orchard's WSL distribution is already installed.");
+            println!("{}", tr!("Orchard's WSL distribution is already installed."));
         }
         return Ok(true);
     }
@@ -100,7 +94,7 @@ async fn restart_idle_daemons() {
             continue;
         }
         if !matches!(crate::wsl::instance_state(&cfg).await, VmState::Stopped | VmState::Error) {
-            println!("      {name} keeps running with the old QEMU until it is shut down (`wsm --shutdown`).");
+            println!("{}", tr!("      {} keeps running with the old QEMU until it is shut down (`wsm --shutdown`).", name));
             continue;
         }
         let _ = send_daemon_request(&cfg.daemon.control_addr, &DaemonRequest::Shutdown).await;
@@ -137,9 +131,9 @@ pub fn create_store_disk(rel: &str, gb: u32) -> Result<PathBuf> {
         .arg(&linux)
         .arg(format!("{gb}G"))
         .status()
-        .context("could not run qemu-img in Orchard's WSL distribution")?;
+        .context(tr!("could not run qemu-img in Orchard's WSL distribution"))?;
     if !st.success() {
-        bail!("qemu-img could not create {linux} in Orchard's WSL distribution");
+        bail!("{}", tr!("qemu-img could not create {} in Orchard's WSL distribution", linux));
     }
     Ok(store_path(rel))
 }
@@ -147,28 +141,28 @@ pub fn create_store_disk(rel: &str, gb: u32) -> Result<PathBuf> {
 async fn move_disk(mut config: WsmConfig, cfg_path: &Path, delete_original: bool) -> Result<()> {
     let disk = config.vm.disk_image.clone();
     if wsl::is_in_distro(&disk) {
-        println!("The disk is already in Orchard's WSL distribution: {}", disk.display());
+        println!("{}", tr!("The disk is already in Orchard's WSL distribution: {}", disk.display()));
         return Ok(());
     }
     if !disk.is_file() {
-        bail!("there is no disk at {} to move", disk.display());
+        bail!("{}", tr!("there is no disk at {} to move", disk.display()));
     }
     if !matches!(crate::wsl::instance_state(&config).await, VmState::Stopped | VmState::Error) {
-        bail!("shut macOS down first (`wsm --shutdown`)");
+        bail!("{}", tr!("shut macOS down first (`wsm --shutdown`)"));
     }
     ensure_distro(false).await?;
     let size = std::fs::metadata(&disk).map(|m| m.len()).unwrap_or(0);
     let name = disk.file_name().and_then(|n| n.to_str()).unwrap_or("macos.qcow2").to_string();
-    println!("Copying {} ({:.1} GiB) into Orchard's WSL distribution...", disk.display(), size as f64 / (1u64 << 30) as f64);
+    println!("{}", tr!("Copying {} ({} GiB) into Orchard's WSL distribution...", disk.display(), format_args!("{:.1}", size as f64 / (1u64 << 30) as f64)));
     let started = std::time::Instant::now();
     let rel = store_rel(&config, &name);
     let src = disk.clone();
     let new_disk = tokio::task::spawn_blocking(move || wsl_distro::copy_into_store(&src, &rel)).await??;
     let new_size = std::fs::metadata(&new_disk).map(|m| m.len()).unwrap_or(0);
     if new_size != size {
-        bail!("the copy has {new_size} bytes, the original {size}; the original is unchanged");
+        bail!("{}", tr!("the copy has {} bytes, the original {}; the original is unchanged", new_size, size));
     }
-    println!("  done in {:.0}s: {}", started.elapsed().as_secs_f64(), new_disk.display());
+    println!("{}", tr!("  done in {}s: {}", format_args!("{:.0}", started.elapsed().as_secs_f64()), new_disk.display()));
     config.vm.disk_image = new_disk;
     if let Some(media) = config.vm.install_media.clone().filter(|m| m.is_file() && !wsl::is_in_distro(m)) {
         let name = media.file_name().and_then(|n| n.to_str()).unwrap_or("BaseSystem.img").to_string();
@@ -180,12 +174,10 @@ async fn move_disk(mut config: WsmConfig, cfg_path: &Path, delete_original: bool
     let _ = wsm_daemon::send_daemon_request(&config.daemon.control_addr, &wsm_daemon::DaemonRequest::Shutdown).await;
     if delete_original {
         std::fs::remove_file(&disk).with_context(|| format!("could not delete {}", disk.display()))?;
-        println!("Deleted {}.", disk.display());
+        println!("{}", tr!("Deleted {}.", disk.display()));
     } else {
         println!(
-            "The original is still at {}. Delete it once macOS starts from the new disk (or run with --delete-original).",
-            disk.display()
-        );
+            "{}", tr!("The original is still at {}. Delete it once macOS starts from the new disk (or run with --delete-original).", disk.display()));
     }
     Ok(())
 }

@@ -49,6 +49,12 @@ pub enum Macos27Command {
     },
     /// Show the build's step progress and what it needs.
     Status,
+    /// Time startup to orchard-agent readiness and optionally configure app restoration.
+    Startup {
+        /// Reopen the last session's apps at sign-in. Omit to leave the settings alone.
+        #[arg(long, value_enum)]
+        reopen_apps: Option<ReopenApps>,
+    },
     /// Select a saved OpenCore image for the next start, after wsm --shutdown.
     BootImage {
         #[arg(value_enum)]
@@ -70,6 +76,12 @@ pub enum Macos27Command {
 pub enum BootImage {
     System,
     Recovery,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum ReopenApps {
+    On,
+    Off,
 }
 
 // ---- Pinned values (from WSM 0.2.7 `wsm27-build.sh`) ---------------------------------------
@@ -99,6 +111,7 @@ const GUEST_DIR: &str = ".orchard/macos27";
 const BUILD_SCRIPT: &str = "orchard27-build.sh";
 const REMOVE_SCRIPT: &str = "orchard27-remove-26.sh";
 const TUNE_SCRIPT: &str = "orchard27-tune.sh";
+const SESSION_SCRIPT: &str = include_str!("../../../scripts/macos27/orchard27-session.sh");
 const GUEST_FILES: [(&str, &str); 5] = [
     (BUILD_SCRIPT, include_str!("../../../scripts/macos27/orchard27-build.sh")),
     (REMOVE_SCRIPT, include_str!("../../../scripts/macos27/orchard27-remove-26.sh")),
@@ -468,52 +481,52 @@ pub fn check_requirements(r: &Requirements) -> Vec<Check> {
         check(
             r.windows_host,
             if r.windows_host {
-                "Windows host".to_string()
+                tr!("Windows host")
             } else {
-                "Windows host: macOS 27 needs the reims-vgpu GPU runtime, which Orchard supports on Windows (WHPX) only".to_string()
+                tr!("Windows host: macOS 27 needs the reims-vgpu GPU runtime, which Orchard supports on Windows (WHPX) only")
             },
         ),
         check(
             r.reims_vgpu,
             if r.reims_vgpu {
-                "reims-vgpu GPU runtime".to_string()
+                tr!("reims-vgpu GPU runtime")
             } else {
-                "reims-vgpu GPU runtime: not active (vm.reims_rom). macOS 27 needs GPU acceleration; the vmware-svga display cannot run it".to_string()
+                tr!("reims-vgpu GPU runtime: not active (vm.reims_rom). macOS 27 needs GPU acceleration; the vmware-svga display cannot run it")
             },
         ),
     ];
     out.push(match r.host_free_gib {
-        Some(g) if g >= BUILD_FREE_GIB => check(true, format!("{g} GB free on this PC")),
+        Some(g) if g >= BUILD_FREE_GIB => check(true, tr!("{} GB free on this PC", g)),
         Some(g) => check(
             false,
-            format!("{g} GB free on this PC: the build needs about {BUILD_FREE_GIB} GB on the drive holding the disk image"),
+            tr!("{} GB free on this PC: the build needs about {} GB on the drive holding the disk image", g, BUILD_FREE_GIB),
         ),
-        None => check(false, "free space on this PC could not be read"),
+        None => check(false, tr!("free space on this PC could not be read")),
     });
     out.push(check(
         r.agent,
         if r.agent {
-            "orchard-agent answers".to_string()
+            tr!("orchard-agent answers")
         } else {
-            "orchard-agent does not answer: start macOS 26 and sign in (`wsm start`)".to_string()
+            tr!("orchard-agent does not answer: start macOS 26 and sign in (`wsm start`)")
         },
     ));
     if r.agent {
         out.push(match r.macos_version.as_deref() {
             Some(v) if v.starts_with("26.") => check(true, format!("macOS {v}")),
             Some(v) if is_macos27_or_later(v) => {
-                check(false, format!("this runtime already runs macOS {v}"))
+                check(false, tr!("this runtime already runs macOS {}", v))
             }
-            Some(v) => check(false, format!("macOS 27 is built from macOS 26; this runtime runs macOS {v}")),
-            None => check(false, "the macOS version could not be read"),
+            Some(v) => check(false, tr!("macOS 27 is built from macOS 26; this runtime runs macOS {}", v)),
+            None => check(false, tr!("the macOS version could not be read")),
         });
         if let Some(g) = r.guest_free_gib {
             out.push(if g >= GUEST_FREE_GIB {
-                check(true, format!("{g} GB free in macOS 26"))
+                check(true, tr!("{} GB free in macOS 26", g))
             } else {
                 check(
                     false,
-                    format!("{g} GB free in macOS 26: macOS 27's volumes need about {GUEST_FREE_GIB} GB in the same disk (grow it with `qemu-img resize` and `diskutil apfs resizeContainer`)"),
+                    tr!("{} GB free in macOS 26: macOS 27's volumes need about {} GB in the same disk (grow it with `qemu-img resize` and `diskutil apfs resizeContainer`)", g, GUEST_FREE_GIB),
                 )
             });
         }
@@ -521,9 +534,9 @@ pub fn check_requirements(r: &Requirements) -> Vec<Check> {
             out.push(check(
                 a,
                 if a {
-                    "automatic login is on".to_string()
+                    tr!("automatic login is on")
                 } else {
-                    "automatic login is off: run `wsm autologin` first (macOS 27 reuses it)".to_string()
+                    tr!("automatic login is off: run `wsm autologin` first (macOS 27 reuses it)")
                 },
             ));
         }
@@ -538,15 +551,15 @@ pub fn kdk_check(kdk: &KdkCheck) -> Option<Check> {
         KdkCheck::NotNeeded => return None,
         KdkCheck::NotGiven => check(
             false,
-            format!("no Kernel Debug Kit: download {KDK_FILE} from https://developer.apple.com/download/all/ and pass --kdk <file>"),
+            tr!("no Kernel Debug Kit: download {} from https://developer.apple.com/download/all/ and pass --kdk <file>", KDK_FILE),
         ),
-        KdkCheck::Missing(p) => check(false, format!("Kernel Debug Kit not found: {}", p.display())),
+        KdkCheck::Missing(p) => check(false, tr!("Kernel Debug Kit not found: {}", p.display())),
         KdkCheck::Mismatch { path, sha256 } => check(
             false,
-            format!("{} is not {KDK_FILE} (SHA-256 {sha256}, expected {KDK_SHA256})", path.display()),
+            tr!("{} is not {} (SHA-256 {}, expected {})", path.display(), KDK_FILE, sha256, KDK_SHA256),
         ),
-        KdkCheck::Verified(p) => check(true, format!("Kernel Debug Kit {} (SHA-256 checked)", p.display())),
-        KdkCheck::Unchecked(p) => check(true, format!("Kernel Debug Kit {}", p.display())),
+        KdkCheck::Verified(p) => check(true, tr!("Kernel Debug Kit {} (SHA-256 checked)", p.display())),
+        KdkCheck::Unchecked(p) => check(true, tr!("Kernel Debug Kit {}", p.display())),
     })
 }
 
@@ -694,15 +707,11 @@ fn reims_vgpu_active(config: &WsmConfig) -> bool {
 fn require_supported_host(config: &WsmConfig) -> Result<()> {
     if !cfg!(windows) {
         bail!(
-            "`wsm macos27` works only on Windows hosts with the reims-vgpu GPU runtime: macOS 27 needs \
-             GPU acceleration, which Orchard provides through reims-vgpu on Windows (WHPX) only. See {DOCS_URL}"
-        );
+            "{}", tr!("`wsm macos27` works only on Windows hosts with the reims-vgpu GPU runtime: macOS 27 needs GPU acceleration, which Orchard provides through reims-vgpu on Windows (WHPX) only. See {}", DOCS_URL));
     }
     if !reims_vgpu_active(config) {
         bail!(
-            "`wsm macos27` needs the reims-vgpu GPU runtime (vm.reims_rom), and macOS 26 running on it. \
-             The vmware-svga display cannot run macOS 27. See {DOCS_URL}"
-        );
+            "{}", tr!("`wsm macos27` needs the reims-vgpu GPU runtime (vm.reims_rom), and macOS 26 running on it. The vmware-svga display cannot run macOS 27. See {}", DOCS_URL));
     }
     Ok(())
 }
@@ -721,10 +730,8 @@ impl BuildLock {
                 Ok(Self(path.to_path_buf()))
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!(
-                "another `wsm macos27` command is running (delete {} if none is)",
-                path.display()
-            ),
-            Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
+                "{}", tr!("another `wsm macos27` command is running (delete {} if none is)", path.display())),
+            Err(e) => Err(e).with_context(|| tr!("creating {}", path.display())),
         }
     }
 }
@@ -736,6 +743,29 @@ impl Drop for BuildLock {
 }
 
 // ---- macOS -----------------------------------------------------------------------------------
+
+/// The bundled scripts fit in one agent request. Stage under the destination
+/// directory so an interrupted transfer cannot leave a partially written script.
+fn upload_command() -> String {
+    let mut cmd = format!(
+        r#"set -eu
+umask 077
+mkdir -p "$HOME/{GUEST_DIR}"
+cd "$HOME/{GUEST_DIR}"
+chmod 700 .
+stage=$(mktemp -d .upload.XXXXXXXX)
+trap 'rm -f "$stage"/*; rmdir "$stage"' EXIT
+"#
+    );
+    for (name, contents) in GUEST_FILES {
+        cmd.push_str(&format!(
+            "printf '%s' {} > \"$stage/{name}\"\n",
+            crate::mcp::sh_quote(contents)
+        ));
+    }
+    cmd.push_str("mv -f \"$stage\"/* .\ntrap - EXIT\nrmdir \"$stage\"\n");
+    cmd
+}
 
 /// orchard-agent plus the macOS administrator password sudo needs.
 struct Guest {
@@ -765,26 +795,29 @@ impl Guest {
         env.extend_from_slice(extra_env);
         let r = self.agent.exec_shell_env(&cmd, &env, timeout)?;
         if r.timed_out {
-            bail!("{script} timed out after {} seconds", timeout.as_secs());
+            bail!("{}", tr!("{} timed out after {} seconds", script, timeout.as_secs()));
         }
         if r.exit_code != 0 && !r.stdout.contains("ORCHARD27-BUILD: FAIL") && script != REMOVE_SCRIPT {
-            bail!("{script} exited with code {}: {} {}", r.exit_code, r.stdout.trim(), r.stderr.trim());
+            bail!("{}", tr!("{} exited with code {}: {} {}", script, r.exit_code, r.stdout.trim(), r.stderr.trim()));
         }
         Ok(r.stdout)
     }
 
     fn push_scripts(&self) -> Result<()> {
-        let r = self.agent.exec_shell(
-            &format!("mkdir -p \"$HOME/{GUEST_DIR}\" && chmod 700 \"$HOME/{GUEST_DIR}\" && printf '%s' \"$HOME/{GUEST_DIR}\""),
-            Duration::from_secs(30),
-        )?;
-        let dir = r.stdout.trim().to_string();
-        if r.exit_code != 0 || dir.is_empty() {
-            bail!("could not create {GUEST_DIR} in macOS: {}", r.stderr.trim());
+        let r = self.agent.exec_shell(&upload_command(), Duration::from_secs(60))?;
+        if r.exit_code != 0 || r.timed_out {
+            bail!("{}", tr!("could not stage {} in macOS: {}", GUEST_DIR, r.stderr.trim()));
         }
-        for (name, text) in GUEST_FILES {
-            crate::parity::push_guest_file(&self.agent, text.as_bytes(), &format!("{dir}/{name}"))?;
+        Ok(())
+    }
+
+    fn configure_reopen(&self, mode: &str) -> Result<()> {
+        let args = ["-c".into(), SESSION_SCRIPT.into(), "orchard27-session".into(), mode.into()];
+        let r = self.agent.exec_argv("/bin/bash", &args, Duration::from_secs(30))?;
+        if r.timed_out || r.exit_code != 0 {
+            bail!("{}", tr!("could not update session preferences: {}", r.stderr.trim()));
         }
+        println!("{}", r.stdout.trim());
         Ok(())
     }
 
@@ -795,7 +828,7 @@ impl Guest {
             Duration::from_secs(30),
         )?;
         if r.exit_code != 0 {
-            bail!("sudo in macOS refused the password (is this user an administrator?)");
+            bail!("{}", tr!("sudo in macOS refused the password (is this user an administrator?)"));
         }
         Ok(())
     }
@@ -811,30 +844,56 @@ impl Guest {
     }
 }
 
+/// Foundation returns a localized string such as "Version 27.2 (Build 26B123)".
+/// Only accept an unambiguous dotted version. Older agents can use sw_vers.
+fn ping_version(text: &str) -> Option<&str> {
+    let mut versions = text.split_whitespace().filter(|token| {
+        let mut parts = token.split('.');
+        let Some(major) = parts.next() else { return false };
+        (1..=2).contains(&parts.clone().count())
+            && major.len() == 2
+            && major.bytes().all(|b| b.is_ascii_digit())
+            && parts.all(|n| !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let version = versions.next()?;
+    versions.next().is_none().then_some(version)
+}
+
+async fn probe_guest(agent: &AgentClient) -> (bool, Option<String>) {
+    let agent = agent.clone();
+    tokio::task::spawn_blocking(move || {
+        let Ok(ping) = agent.request(serde_json::json!({"cmd": "ping"})) else {
+            return (false, None);
+        };
+        if ping["ok"] != true {
+            return (false, None);
+        }
+        let version = ping["macos"].as_str().and_then(ping_version)
+            .map(str::to_owned).or_else(|| Guest::probe_version(&agent));
+        (true, version)
+    }).await.unwrap_or_default()
+}
+
 /// Wait up to `minutes` for orchard-agent to answer; returns the macOS version.
 async fn wait_for_macos(guest: &Guest, minutes: u64) -> Option<String> {
     let start = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(minutes * 60);
     let mut reported = 0;
     loop {
-        let agent = guest.agent.clone();
-        let probe = tokio::task::spawn_blocking(move || {
-            let online = agent.ping();
-            let version = if online { Guest::probe_version(&agent) } else { None };
-            (online, version)
-        });
-        let (online, version) = tokio::time::timeout_at(deadline, probe).await.ok()?.ok()?;
+        let (online, version) = tokio::time::timeout_at(deadline, probe_guest(&guest.agent)).await.ok()?;
         if let Some(v) = version {
-            eprintln!("  orchard-agent reported macOS {v} after {} s", start.elapsed().as_secs());
+            eprintln!("{}", tr!("  orchard-agent reported macOS {} after {} s", v, start.elapsed().as_secs()));
             return Some(v);
         }
         let elapsed = start.elapsed().as_secs() / 60;
         if elapsed > reported {
-            let pending = if online { "macOS version" } else { "orchard-agent" };
-            eprintln!("  Waiting for {pending} ({elapsed}/{minutes} min)");
+            let pending = if online { tr!("macOS version") } else { "orchard-agent" };
+            eprintln!("{}", tr!("  Waiting for {} ({}/{} min)", pending, elapsed, minutes));
             reported = elapsed;
         }
-        tokio::time::timeout_at(deadline, tokio::time::sleep(Duration::from_secs(10))).await.ok()?;
+        // Keep short reboots responsive without spinning during long conversions.
+        let delay = if online || elapsed == 0 { 1 } else { 3 };
+        tokio::time::timeout_at(deadline, tokio::time::sleep(Duration::from_secs(delay))).await.ok()?;
     }
 }
 
@@ -849,7 +908,7 @@ async fn start_vm(config: &WsmConfig) -> Result<()> {
     if let DaemonResponse::Error { message } =
         crate::send_or_autostart(config, &DaemonRequest::StartVm { gui: false }).await?
     {
-        bail!("could not start macOS: {message}");
+        bail!("{}", tr!("could not start macOS: {}", message));
     }
     Ok(())
 }
@@ -863,7 +922,7 @@ async fn shutdown_daemon(config: &WsmConfig) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(300);
     while vm_state(config).await.is_some() {
         if Instant::now() > deadline {
-            bail!("macOS did not shut down within 5 minutes; run `wsm --shutdown` and try again");
+            bail!("{}", tr!("macOS did not shut down within 5 minutes; run `wsm --shutdown` and try again"));
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -872,7 +931,7 @@ async fn shutdown_daemon(config: &WsmConfig) -> Result<()> {
 
 /// Restart macOS (graceful stop, then start).
 async fn restart_vm(config: &WsmConfig) -> Result<()> {
-    println!("  Restarting macOS...");
+    println!("{}", tr!("  Restarting macOS..."));
     let _ = send_daemon_request(&config.daemon.control_addr, &DaemonRequest::StopVm { force: false }).await;
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut forced = false;
@@ -884,7 +943,7 @@ async fn restart_vm(config: &WsmConfig) -> Result<()> {
                 let _ = send_daemon_request(&config.daemon.control_addr, &DaemonRequest::StopVm { force: true }).await;
             }
             _ if Instant::now() > deadline + Duration::from_secs(60) => {
-                bail!("macOS did not stop for the restart");
+                bail!("{}", tr!("macOS did not stop for the restart"));
             }
             _ => {}
         }
@@ -904,8 +963,8 @@ fn ask_line(prompt: &str) -> Result<String> {
 fn admin_password(given: Option<String>) -> Result<String> {
     match given {
         Some(p) => Ok(p),
-        None if std::io::stdin().is_terminal() => crate::read_password_masked("macOS administrator password: "),
-        None => bail!("pass --password: sudo inside macOS needs the administrator password"),
+        None if std::io::stdin().is_terminal() => crate::read_password_masked(tr!("macOS administrator password: ")),
+        None => bail!("{}", tr!("pass --password: sudo inside macOS needs the administrator password")),
     }
 }
 
@@ -915,18 +974,19 @@ fn admin_password(given: Option<String>) -> Result<String> {
 pub async fn run(config: WsmConfig, cfg_path: &Path, cmd: Macos27Command) -> Result<()> {
     match cmd {
         Macos27Command::Status => status(&config).await,
+        Macos27Command::Startup { reopen_apps } => startup(&config, reopen_apps).await,
         Macos27Command::BootImage { image } => {
             let paths = build_paths(&config);
             let _lock = BuildLock::take(&paths.lock)?;
             if vm_state(&config).await.is_some() || AgentClient::new(&config.daemon.guest_agent_addr).ping()
                 || crate::instance_qmp_alive(&config.daemon)
             {
-                bail!("run 'wsm --shutdown' before switching boot images");
+                bail!("{}", tr!("run 'wsm --shutdown' before switching boot images"));
             }
             let mut config = config;
             select_image(&mut config, &paths, image)?;
             config.save(cfg_path)?;
-            println!("Next boot uses {}. Run 'wsm start' when ready.", config.vm.opencore_image.display());
+            println!("{}", tr!("Next boot uses {}. Run 'wsm start' when ready.", config.vm.opencore_image.display()));
             Ok(())
         }
         Macos27Command::Build { kdk, accept_liberator_license, password } => {
@@ -936,13 +996,50 @@ pub async fn run(config: WsmConfig, cfg_path: &Path, cmd: Macos27Command) -> Res
     }
 }
 
+async fn startup(config: &WsmConfig, reopen_apps: Option<ReopenApps>) -> Result<()> {
+    if !config.uses_macos27() {
+        bail!("{}", tr!("Select the macOS 27 system image before measuring startup."));
+    }
+    let state = match tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::send_or_autostart(config, &DaemonRequest::Status),
+    ).await?? {
+        DaemonResponse::Status(st) => st.state,
+        DaemonResponse::Error { message } => bail!("{message}"),
+        _ => bail!("{}", tr!("Unexpected response to VM status request")),
+    };
+    let start = Instant::now();
+    if !crate::wait_for_guest(config).await? {
+        bail!("{}", tr!("Startup measurement requires a macOS guest."));
+    }
+    let elapsed = start.elapsed();
+    let guest = Guest::new(config, String::new());
+    let (_, version) = probe_guest(&guest.agent).await;
+    let version = version.filter(|v| is_macos27_or_later(v))
+        .context(tr!("Could not confirm a running macOS 27 guest."))?;
+    let kind = match state {
+        VmState::Stopped => tr!("cold start"),
+        VmState::Paused => tr!("resume"),
+        VmState::Starting => tr!("already starting"),
+        _ => tr!("already running"),
+    };
+    println!("{}", tr!("macOS {} ({}), time to orchard-agent response: {} s", version, kind, format_args!("{:.3}", elapsed.as_secs_f64())));
+    if let Some(setting) = reopen_apps {
+        guest.configure_reopen(match setting {
+            ReopenApps::On => "on",
+            ReopenApps::Off => "off",
+        })?;
+    }
+    Ok(())
+}
+
 fn select_image(config: &mut WsmConfig, paths: &BuildPaths, image: BootImage) -> Result<()> {
     let selected = match image {
         BootImage::System => &paths.working_opencore,
         BootImage::Recovery => &paths.recovery_opencore,
     };
     if !selected.is_file() || selected.metadata()?.len() == 0 {
-        bail!("no usable saved boot image at {}", selected.display());
+        bail!("{}", tr!("no usable saved boot image at {}", selected.display()));
     }
     config.vm.opencore_image = selected.clone();
     Ok(())
@@ -951,43 +1048,42 @@ fn select_image(config: &mut WsmConfig, paths: &BuildPaths, image: BootImage) ->
 async fn status(config: &WsmConfig) -> Result<()> {
     let paths = build_paths(config);
     let state = BuildState::load(&paths.state)?;
-    println!("macOS 27 build (experimental; see {DOCS_URL})");
+    println!("{}", tr!("macOS 27 build (experimental; see {})", DOCS_URL));
     let state_text = match state.state {
-        RunState::NotStarted => "not started".to_string(),
-        RunState::Running => format!("running or interrupted at \"{}\"", state.step),
-        RunState::Failed => format!("failed at \"{}\": {}", state.step, state.error),
-        RunState::Done => format!(
+        RunState::NotStarted => tr!("not started").to_string(),
+        RunState::Running => tr!("running or interrupted at \"{}\"", state.step),
+        RunState::Failed => tr!("failed at \"{}\": {}", state.step, state.error),
+        RunState::Done => tr!(
             "done{}",
             state.macos27_version.as_deref().map(|v| format!(", macOS {v}")).unwrap_or_default()
         ),
     };
-    println!("  State: {state_text}");
-    println!("  Selected boot image: {}", config.vm.opencore_image.display());
+    println!("{}", tr!("  State: {}", state_text));
+    println!("{}", tr!("  Selected boot image: {}", config.vm.opencore_image.display()));
     let gpu = wsm_core::gpu_fallback::GpuFallbackState::load(&config.gpu_state_path());
     if gpu.fallback.is_some() || config.gpu.backend == wsm_core::GpuBackendKind::Basic {
-        println!("  Basic graphics cannot boot macOS 27. Check 'wsm doctor' and the GPU backend.");
+        println!("{}", tr!("  Basic graphics cannot boot macOS 27. Check 'wsm doctor' and the GPU backend."));
     }
-    println!("  Recorded GPU losses: {}", gpu.device_losses);
-    println!("  Liberator: {LIBERATOR_RELEASE_URL} (PolyForm Noncommercial 1.0.0, downloaded inside macOS)");
-    println!("  Kernel Debug Kit: {KDK_FILE}, SHA-256 {KDK_SHA256}");
-    println!("\nSteps:");
+    println!("{}", tr!("  Recorded GPU losses: {}", gpu.device_losses));
+    println!("{}", tr!("  Liberator: {} (PolyForm Noncommercial 1.0.0, downloaded inside macOS)", LIBERATOR_RELEASE_URL));
+    println!("{}", tr!("  Kernel Debug Kit: {}, SHA-256 {}", KDK_FILE, KDK_SHA256));
+    println!("{}", tr!("\nSteps:"));
     let current = step_index(&state.step);
     for (i, s) in STEPS.iter().enumerate() {
         let mark = if state.step_done(i) {
-            "done"
+            tr!("done")
         } else if Some(i) == current && state.state == RunState::Failed {
-            "FAILED"
+            tr!("FAILED")
         } else if Some(i) == current && state.state == RunState::Running {
-            "current"
+            tr!("current")
         } else {
             ""
         };
-        println!("  {:>2}. {:<12} {:<52} {mark}", i + 1, s.id, s.label);
+        println!("  {:>2}. {:<12} {:<52} {mark}", i + 1, s.id, crate::i18n::translate(s.label));
     }
 
     let guest = Guest::new(config, String::new());
-    let agent = guest.agent.ping();
-    let version = if agent { guest.version() } else { None };
+    let (agent, version) = probe_guest(&guest.agent).await;
     let kdk_done = step_index("kdk").is_some_and(|i| state.step_done(i));
     let req = Requirements {
         windows_host: cfg!(windows),
@@ -1004,20 +1100,20 @@ async fn status(config: &WsmConfig) -> Result<()> {
             None => KdkCheck::NotGiven,
         },
     };
-    println!("  Running macOS: {}", req.macos_version.as_deref().unwrap_or("agent unavailable"));
+    println!("{}", tr!("  Running macOS: {}", req.macos_version.as_deref().unwrap_or(tr!("agent unavailable"))));
     if state.state != RunState::Done {
-        println!("\nBuild requirements:");
+        println!("{}", tr!("\nBuild requirements:"));
         for c in check_requirements(&req) {
             println!("  [{}] {}", if c.ok { "ok" } else { "--" }, c.text);
         }
     }
     if state.state == RunState::Done && req.macos_version.as_deref().is_some_and(|v| v.starts_with("26.")) {
-        println!("  Note: macOS 26 is running although the build is done (Recovery image in use?).");
+        println!("{}", tr!("  Note: macOS 26 is running although the build is done (Recovery image in use?)."));
     }
 
-    println!("\nFiles:");
+    println!("{}", tr!("\nFiles:"));
     let show = |label: &str, p: &Path| {
-        println!("  {label:<22} {} {}", p.display(), if p.exists() { "" } else { "(not there)" });
+        println!("  {label:<22} {} {}", p.display(), if p.exists() { "" } else { tr!("(not there)") });
     };
     show("Build state", &paths.state);
     show("Work disk", &paths.work_disk);
@@ -1027,7 +1123,7 @@ async fn status(config: &WsmConfig) -> Result<()> {
         show("OpenCore before build", o);
     }
     if paths.recovery_opencore.is_file() {
-        println!("After 'wsm --shutdown', select 'wsm macos27 boot-image recovery' for macOS 26 Recovery or 'wsm macos27 boot-image system' to return.");
+        println!("{}", tr!("After 'wsm --shutdown', select 'wsm macos27 boot-image recovery' for macOS 26 Recovery or 'wsm macos27 boot-image system' to return."));
     }
     Ok(())
 }
@@ -1043,21 +1139,19 @@ async fn build(
     let paths = build_paths(&config);
     let _lock = BuildLock::take(&paths.lock)?;
     let mut state = BuildState::load(&paths.state)?;
-    let start = state.resume_from().map_err(|m| anyhow::anyhow!("{m} See `wsm macos27 status`."))?;
+    let start = state.resume_from().map_err(|m| anyhow::anyhow!("{}", tr!("{} See `wsm macos27 status`.", m)))?;
 
     match license_gate(accept_flag, state.license_accepted, std::io::stdin().is_terminal()) {
         LicenseGate::Accepted => {}
         LicenseGate::Refused => bail!(
-            "the macOS 27 build needs you to accept Liberator's license ({LIBERATOR_LICENSE_URL}) and its \
-             security trade-offs: run it in a terminal, or pass --accept-liberator-license"
-        ),
+            "{}", tr!("the macOS 27 build needs you to accept Liberator's license ({}) and its security trade-offs: run it in a terminal, or pass --accept-liberator-license", LIBERATOR_LICENSE_URL)),
         LicenseGate::Ask => {
             eprintln!("{LIBERATOR_NOTICE}");
             let answer = ask_line(
-                "Type \"accept\" to accept Liberator's license and these trade-offs, or anything else to stop: ",
+                tr!("Type \"accept\" to accept Liberator's license and these trade-offs, or anything else to stop: "),
             )?;
             if !answer_accepts(&answer) {
-                bail!("stopped: Liberator's license and the trade-offs were not accepted");
+                bail!("{}", tr!("stopped: Liberator's license and the trade-offs were not accepted"));
             }
         }
     }
@@ -1069,7 +1163,7 @@ async fn build(
 
     let guest = Guest::new(&config, admin_password(password)?);
     if start > 0 && config.vm.opencore_image == paths.recovery_opencore {
-        bail!("select 'wsm macos27 boot-image system' before resuming the build");
+        bail!("{}", tr!("select 'wsm macos27 boot-image system' before resuming the build"));
     }
     if start > 0 && STEPS[start].id != "firstboot" {
         // A resumed step may be waiting on a stopped or auto-paused VM.
@@ -1080,10 +1174,10 @@ async fn build(
         guest.check_sudo()?;
     }
     if start > 0 {
-        println!("Resuming the macOS 27 build at step {} of {}: {}.", start + 1, STEPS.len(), STEPS[start].label);
+        println!("{}", tr!("Resuming the macOS 27 build at step {} of {}: {}.", start + 1, STEPS.len(), STEPS[start].label));
     }
     for (i, s) in STEPS.iter().enumerate().skip(start) {
-        println!("[{}/{}] {}...", i + 1, STEPS.len(), s.label);
+        println!("[{}/{}] {}...", i + 1, STEPS.len(), crate::i18n::translate(s.label));
         state.step = s.id.to_string();
         state.state = RunState::Running;
         state.error.clear();
@@ -1099,18 +1193,14 @@ async fn build(
             state.error = format!("{e:#}");
             state.save(&paths.state)?;
             bail!(
-                "macOS 27 build step \"{}\" failed: {e:#}\nFix the cause and run `wsm macos27 build` again: it resumes at this step.",
-                s.id
-            );
+                "{}", tr!("macOS 27 build step \"{}\" failed: {}\nFix the cause and run `wsm macos27 build` again: it resumes at this step.", s.id, format_args!("{:#}", e)));
         }
     }
     state.state = RunState::Done;
     state.step = STEPS[STEPS.len() - 1].id.to_string();
     state.save(&paths.state)?;
     println!(
-        "macOS 27 is built ({}). macOS 26 is still on the disk; once 27 works for you, reclaim about 60 GB with\n  wsm macos27 remove-26",
-        state.macos27_version.as_deref().unwrap_or("27")
-    );
+        "{}", tr!("macOS 27 is built ({}). macOS 26 is still on the disk; once 27 works for you, reclaim about 60 GB with\n  wsm macos27 remove-26", state.macos27_version.as_deref().unwrap_or("27")));
     Ok(())
 }
 
@@ -1131,23 +1221,19 @@ async fn host_step(
                 return Ok(());
             }
             restart_vm(config).await?;
-            println!("  Waiting up to {} minutes for macOS 27 to finish its first sign-in...", s.minutes);
+            println!("{}", tr!("  Waiting up to {} minutes for macOS 27 to finish its first sign-in...", s.minutes));
             let Some(v) = wait_for_macos(guest, s.minutes).await else {
                 bail!(
-                    "macOS 27 did not answer through orchard-agent within {} minutes. Look at the desktop with \
-                     `wsm view --no-wait`. If macOS 27 is at its desktop but orchard-agent does not run there, install it \
-                     (`wsm agent bootstrap`), then run `wsm macos27 build` again",
-                    s.minutes
-                );
+                    "{}", tr!("macOS 27 did not answer through orchard-agent within {} minutes. Look at the desktop with `wsm view --no-wait`. If macOS 27 is at its desktop but orchard-agent does not run there, install it (`wsm agent bootstrap`), then run `wsm macos27 build` again", s.minutes));
             };
             if !is_macos27_or_later(&v) {
-                bail!("macOS {v} started instead of macOS 27; macOS 26 still works. See `wsm macos27 status`");
+                bail!("{}", tr!("macOS {} started instead of macOS 27; macOS 26 still works. See `wsm macos27 status`", v));
             }
             state.macos27_version = Some(v);
             Ok(())
         }
         "finish" => finish(config, cfg_path, paths, state, guest).await,
-        other => bail!("unknown host step {other}"),
+        other => bail!("{}", tr!("unknown host step {}", other)),
     }
 }
 
@@ -1197,23 +1283,23 @@ async fn workdisk(
         && paths.work_disk.is_file()
         && config.vm.opencore_image == paths.working_opencore;
     if !attached {
-        println!("  Shutting down macOS to attach the work disk...");
+        println!("{}", tr!("  Shutting down macOS to attach the work disk..."));
         shutdown_daemon(config).await?;
         std::fs::create_dir_all(&paths.dir)?;
         if config.vm.opencore_image != paths.working_opencore {
             let current = config.vm.opencore_image.clone();
             if !current.is_file() {
-                bail!("the OpenCore image {} is missing", current.display());
+                bail!("{}", tr!("the OpenCore image {} is missing", current.display()));
             }
             // macOS 26's OpenCore configuration, kept unchanged for Recovery: activation makes
             // macOS 27's the active one in the working copy.
             if !paths.recovery_opencore.is_file() {
                 std::fs::copy(&current, &paths.recovery_opencore)
-                    .context("could not keep a copy of macOS 26's OpenCore image")?;
+                    .context(tr!("could not keep a copy of macOS 26's OpenCore image"))?;
             }
             if !paths.working_opencore.is_file() {
                 std::fs::copy(&current, &paths.working_opencore)
-                    .context("could not copy the OpenCore image")?;
+                    .context(tr!("could not copy the OpenCore image"))?;
             }
             state.original_opencore.get_or_insert(current);
             state.save(&paths.state)?;
@@ -1225,10 +1311,10 @@ async fn workdisk(
                 .arg(&paths.work_disk)
                 .arg(format!("{WORK_DISK_GIB}G"))
                 .status()
-                .with_context(|| format!("running {}", qimg.display()))?;
+                .with_context(|| tr!("running {}", qimg.display()))?;
             if !st.success() {
                 let _ = std::fs::remove_file(&paths.work_disk);
-                bail!("qemu-img could not create the work disk ({st})");
+                bail!("{}", tr!("qemu-img could not create the work disk ({})", st));
             }
         }
         config.vm.opencore_image = paths.working_opencore.clone();
@@ -1237,7 +1323,7 @@ async fn workdisk(
         start_vm(config).await?;
     }
     if wait_for_macos(guest, 30).await.is_none() {
-        bail!("macOS did not come back with the work disk");
+        bail!("{}", tr!("macOS did not come back with the work disk"));
     }
     Ok(())
 }
@@ -1252,20 +1338,23 @@ async fn finish(
     if config.vm.work_disk.is_none() {
         // Finished already (interrupted after the work disk was removed).
         let v = wait_for_macos(guest, 30).await.filter(|v| is_macos27_or_later(v))
-            .context("cannot confirm macOS 27 after detaching the work disk")?;
+            .context(tr!("cannot confirm macOS 27 after detaching the work disk"))?;
         state.macos27_version = Some(v);
         return Ok(());
     }
     match wait_for_macos(guest, 30).await {
         Some(v) if is_macos27_or_later(&v) => state.macos27_version = Some(v),
-        Some(v) => bail!("macOS 27 is not running (macOS {v} is)"),
-        None => bail!("macOS 27 does not answer through orchard-agent"),
+        Some(v) => bail!("{}", tr!("macOS 27 is not running (macOS {} is)", v)),
+        None => bail!("{}", tr!("macOS 27 does not answer through orchard-agent")),
     }
-    println!("  Applying the macOS 27 performance profile...");
+    println!("{}", tr!("  Applying the macOS 27 performance profile..."));
     guest.push_scripts()?;
     let out = guest.run_script(TUNE_SCRIPT, "\"$(id -un)\"", &[], Duration::from_secs(30 * 60))?;
     let _ = std::fs::write(paths.dir.join("tune.log"), &out);
-    println!("  Removing the work disk...");
+    if let Err(err) = guest.configure_reopen("default") {
+        eprintln!("{}", tr!("  Could not configure session restoration: {}", err));
+    }
+    println!("{}", tr!("  Removing the work disk..."));
     shutdown_daemon(config).await?;
     config.vm.work_disk = None;
     config.save(cfg_path)?;
@@ -1283,7 +1372,7 @@ impl StagedKdk {
         let name = format!("orchard27-kdk-{}.dmg", wsm_integration::random_token_hex(8)?);
         let dest = drops.join(&name);
         if std::fs::hard_link(kdk, &dest).is_err() {
-            std::fs::copy(kdk, &dest).context("could not stage the Kernel Debug Kit for macOS")?;
+            std::fs::copy(kdk, &dest).context(tr!("could not stage the Kernel Debug Kit for macOS"))?;
         }
         Ok((Self(dest), name))
     }
@@ -1298,16 +1387,16 @@ impl Drop for StagedKdk {
 async fn guest_step(s: &Step, config: &WsmConfig, state: &BuildState, guest: &Guest) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(s.minutes * 60);
     let Some(version) = wait_for_macos(guest, 15).await else {
-        bail!("macOS did not answer through orchard-agent");
+        bail!("{}", tr!("macOS did not answer through orchard-agent"));
     };
     if !version.starts_with("26.") {
-        bail!("this step runs in macOS 26; macOS {version} is running");
+        bail!("{}", tr!("this step runs in macOS 26; macOS {} is running", version));
     }
     guest.push_scripts()?;
 
     // The kdk step fetches the user's KDK from the host bridge, never from the internet.
     let (_staged, kdk_url) = if s.id == "kdk" {
-        let kdk = state.kdk.as_deref().context("no Kernel Debug Kit: pass --kdk <file>")?;
+        let kdk = state.kdk.as_deref().context(tr!("no Kernel Debug Kit: pass --kdk <file>"))?;
         if let Some(c) = kdk_check(&check_kdk(kdk)).filter(|c| !c.ok) {
             bail!("{}", c.text);
         }
@@ -1329,9 +1418,9 @@ async fn guest_step(s: &Step, config: &WsmConfig, state: &BuildState, guest: &Gu
     loop {
         let out = match guest.run_script(BUILD_SCRIPT, s.id, &env, call_timeout) {
             Ok(out) => out,
-            Err(e) if attempt >= 3 => return Err(e.context(format!("running {}", s.id))),
+            Err(e) if attempt >= 3 => return Err(e.context(tr!("running {}", s.id))),
             Err(e) => {
-                eprintln!("  {} did not answer: {e}", s.id);
+                eprintln!("{}", tr!("  {} did not answer: {}", s.id, e));
                 String::new()
             }
         };
@@ -1340,7 +1429,7 @@ async fn guest_step(s: &Step, config: &WsmConfig, state: &BuildState, guest: &Gu
             AfterRun::Fail(m) => bail!("{m}"),
             AfterRun::RetryLater => {
                 if Instant::now() > deadline {
-                    bail!("macOS did not run Orchard's build script");
+                    bail!("{}", tr!("macOS did not run Orchard's build script"));
                 }
                 attempt += 1;
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1350,7 +1439,7 @@ async fn guest_step(s: &Step, config: &WsmConfig, state: &BuildState, guest: &Gu
                 reboots += 1;
                 restart_vm(config).await?;
                 if wait_for_macos(guest, 30).await.is_none() {
-                    bail!("macOS did not come back after the restart");
+                    bail!("{}", tr!("macOS did not come back after the restart"));
                 }
                 guest.push_scripts()?;
             }
@@ -1358,7 +1447,7 @@ async fn guest_step(s: &Step, config: &WsmConfig, state: &BuildState, guest: &Gu
                 let mut last = String::new();
                 loop {
                     if Instant::now() > deadline {
-                        bail!("the step took far longer than expected ({} minutes)", s.minutes);
+                        bail!("{}", tr!("the step took far longer than expected ({} minutes)", s.minutes));
                     }
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     let out = guest
@@ -1390,18 +1479,16 @@ async fn remove_26(config: &WsmConfig, yes: bool, password: Option<String>) -> R
     let _lock = BuildLock::take(&paths.lock)?;
     if !paths.recovery_opencore.is_file() {
         bail!(
-            "macOS 26's OpenCore image for Recovery ({}) is missing; Orchard keeps 26 so Recovery still has a working configuration",
-            paths.recovery_opencore.display()
-        );
+            "{}", tr!("macOS 26's OpenCore image for Recovery ({}) is missing; Orchard keeps 26 so Recovery still has a working configuration", paths.recovery_opencore.display()));
     }
     if !crate::ensure_guest_ready(config).await {
-        bail!("orchard-agent does not answer: start macOS 27 and sign in first");
+        bail!("{}", tr!("orchard-agent does not answer: start macOS 27 and sign in first"));
     }
     let guest = Guest::new(config, admin_password(password)?);
     match guest.version() {
         Some(v) if is_macos27_or_later(&v) => {}
-        Some(v) => bail!("macOS 26 can only be removed from a running macOS 27 (this is macOS {v})"),
-        None => bail!("the macOS version could not be read"),
+        Some(v) => bail!("{}", tr!("macOS 26 can only be removed from a running macOS 27 (this is macOS {})", v)),
+        None => bail!("{}", tr!("the macOS version could not be read")),
     }
     guest.check_sudo()?;
     guest.push_scripts()?;
@@ -1410,21 +1497,21 @@ async fn remove_26(config: &WsmConfig, yes: bool, password: Option<String>) -> R
         bail!("{}", dry.error);
     }
     if dry.nothing {
-        println!("macOS 26 is already gone.");
+        println!("{}", tr!("macOS 26 is already gone."));
         return Ok(());
     }
-    println!("These macOS 26 volumes would be deleted (about {} GB):", dry.frees_mb / 1000);
+    println!("{}", tr!("These macOS 26 volumes would be deleted (about {} GB):", dry.frees_mb / 1000));
     for v in &dry.volumes {
         println!("  {v}");
     }
-    println!("macOS 26's Recovery is kept (re-homed under macOS 27).");
+    println!("{}", tr!("macOS 26's Recovery is kept (re-homed under macOS 27)."));
     if !yes {
         if !std::io::stdin().is_terminal() {
-            bail!("pass --yes to delete macOS 26 without a prompt");
+            bail!("{}", tr!("pass --yes to delete macOS 26 without a prompt"));
         }
-        let a = ask_line("Delete macOS 26 now? This cannot be undone. Type \"yes\" to continue: ")?;
+        let a = ask_line(tr!("Delete macOS 26 now? This cannot be undone. Type \"yes\" to continue: "))?;
         if !a.trim().eq_ignore_ascii_case("yes") {
-            println!("Nothing was deleted.");
+            println!("{}", tr!("Nothing was deleted."));
             return Ok(());
         }
     }
@@ -1433,11 +1520,8 @@ async fn remove_26(config: &WsmConfig, yes: bool, password: Option<String>) -> R
         bail!("{}", done.error);
     }
     println!(
-        "macOS 26 is removed: about {} GB freed inside macOS{}.",
-        done.frees_mb / 1000,
-        if done.recovery_kept { "; Recovery kept" } else { "" }
-    );
-    println!("Run `wsm compact` while macOS is stopped to give the space back to this PC.");
+        "{}", tr!("macOS 26 is removed: about {} GB freed inside macOS{}.", done.frees_mb / 1000, if done.recovery_kept { "; Recovery kept" } else { "" }));
+    println!("{}", tr!("Run `wsm compact` while macOS is stopped to give the space back to this PC."));
     Ok(())
 }
 
@@ -1458,6 +1542,45 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), STEPS.len());
+    }
+
+    #[test]
+    fn version_from_agent_ping_skips_build_numbers_and_ambiguous_values() {
+        for (response, version) in [
+            ("Version 27.2 (Build 26B123)", "27.2"),
+            ("Versión 26.7.3 (compilación 25H132)", "26.7.3"),
+            ("27.0", "27.0"),
+        ] {
+            assert_eq!(ping_version(response), Some(version));
+        }
+        for response in ["", "Build 26B123", "27.2 beta 26.0", "27.2b1", "26..3", "27."] {
+            assert_eq!(ping_version(response), None);
+        }
+    }
+
+    #[test]
+    fn bundled_scripts_fit_one_shell_command() {
+        let command = upload_command();
+        assert!(command.len() < 64 * 1024);
+        assert!(!command.contains('\0'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_batch_preserves_all_bytes_and_replaces_previous_files() {
+        let home = std::env::temp_dir().join(format!("orchard-27-upload-{}", std::process::id()));
+        let dir = home.join(GUEST_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(TUNE_SCRIPT), "old").unwrap();
+        let shell = if cfg!(target_os = "macos") { "zsh" } else { "bash" };
+        let result = std::process::Command::new(shell)
+            .arg("-c").arg(upload_command()).env("HOME", &home).status().unwrap();
+        assert!(result.success());
+        for (name, contents) in GUEST_FILES {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), contents.as_bytes(), "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), GUEST_FILES.len());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1640,15 +1763,15 @@ mod tests {
         };
         assert!(with(&|r| r.windows_host = false).contains("Windows"));
         assert!(with(&|r| r.reims_vgpu = false).contains("reims-vgpu"));
-        assert!(with(&|r| r.host_free_gib = Some(99)).contains("100 GB"));
-        assert!(with(&|r| r.host_free_gib = None).contains("free space"));
+        assert!(with(&|r| r.host_free_gib = Some(99)).contains(&BUILD_FREE_GIB.to_string()));
+        assert_eq!(with(&|r| r.host_free_gib = None), tr!("free space on this PC could not be read"));
         assert!(with(&|r| r.agent = false).contains("orchard-agent"));
-        assert!(with(&|r| r.macos_version = Some("27.2".into())).contains("already runs macOS 27.2"));
-        assert!(with(&|r| r.macos_version = Some("15.7".into())).contains("built from macOS 26"));
-        assert!(with(&|r| r.guest_free_gib = Some(10)).contains("40 GB"));
+        assert!(with(&|r| r.macos_version = Some("27.2".into())).contains("27.2"));
+        assert!(with(&|r| r.macos_version = Some("15.7".into())).contains("15.7"));
+        assert!(with(&|r| r.guest_free_gib = Some(10)).contains(&GUEST_FREE_GIB.to_string()));
         assert!(with(&|r| r.autologin = Some(false)).contains("wsm autologin"));
         assert!(with(&|r| r.kdk = KdkCheck::NotGiven).contains("--kdk"));
-        assert!(with(&|r| r.kdk = KdkCheck::Missing("k.dmg".into())).contains("not found"));
+        assert!(with(&|r| r.kdk = KdkCheck::Missing("k.dmg".into())).contains("k.dmg"));
         assert!(
             with(&|r| r.kdk = KdkCheck::Mismatch { path: "k.dmg".into(), sha256: "00".into() })
                 .contains(KDK_SHA256)

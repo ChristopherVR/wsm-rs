@@ -272,7 +272,7 @@ impl<G: GuestIo> Provisioner<G> {
     /// Run one step and return its verdict. A garbled line is typed again 3x, then 6x slower.
     pub fn run_step(&mut self, step: Step, timeout: f64) -> Result<Verdict> {
         let Some(cmd) = guest_shell::step_command(step, self.on_stick) else {
-            bail!("{step:?} needs the setup stick, which Recovery does not show");
+            bail!("{}", tr!("{} needs the setup stick, which Recovery does not show", format_args!("{:?}", step)));
         };
         for attempt in 0..3 {
             self.send_command(&cmd)?;
@@ -536,9 +536,7 @@ impl<G: GuestIo> Provisioner<G> {
         self.save();
         if self.opts.verbose {
             println!(
-                "\n{why}.\nOrchard opened Apple's installer in a window. In it: Continue, Agree, choose \"Macintosh HD\" \
-                 (already prepared), Continue.\nOrchard takes over again when macOS has installed.\n"
-            );
+                "{}", tr!("\n{}.\nOrchard opened Apple's installer in a window. In it: Continue, Agree, choose \"Macintosh HD\" (already prepared), Continue.\nOrchard takes over again when macOS has installed.\n", why));
         }
         self.io.show_screen();
         Ok(())
@@ -830,7 +828,7 @@ impl LiveGuest {
                 }
             }
             if self.qmp.is_none() {
-                bail!("cannot reach the QEMU control socket ({last})");
+                bail!("{}", tr!("cannot reach the QEMU control socket ({})", last));
             }
         }
         Ok(self.qmp.as_mut().expect("connected"))
@@ -868,14 +866,14 @@ impl GuestIo for LiveGuest {
                     | wsm_hypervisor::VmState::Starting
                     | wsm_hypervisor::VmState::Paused
             )),
-            other => bail!("unexpected wsmd answer: {other:?}"),
+            other => bail!("{}", tr!("unexpected wsmd answer: {}", format_args!("{:?}", other))),
         }
     }
     fn start_vm(&mut self) -> Result<()> {
         self.qmp = None;
         match self.daemon(wsm_daemon::DaemonRequest::StartVm { gui: false })? {
             wsm_daemon::DaemonResponse::Error { message } => {
-                bail!("could not start the VM: {message}")
+                bail!("{}", tr!("could not start the VM: {}", message))
             }
             _ => Ok(()),
         }
@@ -884,7 +882,7 @@ impl GuestIo for LiveGuest {
         self.qmp = None;
         match self.daemon(wsm_daemon::DaemonRequest::StopVm { force: quit })? {
             wsm_daemon::DaemonResponse::Error { message } => {
-                bail!("could not stop the VM: {message}")
+                bail!("{}", tr!("could not stop the VM: {}", message))
             }
             _ => Ok(()),
         }

@@ -444,7 +444,7 @@ pub fn handshake(mut stream: TcpStream, opts: &RfbOptions) -> Result<RfbSession>
             let result = read_u32(&mut stream)?;
             if result != 0 {
                 let reason = read_string(&mut stream, MAX_REASON).unwrap_or_default();
-                bail!("VNC security handshake failed: {reason}");
+                bail!("{}", tr!("VNC security handshake failed: {}", reason));
             }
         }
     }

@@ -44,7 +44,7 @@ async fn ask(config: &WsmConfig, req: DaemonRequest) -> Result<String> {
     match super::send_or_autostart(config, &req).await? {
         DaemonResponse::Ok { message } => Ok(message),
         DaemonResponse::Error { message } => bail!("{message}"),
-        other => bail!("unexpected answer from wsmd: {other:?}"),
+        other => bail!("{}", tr!("unexpected answer from wsmd: {}", format_args!("{:?}", other))),
     }
 }
 
@@ -60,7 +60,7 @@ pub async fn cmd_airdrop(config: &WsmConfig, action: AirDropCommands) -> Result<
                 let abs = std::fs::canonicalize(&f)
                     .map_err(|e| anyhow::anyhow!("{}: {e}", f.display()))?;
                 if !abs.is_file() {
-                    bail!("not a file: {}", f.display());
+                    bail!("{}", tr!("not a file: {}", f.display()));
                 }
                 // canonicalize gives \\?\C:\... on Windows; Owly (in WSL) wants C:\....
                 let s = abs.to_string_lossy();
@@ -72,13 +72,12 @@ pub async fn cmd_airdrop(config: &WsmConfig, action: AirDropCommands) -> Result<
         AirDropCommands::Setup => {
             if !config.airdrop.enabled {
                 println!(
-                    "AirDrop is off. Add this to wsm.toml, then run `wsm --shutdown` and this command again:\n\n  [airdrop]\n  enabled = true\n"
-                );
+                    "{}", crate::i18n::translate("AirDrop is off. Add this to wsm.toml, then run `wsm --shutdown` and this command again:\n\n  [airdrop]\n  enabled = true\n"));
             }
             install_guest_helper(config)?;
-            println!("Installed `orchard-airdrop` and the Finder Quick Action \"Send with AirDrop (via PC)\" in macOS.");
+            println!("{}", crate::i18n::translate("Installed `orchard-airdrop` and the Finder Quick Action \"Send with AirDrop (via PC)\" in macOS."));
             if config.airdrop.enabled {
-                println!("\nHost Wi-Fi card (owly doctor):");
+                println!("{}", crate::i18n::translate("\nHost Wi-Fi card (owly doctor):"));
                 match ask(config, DaemonRequest::AirDropDoctor).await {
                     Ok(t) => println!("{t}"),
                     Err(e) => println!("  {e:#}"),
@@ -94,7 +93,7 @@ fn install_guest_helper(config: &WsmConfig) -> Result<()> {
     let token = wsm_integration::agent::load_or_create_agent_token()?;
     let agent = AgentClient::with_token(config.daemon.guest_agent_addr.clone(), Some(token));
     if !agent.ping() {
-        bail!("macOS is not running or orchard-agent is not answering; start it with `wsm start`");
+        bail!("{}", crate::i18n::translate("macOS is not running or orchard-agent is not answering; start it with `wsm start`"));
     }
     let r = agent.exec_shell(
         &format!("mkdir -p \"$HOME/.orchard/bin\" \"{QUICK_ACTION_DIR}/Contents\" && printf '%s' \"$HOME\""),
@@ -102,7 +101,7 @@ fn install_guest_helper(config: &WsmConfig) -> Result<()> {
     )?;
     let home = r.stdout.trim().to_string();
     if r.exit_code != 0 || home.is_empty() {
-        bail!("could not prepare folders in macOS: {}", r.stderr.trim());
+        bail!("{}", tr!("could not prepare folders in macOS: {}", r.stderr.trim()));
     }
     let qa = QUICK_ACTION_DIR.replace("$HOME", &home);
     crate::parity::push_guest_file(&agent, GUEST_SEND_SCRIPT.as_bytes(), &format!("{home}/.orchard/bin/orchard-airdrop"))?;
@@ -113,7 +112,7 @@ fn install_guest_helper(config: &WsmConfig) -> Result<()> {
         Duration::from_secs(60),
     )?;
     if r.exit_code != 0 {
-        bail!("could not finish the macOS setup: {}", r.stderr.trim());
+        bail!("{}", tr!("could not finish the macOS setup: {}", r.stderr.trim()));
     }
     Ok(())
 }

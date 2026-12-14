@@ -64,7 +64,7 @@ func pctEncodeComponent(_ s: String) -> String? {
     return s.addingPercentEncoding(withAllowedCharacters: allowed)
 }
 
-struct WinInfo: Codable {
+struct WinInfo {
     let id: UInt32
     let owner: String
     let title: String
@@ -73,6 +73,12 @@ struct WinInfo: Codable {
     let w: Int
     let h: Int
     let layer: Int
+
+    // The response is serialized once at the socket. Keep window polls out of
+    // the encode-to-Data, decode-to-object round trip on translated runtimes.
+    var payload: [String: Any] {
+        ["id": id, "owner": owner, "title": title, "x": x, "y": y, "w": w, "h": h, "layer": layer]
+    }
 }
 
 func listAppWindows() -> [WinInfo] {
@@ -85,17 +91,18 @@ func safeInt(_ v: Double?) -> Int {
     return Int(max(-1_000_000, min(1_000_000, d)))
 }
 
+private let ignoredWindowOwners: Set<String> = [
+    "Window Server", "Dock", "Control Center", "SystemUIServer",
+    "Spotlight", "Notification Center", "NotificationCenter", "Wallpaper",
+    "WindowManager", "loginwindow", "TextInputMenuAgent", "TextInputSwitcher",
+    "universalAccessAuthWarn", "CursorUIViewService", "KeyboardSetupAssistant",
+]
+
 func listAllWindows() -> [WinInfo] {
     let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
         return []
     }
-    let ignoredOwners: Set<String> = [
-        "Window Server", "Dock", "Control Center", "SystemUIServer",
-        "Spotlight", "Notification Center", "NotificationCenter", "Wallpaper",
-        "WindowManager", "loginwindow", "TextInputMenuAgent", "TextInputSwitcher",
-        "universalAccessAuthWarn", "CursorUIViewService", "KeyboardSetupAssistant",
-    ]
     var result: [WinInfo] = []
     for entry in list {
         let layer = (entry[kCGWindowLayer as String] as? Int) ?? -1
@@ -103,7 +110,7 @@ func listAllWindows() -> [WinInfo] {
         if layer < 0 || layer >= 500 || layer == 20 || layer == 24 || layer == 25 { continue }
         if let alpha = entry[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
         let owner = (entry[kCGWindowOwnerName as String] as? String) ?? ""
-        if owner.isEmpty || ignoredOwners.contains(owner) { continue }
+        if owner.isEmpty || ignoredWindowOwners.contains(owner) { continue }
         guard let bounds = entry[kCGWindowBounds as String] as? [String: Any] else { continue }
         let x = safeInt(bounds["X"] as? Double)
         let y = safeInt(bounds["Y"] as? Double)
@@ -2046,11 +2053,6 @@ func handleSetupHost(_ json: [String: Any]) throws -> [String: Any] {
 
 // MARK: - Request dispatch
 
-func encodeJSON<T: Encodable>(_ v: T) -> Any? {
-    guard let d = try? JSONEncoder().encode(v) else { return nil }
-    return try? JSONSerialization.jsonObject(with: d)
-}
-
 func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
     var resp: [String: Any] = ["ok": true]
     switch cmd {
@@ -2065,9 +2067,9 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
         resp["protocol"] = agentProtocol
         resp["started"] = agentStartedAt
     case "list_windows":
-        resp["windows"] = encodeJSON(listAppWindows())
+        resp["windows"] = listAppWindows().map { $0.payload }
     case "list_all_windows":
-        resp["windows"] = encodeJSON(listAllWindows())
+        resp["windows"] = listAllWindows().map { $0.payload }
     case "list_installed_apps":
         resp["apps"] = listInstalledMacApps()
     case "launch":
@@ -2077,28 +2079,28 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
         if let err = errMsg {
             resp = ["ok": false, "error": err]
         } else if let w = win {
-            resp["window"] = encodeJSON(w)
+            resp["window"] = w.payload
         }
     case "get_window":
         let app = try optString(json, "app") ?? ""
         if let rawWin = findWindow(matching: app) {
-            resp["window"] = encodeJSON(clampWindowOnScreenIfNeeded(app, rawWin))
+            resp["window"] = clampWindowOnScreenIfNeeded(app, rawWin).payload
         }
     case "get_window_by_id":
         let wid = try optInt(json, "id", 0, 0, Int(UInt32.max))
         if let w = findWindowById(UInt32(wid)) {
-            resp["window"] = encodeJSON(w)
+            resp["window"] = w.payload
         }
     case "list_app_windows":
         let app = try optString(json, "app") ?? ""
         tileAppWindowsNonOverlapping(app, wins: listWindowsForApp(app))
-        resp["windows"] = encodeJSON(listWindowsForApp(app))
+        resp["windows"] = listWindowsForApp(app).map { $0.payload }
     case "resize":
         let app = try optString(json, "app") ?? ""
         let w = try optInt(json, "w", 800, 1, 16384)
         let h = try optInt(json, "h", 600, 1, 16384)
         if let win = resizeAppWindow(app, w: w, h: h) {
-            resp["window"] = encodeJSON(win)
+            resp["window"] = win.payload
         }
     case "close":
         let app = try optString(json, "app") ?? ""
@@ -2137,7 +2139,7 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
     case "clamp_window":
         let app = try optString(json, "app") ?? ""
         if !app.isEmpty, let w = findWindow(matching: app) {
-            resp["window"] = encodeJSON(clampWindowOnScreenIfNeeded(app, w))
+            resp["window"] = clampWindowOnScreenIfNeeded(app, w).payload
         }
     case "setup_host":
         resp = try handleSetupHost(json)

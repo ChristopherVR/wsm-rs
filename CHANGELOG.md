@@ -3,6 +3,19 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+- Command and option help, prompts, status messages and CLI errors are available in 12 languages. Set `WSM_LANG` to choose a language.
+- `wsm macos27 startup` measures time to the first guest agent response. Use `--reopen-apps off` or `--reopen-apps on` to change whether macOS restores apps at sign-in.
+
+### Changed
+- Experimental macOS 27 setup sends its helper scripts in one guest request. New conversions disable automatic app restoration at sign-in if neither restore preference is set.
+- On Windows, seamless macOS apps skip redraws for changes outside their window and copy fewer pixels for title bar hit testing. The guest agent serializes each window update once.
+
+### Fixed
+- `wsm status --json` returns a JSON status record even when the daemon is unavailable.
+
 ## [0.1.15] - 2026-12-14
 
 ### Added

@@ -3,6 +3,7 @@ use crate::setup_state::SetupStage;
 use std::sync::LazyLock;
 
 pub struct Messages {
+    pub language: &'static str,
     stages: [&'static str; SetupStage::ALL.len()],
     pub resume: &'static str,
     pub start: &'static str,
@@ -65,6 +66,7 @@ fn select(locale: &str) -> &'static Messages {
 }
 
 pub(crate) const EN: Messages = Messages {
+    language: "en",
     stages: [
         "Preparing",
         "Downloading macOS Recovery from Apple",
@@ -88,6 +90,7 @@ pub(crate) const EN: Messages = Messages {
 };
 
 const ZH: Messages = Messages {
+    language: "zh",
     stages: [
         "正在准备",
         "正在从 Apple 下载 macOS 恢复系统",
@@ -111,6 +114,7 @@ const ZH: Messages = Messages {
 };
 
 const HR: Messages = Messages {
+    language: "hr",
     stages: [
         "Priprema",
         "Preuzimanje oporavka sustava macOS od Applea",
@@ -134,6 +138,7 @@ const HR: Messages = Messages {
 };
 
 const DE: Messages = Messages {
+    language: "de",
     stages: [
         "Vorbereitung",
         "macOS-Wiederherstellung wird von Apple geladen",
@@ -157,6 +162,7 @@ const DE: Messages = Messages {
 };
 
 const ES: Messages = Messages {
+    language: "es",
     stages: [
         "Preparando",
         "Descargando Recuperación de macOS de Apple",
@@ -180,6 +186,7 @@ const ES: Messages = Messages {
 };
 
 const FR: Messages = Messages {
+    language: "fr",
     stages: [
         "Préparation",
         "Téléchargement de Récupération macOS depuis Apple",
@@ -203,6 +210,7 @@ const FR: Messages = Messages {
 };
 
 const IT: Messages = Messages {
+    language: "it",
     stages: [
         "Preparazione",
         "Download di macOS Recovery da Apple",
@@ -226,6 +234,7 @@ const IT: Messages = Messages {
 };
 
 const PT: Messages = Messages {
+    language: "pt",
     stages: [
         "Preparando",
         "Baixando a Recuperação do macOS da Apple",
@@ -249,6 +258,7 @@ const PT: Messages = Messages {
 };
 
 const PL: Messages = Messages {
+    language: "pl",
     stages: [
         "Przygotowywanie",
         "Pobieranie systemu odzyskiwania macOS od Apple",
@@ -272,6 +282,7 @@ const PL: Messages = Messages {
 };
 
 const RU: Messages = Messages {
+    language: "ru",
     stages: [
         "Подготовка",
         "Загрузка системы восстановления macOS с серверов Apple",
@@ -295,6 +306,7 @@ const RU: Messages = Messages {
 };
 
 const JA: Messages = Messages {
+    language: "ja",
     stages: [
         "準備中",
         "Apple から macOS 復旧をダウンロード中",
@@ -318,6 +330,7 @@ const JA: Messages = Messages {
 };
 
 const KO: Messages = Messages {
+    language: "ko",
     stages: [
         "준비 중",
         "Apple에서 macOS 복구 시스템 다운로드 중",

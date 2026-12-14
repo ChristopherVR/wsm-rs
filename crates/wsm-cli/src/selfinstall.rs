@@ -15,10 +15,10 @@ const DOCS_INSTALL: &str = "https://christophervr.github.io/wsm-rs/install/insta
 /// scripts use): `%LOCALAPPDATA%\wsm-rs\bin` on Windows, `~/.local/bin` on Linux.
 pub fn default_install_dir() -> Result<PathBuf> {
     if cfg!(windows) {
-        let base = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
+        let base = std::env::var_os("LOCALAPPDATA").context(crate::i18n::translate("LOCALAPPDATA is not set"))?;
         Ok(PathBuf::from(base).join("wsm-rs").join("bin"))
     } else {
-        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        let home = std::env::var_os("HOME").context(crate::i18n::translate("HOME is not set"))?;
         Ok(PathBuf::from(home).join(".local").join("bin"))
     }
 }
@@ -48,13 +48,13 @@ pub fn install(dir: Option<PathBuf>, no_qemu: bool) -> Result<()> {
         Some(d) => d,
         None => default_install_dir()?,
     };
-    let exe = std::env::current_exe().context("cannot find the running wsm executable")?;
-    let src_dir = exe.parent().context("wsm has no parent folder")?.to_path_buf();
-    println!("Installing Orchard (wsm {}) to {}", env!("CARGO_PKG_VERSION"), dir.display());
+    let exe = std::env::current_exe().context(crate::i18n::translate("cannot find the running wsm executable"))?;
+    let src_dir = exe.parent().context(crate::i18n::translate("wsm has no parent folder"))?.to_path_buf();
+    println!("{}", tr!("Installing Orchard (wsm {}) to {}", env!("CARGO_PKG_VERSION"), dir.display()));
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
 
     if same_dir(&src_dir, &dir) {
-        println!("  wsm is already in {}", dir.display());
+        println!("{}", tr!("  wsm is already in {}", dir.display()));
     } else {
         let mut files = vec![exe_name("wsm"), exe_name("wsmd")];
         if cfg!(windows) {
@@ -67,7 +67,7 @@ pub fn install(dir: Option<PathBuf>, no_qemu: bool) -> Result<()> {
             }
             let to = dir.join(&name);
             copy_replacing(&from, &to)?;
-            println!("  copied {name}");
+            println!("{}", tr!("  copied {}", name));
         }
     }
 
@@ -80,12 +80,12 @@ pub fn install(dir: Option<PathBuf>, no_qemu: bool) -> Result<()> {
     }
 
     println!();
-    println!("Orchard is installed.");
-    println!("Next steps (in a new terminal):");
-    println!("  1. wsm doctor        check that this machine is ready");
-    println!("  2. wsm install-os    download and install macOS from Apple");
-    println!("  3. wsm run safari    open a macOS app as a window on your desktop");
-    println!("Guide: {DOCS_INSTALL}");
+    println!("{}", crate::i18n::translate("Orchard is installed."));
+    println!("{}", crate::i18n::translate("Next steps (in a new terminal):"));
+    println!("{}", crate::i18n::translate("  1. wsm doctor        check that this machine is ready"));
+    println!("{}", crate::i18n::translate("  2. wsm install-os    download and install macOS from Apple"));
+    println!("{}", crate::i18n::translate("  3. wsm run safari    open a macOS app as a window on your desktop"));
+    println!("{}", tr!("Guide: {}", DOCS_INSTALL));
     Ok(())
 }
 
@@ -123,11 +123,11 @@ pub fn uninstall(dir: Option<PathBuf>) -> Result<()> {
             if std::fs::remove_file(&p).is_err() {
                 let _ = std::fs::rename(&p, p.with_extension("old"));
             }
-            println!("  removed {}", p.display());
+            println!("{}", tr!("  removed {}", p.display()));
         }
     }
     remove_from_user_path(&dir)?;
-    println!("Orchard is uninstalled. Your macOS instances and settings were kept; remove them with `wsm --unregister <name>` before uninstalling if you want them gone.");
+    println!("{}", crate::i18n::translate("Orchard is uninstalled. Your macOS instances and settings were kept; remove them with `wsm --unregister <name>` before uninstalling if you want them gone."));
     Ok(())
 }
 
@@ -140,12 +140,10 @@ fn powershell_user_path(script: &str, dir: &Path) -> Result<String> {
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("WSM_SELF_DIR", dir)
         .output()
-        .context("cannot run powershell.exe to update the user PATH")?;
+        .context(crate::i18n::translate("cannot run powershell.exe to update the user PATH"))?;
     if !out.status.success() {
         anyhow::bail!(
-            "updating the user PATH failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+            "{}", tr!("updating the user PATH failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -162,9 +160,9 @@ else { [Environment]::SetEnvironmentVariable('Path', (($e + $d) -join ';'), 'Use
         dir,
     )?;
     if r == "added" {
-        println!("  added {} to your user PATH (open a new terminal to use `wsm`)", dir.display());
+        println!("{}", tr!("  added {} to your user PATH (open a new terminal to use `wsm`)", dir.display()));
     } else {
-        println!("  {} is already on your user PATH", dir.display());
+        println!("{}", tr!("  {} is already on your user PATH", dir.display()));
     }
     Ok(())
 }
@@ -180,7 +178,7 @@ if ($k.Count -ne $e.Count) { [Environment]::SetEnvironmentVariable('Path', ($k -
         dir,
     )?;
     if r == "removed" {
-        println!("  removed {} from your user PATH", dir.display());
+        println!("{}", tr!("  removed {} from your user PATH", dir.display()));
     }
     Ok(())
 }
@@ -191,13 +189,10 @@ fn add_to_user_path(dir: &Path) -> Result<()> {
         .map(|p| std::env::split_paths(&p).any(|e| same_dir(&e, dir)))
         .unwrap_or(false);
     if on_path {
-        println!("  {} is already on your PATH", dir.display());
+        println!("{}", tr!("  {} is already on your PATH", dir.display()));
     } else {
         println!(
-            "  {} is not on your PATH. Add this line to ~/.bashrc or ~/.zshrc:\n    export PATH=\"{}:$PATH\"",
-            dir.display(),
-            dir.display()
-        );
+            "{}", tr!("  {} is not on your PATH. Add this line to ~/.bashrc or ~/.zshrc:\n    export PATH=\"{}:$PATH\"", dir.display(), dir.display()));
     }
     Ok(())
 }
@@ -222,14 +217,14 @@ fn find_qemu_windows() -> Option<PathBuf> {
 
 fn ensure_qemu_windows(no_qemu: bool) {
     if let Some(q) = find_qemu_windows() {
-        println!("  using QEMU at {}", q.display());
+        println!("{}", tr!("  using QEMU at {}", q.display()));
         return;
     }
     if no_qemu {
-        println!("  QEMU is not installed. Install it before starting macOS: winget install SoftwareFreedomConservancy.QEMU");
+        println!("{}", crate::i18n::translate("  QEMU is not installed. Install it before starting macOS: winget install SoftwareFreedomConservancy.QEMU"));
         return;
     }
-    println!("  installing QEMU for Windows with winget (Windows may ask for permission)...");
+    println!("{}", crate::i18n::translate("  installing QEMU for Windows with winget (Windows may ask for permission)..."));
     let status = Command::new("winget.exe")
         .args([
             "install",
@@ -242,13 +237,11 @@ fn ensure_qemu_windows(no_qemu: bool) {
         ])
         .status();
     match (status, find_qemu_windows()) {
-        (_, Some(q)) => println!("  installed QEMU at {}", q.display()),
+        (_, Some(q)) => println!("{}", tr!("  installed QEMU at {}", q.display())),
         (Err(_), None) => println!(
-            "  winget is not available. Install QEMU for Windows from https://qemu.weilnetz.de/w64/ and run `wsm doctor`."
-        ),
+            "{}", crate::i18n::translate("  winget is not available. Install QEMU for Windows from https://qemu.weilnetz.de/w64/ and run `wsm doctor`.")),
         (Ok(_), None) => println!(
-            "  QEMU did not install. Install it from https://qemu.weilnetz.de/w64/ and run `wsm doctor`."
-        ),
+            "{}", crate::i18n::translate("  QEMU did not install. Install it from https://qemu.weilnetz.de/w64/ and run `wsm doctor`.")),
     }
 }
 
@@ -270,9 +263,9 @@ fn check_windows_runtime() {
         .is_ok_and(|s| s.success());
     if !wsl_ok {
         println!();
-        println!("macOS needs one of these to run on Windows:");
-        println!("  - WSL2 with QEMU (free):  wsl --install, then in WSL: sudo apt install qemu-system-x86");
-        println!("  - the reims-vgpu runtime (GPU acceleration); see the guide below");
+        println!("{}", crate::i18n::translate("macOS needs one of these to run on Windows:"));
+        println!("{}", crate::i18n::translate("  - WSL2 with QEMU (free):  wsl --install, then in WSL: sudo apt install qemu-system-x86"));
+        println!("{}", crate::i18n::translate("  - the reims-vgpu runtime (GPU acceleration); see the guide below"));
     }
 }
 
@@ -298,7 +291,7 @@ fn check_linux_packages() {
     } else {
         "install QEMU (qemu-system-x86_64) and OVMF from your distribution"
     };
-    println!("  Orchard needs QEMU and OVMF UEFI firmware from your distribution: {cmd}");
+    println!("{}", tr!("  Orchard needs QEMU and OVMF UEFI firmware from your distribution: {}", cmd));
 }
 
 // ---------------------------------------------------------------- double-click from Explorer
@@ -320,22 +313,22 @@ pub fn launched_from_explorer() -> bool {
 /// What double-clicking `wsm.exe` does: install it (or say it is installed), then wait for
 /// Enter so the window does not vanish before it can be read.
 pub fn double_click_install() -> Result<()> {
-    println!("Orchard - macOS Subsystem for Windows and Linux\n");
+    println!("{}", crate::i18n::translate("Orchard - macOS Subsystem for Windows and Linux\n"));
     let installed_here = default_install_dir()
         .ok()
         .zip(std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)))
         .is_some_and(|(dir, here)| same_dir(&dir, &here));
     let result = if installed_here {
-        println!("Orchard is installed. Open a terminal (PowerShell or Windows Terminal) and run `wsm`.");
-        println!("Guide: {DOCS_INSTALL}");
+        println!("{}", crate::i18n::translate("Orchard is installed. Open a terminal (PowerShell or Windows Terminal) and run `wsm`."));
+        println!("{}", tr!("Guide: {}", DOCS_INSTALL));
         Ok(())
     } else {
         install(None, false)
     };
     if let Err(e) = &result {
-        println!("\nInstall failed: {e:#}");
+        println!("{}", tr!("\nInstall failed: {}", format_args!("{:#}", e)));
     }
-    println!("\nPress Enter to close this window.");
+    println!("{}", crate::i18n::translate("\nPress Enter to close this window."));
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
     result

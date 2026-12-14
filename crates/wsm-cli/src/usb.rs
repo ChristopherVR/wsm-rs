@@ -54,15 +54,15 @@ pub async fn print_live_usb(config: &WsmConfig) -> bool {
     match ask_running_daemon(config, &DaemonRequest::UsbList).await {
         Some(DaemonResponse::Usb { devices, notes }) => {
             if devices.is_empty() {
-                println!("  [USB devices QEMU can see]: none (macOS not running, or QEMU sees no USB devices)");
+                println!("{}", crate::i18n::translate("  [USB devices QEMU can see]: none (macOS not running, or QEMU sees no USB devices)"));
             } else {
-                println!("  [USB devices QEMU can see]");
+                println!("{}", crate::i18n::translate("  [USB devices QEMU can see]"));
                 for d in &devices {
                     println!("{}", format_usb_device(d));
                 }
             }
             for n in notes {
-                println!("  Note: {n}");
+                println!("{}", tr!("  Note: {}", n));
             }
             true
         }
@@ -95,14 +95,11 @@ pub fn is_not_running(message: &str) -> bool {
 /// `wsm doctor` section for USB passthrough.
 pub fn print_usb_doctor(config: &WsmConfig, caps: &HostCapabilities) {
     println!(
-        "  iPhone/iPad USB:    auto-attach {}{}",
-        if config.devices.auto_attach_ios { "ON" } else { "OFF" },
-        if config.devices.keep_on_host.is_empty() {
+        "{}", tr!("  iPhone/iPad USB:    auto-attach {}{}", if config.devices.auto_attach_ios { "ON" } else { "OFF" }, if config.devices.keep_on_host.is_empty() {
             String::new()
         } else {
             format!(" (kept on host: {})", config.devices.keep_on_host.join(", "))
-        }
-    );
+        }));
     match caps.os {
         HostOs::Windows => print_windows_usb(caps),
         HostOs::Linux => print_linux_usb(),
@@ -121,18 +118,15 @@ fn print_windows_usb(caps: &HostCapabilities) {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
         match usbipd {
             Some(v) => println!(
-                "  usbipd-win:         READY ({v}). Share a device once as administrator: `usbipd bind --busid <BUSID>` (`usbipd list` shows it); wsmd then forwards it with --auto-attach"
-            ),
+                "{}", tr!("  usbipd-win:         READY ({}). Share a device once as administrator: `usbipd bind --busid <BUSID>` (`usbipd list` shows it); wsmd then forwards it with --auto-attach", v)),
             None => println!(
-                "  usbipd-win:         MISSING. QEMU runs inside WSL2, so USB devices reach it through usbipd-win: `winget install dorssel.usbipd-win`"
-            ),
+                "{}", crate::i18n::translate("  usbipd-win:         MISSING. QEMU runs inside WSL2, so USB devices reach it through usbipd-win: `winget install dorssel.usbipd-win`")),
         }
     } else if usbdk_installed() {
-        println!("  UsbDk driver:       READY (QEMU for Windows can open USB devices)");
+        println!("{}", crate::i18n::translate("  UsbDk driver:       READY (QEMU for Windows can open USB devices)"));
     } else {
         println!(
-            "  UsbDk driver:       MISSING. QEMU for Windows needs UsbDk for USB passthrough (iPhone, iPad): install the x64 MSI from https://github.com/daynix/UsbDk/releases and reboot"
-        );
+            "{}", crate::i18n::translate("  UsbDk driver:       MISSING. QEMU for Windows needs UsbDk for USB passthrough (iPhone, iPad): install the x64 MSI from https://github.com/daynix/UsbDk/releases and reboot"));
     }
     let amds_running = std::process::Command::new("sc")
         .args(["query", "Apple Mobile Device Service"])
@@ -141,8 +135,7 @@ fn print_windows_usb(caps: &HostCapabilities) {
         .unwrap_or(false);
     if amds_running {
         println!(
-            "  Apple Mobile Device Service: RUNNING. Close Apple Devices / iTunes before giving an iPhone to macOS; if QEMU still cannot take it, stop the service as administrator (`sc stop \"Apple Mobile Device Service\"`)"
-        );
+            "{}", crate::i18n::translate("  Apple Mobile Device Service: RUNNING. Close Apple Devices / iTunes before giving an iPhone to macOS; if QEMU still cannot take it, stop the service as administrator (`sc stop \"Apple Mobile Device Service\"`)"));
     }
 }
 
@@ -155,23 +148,19 @@ fn print_linux_usb() {
     .iter()
     .any(|p| std::path::Path::new(p).is_file());
     if rule_installed {
-        println!("  USB udev rule:      READY (99-orchard-usb.rules)");
+        println!("{}", crate::i18n::translate("  USB udev rule:      READY (99-orchard-usb.rules)"));
     } else {
         println!(
-            "  USB udev rule:      MISSING. Let QEMU open iPhones and iPads: `wsm devices udev-rule | sudo tee /etc/udev/rules.d/99-orchard-usb.rules && sudo udevadm control --reload && sudo udevadm trigger`"
-        );
+            "{}", crate::i18n::translate("  USB udev rule:      MISSING. Let QEMU open iPhones and iPads: `wsm devices udev-rule | sudo tee /etc/udev/rules.d/99-orchard-usb.rules && sudo udevadm control --reload && sudo udevadm trigger`"));
     }
     if process_running("usbmuxd") {
         println!(
-            "  usbmuxd:            RUNNING. It holds iPhones on the host so QEMU cannot claim them: `sudo systemctl stop usbmuxd && sudo systemctl mask --runtime usbmuxd` while macOS uses the phone (`sudo systemctl unmask --runtime usbmuxd` to undo)"
-        );
+            "{}", crate::i18n::translate("  usbmuxd:            RUNNING. It holds iPhones on the host so QEMU cannot claim them: `sudo systemctl stop usbmuxd && sudo systemctl mask --runtime usbmuxd` while macOS uses the phone (`sudo systemctl unmask --runtime usbmuxd` to undo)"));
     }
     for (id, node) in linux_apple_devices() {
         let ok = std::fs::OpenOptions::new().read(true).write(true).open(&node).is_ok();
         println!(
-            "  Apple USB device:   {id} at {node} [{}]",
-            if ok { "accessible" } else { "NO ACCESS: install the udev rule above and replug" }
-        );
+            "{}", tr!("  Apple USB device:   {} at {} [{}]", id, node, if ok { "accessible" } else { "NO ACCESS: install the udev rule above and replug" }));
     }
 }
 

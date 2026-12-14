@@ -66,6 +66,26 @@ pub fn run_seamless_app_viewer(
 }
 
 #[cfg(any(windows, test))]
+use crate::rfb::Rect as CropRect;
+
+#[cfg(any(windows, test))]
+fn affects_view(crop: Option<CropRect>, damage: CropRect) -> bool {
+    !damage.is_empty() && crop.is_none_or(|c| c.intersect(&damage).is_some())
+}
+
+#[cfg(any(windows, test))]
+const CAPTION_HEIGHT: usize = 56;
+#[cfg(any(windows, test))]
+const CAPTION_RADIUS_Y: i32 = 5;
+
+// hit_caption examines the upper band and compares each sampled pixel with its
+// neighbour one row down. The rest of a large window is never hit-tested by colour.
+#[cfg(any(windows, test))]
+fn caption_snapshot_rows(height: usize) -> usize {
+    height.min(CAPTION_HEIGHT + CAPTION_RADIUS_Y as usize + 1)
+}
+
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PopupWin {
     id: u32,
@@ -249,7 +269,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         found
                     }
                     Err(e) => {
-                        bail!("Failed to launch '{app_name}': {e}");
+                        bail!("{}", tr!("Failed to launch '{}': {}", app_name, e));
                     }
                 }
             }
@@ -286,7 +306,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     stream.read_exact(&mut sec_count)?;
     if sec_count[0] == 0 {
         let reason = read_rfb_reason(&mut stream);
-        bail!("VNC server rejected connection: {reason}");
+        bail!("{}", tr!("VNC server rejected connection: {}", reason));
     }
     let mut sec_types = vec![0u8; sec_count[0] as usize];
     stream.read_exact(&mut sec_types)?;
@@ -296,7 +316,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     stream.read_exact(&mut sec_result)?;
     if u32::from_be_bytes(sec_result) != 0 {
         let reason = read_rfb_reason(&mut stream);
-        bail!("VNC security handshake failed: {reason}");
+        bail!("{}", tr!("VNC security handshake failed: {}", reason));
     }
 
     // ClientInit (shared = 1)
@@ -325,14 +345,6 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     set_enc.extend_from_slice(&(-223i32).to_be_bytes());
     stream.write_all(&set_enc)?;
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct CropRect {
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-    }
-
     #[derive(Clone, Copy)]
     struct CoverRect {
         x0: u32,
@@ -346,7 +358,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         height: u32,
         pixels: Vec<u8>,
         crop: Option<CropRect>,
-        // Latest cropped pixels (BGRA) for pixel-classifier hit_caption + traffic light detection
+        // Only the title bar rows needed by hit_caption.
         last_crop_w: u32,
         last_crop_h: u32,
         last_crop_px: Vec<u8>,
@@ -594,7 +606,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 return HTMAXBUTTON as i32;
             }
 
-            if ry >= 56 || rx >= cw - 8 {
+            if ry >= CAPTION_HEIGHT as i32 || rx >= cw - 8 {
                 return 0;
             }
             // Empty top bezel and non-button space around the traffic lights (x < 76)
@@ -622,7 +634,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             };
 
             let mut smooth = true;
-            'outer: for dy in -5..=5 {
+            'outer: for dy in -CAPTION_RADIUS_Y..=CAPTION_RADIUS_Y {
                 let yy = py + dy;
                 if yy < 0 || yy + 1 >= fh {
                     continue;
@@ -646,7 +658,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             let center = px_at(px, py);
             let mut plain = 0i32;
             let mut total = 0i32;
-            for dy in -5..=5 {
+            for dy in -CAPTION_RADIUS_Y..=CAPTION_RADIUS_Y {
                 let yy = py + dy;
                 if yy < 0 || yy >= fh {
                     continue;
@@ -784,7 +796,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         };
         let _ = writer_stream.write_all(&build_fb_update_req(false, 0, 0, fw, fh));
 
-        let mut last_frame_req = Instant::now() - Duration::from_millis(50);
+        // Wake on either queue without consuming a frame request ahead of input.
+        // The timeout only checks for shutdown when both queues stay empty.
+        let mut ready = crossbeam_channel::Select::new_biased();
+        ready.recv(&input_rx);
+        ready.recv(&frame_rx);
         loop {
             if fb_writer.lock().unwrap_or_else(|e| e.into_inner()).closed {
                 break;
@@ -844,8 +860,6 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             if let Some(inc) = req_inc {
                 // Send incremental VNC requests immediately with zero artificial sleep
                 // so 60 Hz QEMU updates + 2 ms GPU-interrupt kicks stream at full frame rate.
-                let _ = last_frame_req;
-                last_frame_req = Instant::now();
                 let (fw, fh) = {
                     let g = fb_writer.lock().unwrap_or_else(|e| e.into_inner());
                     (g.width as u16, g.height as u16)
@@ -859,7 +873,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             }
 
             if !did_work {
-                std::thread::sleep(Duration::from_millis(1));
+                let _ = ready.ready_timeout(Duration::from_millis(100));
             }
         }
     });
@@ -931,7 +945,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 g.pixels[off..off + w_px * 4]
                                     .copy_from_slice(&tmp[row * w_px * 4..(row + 1) * w_px * 4]);
                             }
-                            g.dirty = true;
+                            if affects_view(g.crop, CropRect::new(rx, ry, w_px as u32, h_px as u32)) {
+                                g.dirty = true;
+                            }
                         } else if enc == 0 || enc == 6 {
                             let byte_len = (rw as usize) * (rh_px as usize) * 4;
                             // A rect larger than the whole framebuffer is a protocol violation:
@@ -1024,7 +1040,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                         .copy_from_slice(&rect_buf[src_off..src_off + len]);
                                 }
                             }
-                            g.dirty = true;
+                            // Keep the entire guest framebuffer current for popups and future
+                            // crops. A clock tick or a change in another app need not re-blit ours.
+                            if affects_view(g.crop, CropRect::new(rx, ry, rw, rh_px)) {
+                                g.dirty = true;
+                            }
                         }
                     }
 
@@ -1771,13 +1791,15 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 }
 
                 // Snapshot for WM_NCHITTEST pixel classifier
+                let rows = caption_snapshot_rows(ch);
+                let caption_bytes = rows * row_bytes;
                 g.last_crop_w = cw as u32;
-                g.last_crop_h = ch as u32;
-                g.last_crop_px.resize(need, 0);
-                g.last_crop_px.copy_from_slice(scratch);
+                g.last_crop_h = rows as u32;
+                g.last_crop_px.resize(caption_bytes, 0);
+                g.last_crop_px.copy_from_slice(&scratch[..caption_bytes]);
 
                 // Detect yellow (minimize) and green (zoom) traffic-light centroids in top-left 110x56
-                let scan_h = ch.min(56);
+                let scan_h = ch.min(CAPTION_HEIGHT);
                 let scan_w = cw.min(110);
                 let (mut yx, mut yy, mut yn) = (0i64, 0i64, 0i64);
                 let (mut gx, mut gy, mut gn) = (0i64, 0i64, 0i64);
@@ -5222,6 +5244,58 @@ mod tests {
         syschar_should_type,
     };
     use crate::agent_client::GuestWindowInfo;
+
+    #[test]
+    fn damage_redraws_only_the_destination_view() {
+        use super::{CropRect, affects_view};
+        let crop = Some(CropRect::new(100, 50, 800, 600));
+        let menu = CropRect::new(100, 0, 800, 50);
+        assert!(!affects_view(crop, menu));
+        assert!(affects_view(None, menu));
+        assert!(!affects_view(crop, CropRect::new(900, 50, 40, 80)));
+        assert!(!affects_view(crop, CropRect::new(100, 650, 40, 80)));
+        assert!(!affects_view(crop, CropRect::new(120, 80, 0, 1)));
+        assert!(affects_view(crop, CropRect::new(99, 49, 2, 2)));
+        assert!(affects_view(crop, CropRect::new(899, 649, 2, 2)));
+        assert!(affects_view(crop, CropRect::new(0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn caption_snapshot_keeps_every_row_sampled_at_the_lower_edge() {
+        use super::{CAPTION_HEIGHT, CAPTION_RADIUS_Y, caption_snapshot_rows};
+        for height in [1, 55, 56, 60, 61, 62, 1080, 2160] {
+            let rows = caption_snapshot_rows(height);
+            assert!(rows <= height);
+            for y in 0..height.min(CAPTION_HEIGHT) {
+                let last = y + CAPTION_RADIUS_Y as usize + 1;
+                assert!(last.min(height - 1) < rows);
+            }
+        }
+        assert_eq!(caption_snapshot_rows(2160), 62);
+    }
+
+    /// Run with `cargo test -p wsm-cli --release bench_caption_copy -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "synthetic copy benchmark, excludes RFB decoding and GPU presentation"]
+    fn bench_caption_copy() {
+        use super::caption_snapshot_rows;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let (width, height, frames) = (1920, 1080, 120);
+        let source = vec![0x7fu8; width * height * 4];
+        for rows in [height, caption_snapshot_rows(height)] {
+            let bytes = rows * width * 4;
+            let mut snapshot = vec![0u8; bytes];
+            snapshot.copy_from_slice(&source[..bytes]);
+            let start = Instant::now();
+            for _ in 0..frames {
+                snapshot.copy_from_slice(black_box(&source[..bytes]));
+                black_box(&snapshot);
+            }
+            println!("{frames} snapshots of {width}x{rows}, {} bytes in {:?}", frames * bytes, start.elapsed());
+        }
+    }
 
     #[test]
     fn popup_clips_all_four_edges_and_skips_invisible_windows() {

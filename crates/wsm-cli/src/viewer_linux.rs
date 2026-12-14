@@ -367,7 +367,7 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
                         }
                     }
                 }
-                Err(e) => bail!("Failed to launch '{app_name}': {e}"),
+                Err(e) => bail!("{}", tr!("Failed to launch '{}': {}", app_name, e)),
             }
         }
     }
@@ -2257,7 +2257,7 @@ fn spawn_clipboard_sync(shared: Arc<Shared>, agent: AgentClient, state: Arc<Mute
         let mut cb = match arboard::Clipboard::new() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("wsm: host clipboard unavailable, clipboard sync disabled ({e})");
+                eprintln!("{}", tr!("wsm: host clipboard unavailable, clipboard sync disabled ({})", e));
                 return;
             }
         };

@@ -69,6 +69,21 @@ wsm compact
 
 `remove-26` must run from a booted macOS 27. It shows what it would delete and asks you to type `yes` (or pass `--yes`). It deletes macOS 26's System and Data volumes by volume group, never by name or number, and keeps macOS 26's Recovery folder under macOS 27's group.
 
+## Measure startup and control app restoration
+
+Run `wsm macos27 startup` with the system image selected. The command starts a stopped instance or resumes a paused instance. It reports the initial VM state and the elapsed time from the readiness request to the first successful orchard-agent response. It leaves the guest running. This measurement excludes the time to open a window and render its contents.
+
+For a cold-start comparison, first save your work and run `wsm stop`. After the instance stops, run `wsm macos27 startup`. Repeat on the same host with the same VM settings. Compare only results marked `cold start`. For a separate resume measurement, use `wsm pause` followed by `wsm macos27 startup`.
+
+Restoring a previous session can make macOS translate and launch apps you do not intend to use. Newly converted instances disable automatic app restoration when neither loginwindow restore preference has been set. Existing installations retain their settings. To change this for the signed-in user, run one of these commands.
+
+```text
+wsm macos27 startup --reopen-apps off
+wsm macos27 startup --reopen-apps on
+```
+
+Changes take effect at the **next sign-in**. These commands leave login items and open windows alone. Running `startup` without `--reopen-apps` does not write preferences.
+
 ## Costs
 
 - **Time.** Several hours of sustained CPU and disk work. The 40 to 60 minute macOS 26 setup estimate does not apply.

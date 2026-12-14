@@ -7,11 +7,11 @@ nav_order: 15
 
 Orchard keeps all of its settings in one TOML file, `wsm.toml`. It plays the role of both of WSL's files: the global `.wslconfig` (VM resources, networking) and the per-distribution `wsl.conf` (automount, interop). Each [instance](instances.md) has its own `wsm.toml`.
 
-## Language for setup progress and startup
+## CLI language
 
-Set `WSM_LANG` to override the language of setup stage names, setup status labels and startup progress. For example, use `$env:WSM_LANG = "de"` in PowerShell or `WSM_LANG=ja wsm status` in a Linux shell. Supported values include `en`, `zh-CN`, `hr`, `de`, `es`, `fr`, `it`, `pt-BR`, `pl`, `ru`, `ja` and `ko`.
+Set `WSM_LANG` to choose the language for command help, prompts, progress, status and CLI errors. Use `$env:WSM_LANG = "de"` in PowerShell or `WSM_LANG=ja wsm macos27 --help` in a Linux shell. Supported values include `en`, `zh-CN`, `hr`, `de`, `es`, `fr`, `it`, `pt-BR`, `pl`, `ru`, `ja` and `ko`.
 
-Orchard checks `WSM_LANG`, `LC_ALL`, `LC_MESSAGES` and `LANG` in order, then the Windows user locale on Windows. Unrecognized languages fall back to English. Command names, JSON fields and saved state stay the same. Help, detailed progress and diagnostics are still in English.
+Orchard checks `WSM_LANG`, `LC_ALL`, `LC_MESSAGES` and `LANG` in order, then the Windows user locale on Windows. Unrecognized languages fall back to English. Commands, flags, confirmation words such as `yes`, JSON fields and saved state stay the same. Guest output, license text and some low-level diagnostics keep their original language.
 
 ## Where `wsm.toml` lives
 

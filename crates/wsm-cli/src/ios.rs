@@ -34,9 +34,7 @@ fn agent(config: &wsm_core::WsmConfig) -> Result<AgentClient> {
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);
     if !agent.ping() {
         bail!(
-            "orchard-agent is not reachable at {}. Run `wsm start` first.",
-            config.daemon.guest_agent_addr
-        );
+            "{}", tr!("orchard-agent is not reachable at {}. Run `wsm start` first.", config.daemon.guest_agent_addr));
     }
     Ok(agent)
 }
@@ -45,16 +43,14 @@ fn agent(config: &wsm_core::WsmConfig) -> Result<AgentClient> {
 fn run(agent: &AgentClient, script: &str, timeout: Duration) -> Result<String> {
     let r = agent.exec_shell(&format!("{PREFLIGHT}; {script}"), timeout)?;
     if r.timed_out {
-        bail!("the simulator command timed out after {}s", timeout.as_secs());
+        bail!("{}", tr!("the simulator command timed out after {}s", timeout.as_secs()));
     }
     match r.exit_code {
         0 => Ok(r.stdout),
-        NO_XCODE => bail!("{NEEDS_XCODE}"),
-        NO_RUNTIME => bail!("{NEEDS_RUNTIME}"),
+        NO_XCODE => bail!("{}", crate::i18n::translate(NEEDS_XCODE)),
+        NO_RUNTIME => bail!("{}", crate::i18n::translate(NEEDS_RUNTIME)),
         code => bail!(
-            "simctl failed (exit {code}): {}",
-            if r.stderr.trim().is_empty() { r.stdout.trim() } else { r.stderr.trim() }
-        ),
+            "{}", tr!("simctl failed (exit {}): {}", code, if r.stderr.trim().is_empty() { r.stdout.trim() } else { r.stderr.trim() })),
     }
 }
 
@@ -64,19 +60,19 @@ pub fn setup(config: &wsm_core::WsmConfig) -> Result<()> {
     let r = agent.exec_shell(PREFLIGHT, Duration::from_secs(60))?;
     match r.exit_code {
         0 => {
-            println!("Xcode and an iOS Simulator runtime are installed.");
+            println!("{}", tr!("Xcode and an iOS Simulator runtime are installed."));
             list(config)
         }
-        NO_XCODE => bail!("{NEEDS_XCODE}"),
+        NO_XCODE => bail!("{}", crate::i18n::translate(NEEDS_XCODE)),
         _ => {
-            println!("Downloading the iOS Simulator runtime with xcodebuild (about 8 GB; this takes a while)...");
+            println!("{}", tr!("Downloading the iOS Simulator runtime with xcodebuild (about 8 GB; this takes a while)..."));
             let r = agent.exec_shell(
                 "xcodebuild -downloadPlatform iOS 2>&1 | tail -5",
                 Duration::from_secs(3 * 3600),
             )?;
             print!("{}", r.stdout);
             if r.timed_out || r.exit_code != 0 {
-                bail!("downloading the iOS runtime did not finish (exit {})", r.exit_code);
+                bail!("{}", tr!("downloading the iOS runtime did not finish (exit {})", r.exit_code));
             }
             list(config)
         }
@@ -103,7 +99,7 @@ fn yes() -> bool {
 
 /// (iOS version, device) for every available iOS device, newest runtime first.
 fn ios_devices(json: &str) -> Result<Vec<((u32, u32), Device)>> {
-    let list: DeviceList = serde_json::from_str(json).context("unexpected `simctl list` output")?;
+    let list: DeviceList = serde_json::from_str(json).context(tr!("unexpected `simctl list` output"))?;
     let mut out = Vec::new();
     for (runtime, devices) in list.devices {
         // e.g. com.apple.CoreSimulator.SimRuntime.iOS-26-0
@@ -143,10 +139,10 @@ pub fn list(config: &wsm_core::WsmConfig) -> Result<()> {
     let json = run(&agent, "xcrun simctl list devices available -j", Duration::from_secs(60))?;
     let devices = ios_devices(&json)?;
     if devices.is_empty() {
-        bail!("{NEEDS_RUNTIME}");
+        bail!("{}", crate::i18n::translate(NEEDS_RUNTIME));
     }
     for ((major, minor), d) in &devices {
-        println!("iOS {major}.{minor:<3} {:<34} {}  {}", d.name, d.udid, d.state);
+        println!("{}", tr!("iOS {}.{} {} {}  {}", major, format_args!("{:<3}", minor), format_args!("{:<34}", d.name), d.udid, d.state));
     }
     Ok(())
 }
@@ -159,10 +155,10 @@ pub fn boot(config: &wsm_core::WsmConfig, wanted: Option<&str>) -> Result<Device
     let devices = ios_devices(&json)?;
     let device = choose_device(&devices, wanted).with_context(|| match wanted {
         Some(w) => format!("no simulator device matches '{w}' (see `wsm ios list`)"),
-        None => NEEDS_RUNTIME.to_string(),
+        None => crate::i18n::translate(NEEDS_RUNTIME).to_string(),
     })?;
     if device.state != "Booted" {
-        println!("Booting {} ({})...", device.name, device.udid);
+        println!("{}", tr!("Booting {} ({})...", device.name, device.udid));
         // `bootstatus -b` boots the device if needed and waits until it has finished booting.
         run(
             &agent,
@@ -179,7 +175,7 @@ pub fn boot(config: &wsm_core::WsmConfig, wanted: Option<&str>) -> Result<Device
 pub fn open_url(config: &wsm_core::WsmConfig, url: &str) -> Result<()> {
     let agent = agent(config)?;
     run(&agent, &format!("xcrun simctl openurl booted {}", sh_quote(url)), Duration::from_secs(60))?;
-    println!("Opened {url} in the iOS Simulator.");
+    println!("{}", tr!("Opened {} in the iOS Simulator.", url));
     Ok(())
 }
 
@@ -191,7 +187,7 @@ pub fn install(config: &wsm_core::WsmConfig, guest_path: &str) -> Result<()> {
         &format!("xcrun simctl install booted {}", sh_quote(guest_path)),
         Duration::from_secs(600),
     )?;
-    println!("Installed {guest_path} on the booted simulator.");
+    println!("{}", tr!("Installed {} on the booted simulator.", guest_path));
     Ok(())
 }
 
@@ -216,9 +212,9 @@ pub fn screenshot(config: &wsm_core::WsmConfig, host_file: &Path) -> Result<()> 
          && base64 -i \"$f\"; rc=$?; rm -f \"$f\"; exit $rc",
         Duration::from_secs(120),
     )?;
-    let bytes = decode_base64(&b64).context("screenshot data was not valid base64")?;
+    let bytes = decode_base64(&b64).context(tr!("screenshot data was not valid base64"))?;
     std::fs::write(host_file, &bytes).with_context(|| format!("writing {}", host_file.display()))?;
-    println!("Saved {} ({} KB).", host_file.display(), bytes.len() / 1024);
+    println!("{}", tr!("Saved {} ({} KB).", host_file.display(), bytes.len() / 1024));
     Ok(())
 }
 
@@ -227,7 +223,7 @@ pub fn shutdown(config: &wsm_core::WsmConfig) -> Result<()> {
     let agent = agent(config)?;
     run(&agent, "xcrun simctl shutdown all", Duration::from_secs(120))?;
     let _ = agent.exec_shell("osascript -e 'quit app \"Simulator\"'", Duration::from_secs(20));
-    println!("All iOS simulators shut down.");
+    println!("{}", tr!("All iOS simulators shut down."));
     Ok(())
 }
 

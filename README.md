@@ -424,6 +424,7 @@ The first tool call boots or resumes macOS if needed, which can take a few minut
 | --- | --- |
 | `wsm doctor` | Diagnose WHPX/KVM, Vulkan, reims-vgpu Metal 3, and QEMU readiness |
 | `wsm macos27 status` | Check the [experimental macOS 27 build](docs/install/macos-27.md), selected boot image and running version |
+| `wsm macos27 startup [--reopen-apps on\|off]` | Measure time until the guest agent responds and optionally change app restoration at sign-in |
 | `wsm install-os [--macos tahoe\|sequoia\|...]` | First install: download macOS from Apple, create the disk, build OpenCore, boot the installer |
 | `wsm setup [--download] [--download-installer] [--rebuild-opencore]` | Write wsm.toml, download the recovery image or Apple's full installer only, or rebuild the OpenCore image |
 | `wsm wsl install \| status \| move-disk \| uninstall` | Windows: Orchard's own WSL distribution with a current QEMU and a fast Linux disk for macOS |
