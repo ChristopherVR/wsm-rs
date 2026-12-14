@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.9] - 2026-12-14
 
 **Upgrading:** to sign in to an Apple Account in an existing VM, shut macOS down and run `wsm setup --rebuild-opencore` once. The machine keeps its serial number, board serial, UUID and ROM.
 
