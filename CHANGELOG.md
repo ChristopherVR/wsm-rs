@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.11] - 2026-12-14
 
 ### Fixed
 - On Windows without reims-vgpu, wsmd chose Windows QEMU (WHPX) whenever a single `wsl -e test -e /dev/kvm` check failed (WSL starting or busy). That QEMU cannot boot macOS: the VM stayed on the Apple logo and orchard-agent never answered. The check is now tried three times, and a disk inside Orchard's WSL distribution is never started on WHPX; wsmd says what to do instead.
