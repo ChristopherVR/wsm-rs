@@ -704,8 +704,49 @@ pub fn cmd_autologin(
     Ok(())
 }
 
-/// List or trigger an official Apple macOS 26 Tahoe full installer upgrade inside the guest.
-pub fn cmd_upgrade_macos(config: &WsmConfig, version: Option<String>, fetch: bool) -> Result<()> {
+/// macOS major version Orchard upgrades to by default: 26 Tahoe, the newest release an Intel
+/// (x86_64) Mac runs.
+const UPGRADE_MAJOR: u32 = 26;
+
+/// The newest version of `major` in `softwareupdate --list-full-installers` output, whose
+/// lines read `* Title: macOS Tahoe, Version: 26.2, Size: 17021340KiB, Build: 25C56, ...`.
+fn newest_full_installer(list: &str, major: u32) -> Option<String> {
+    list.lines()
+        .filter_map(|l| l.split("Version: ").nth(1)?.split(',').next())
+        .map(str::trim)
+        .filter_map(|v| {
+            let parts: Vec<u32> = v.split('.').map(str::parse).collect::<Result<_, _>>().ok()?;
+            (parts.first() == Some(&major)).then(|| (parts, v.to_string()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, v)| v)
+}
+
+/// The name Apple gives the installer app of a major version (`Install macOS <name>.app`).
+fn installer_app_name(major: u32) -> Option<&'static str> {
+    Some(match major {
+        26 => "Tahoe",
+        15 => "Sequoia",
+        14 => "Sonoma",
+        13 => "Ventura",
+        12 => "Monterey",
+        _ => return None,
+    })
+}
+
+fn major_of(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse().ok()
+}
+
+/// `wsm upgrade-macos`: download Apple's full installer for the newest macOS 26 (or `--version`)
+/// inside macOS and start the in-place upgrade. `--list` only lists, `--fetch` only downloads.
+pub fn cmd_upgrade_macos(
+    config: &WsmConfig,
+    version: Option<String>,
+    fetch_only: bool,
+    list_only: bool,
+    accept_license: bool,
+) -> Result<()> {
     if let Some(v) = version.as_deref()
         && wsm_integration::apple_recovery::is_apple_silicon_only(v)
     {
@@ -713,45 +754,116 @@ pub fn cmd_upgrade_macos(config: &WsmConfig, version: Option<String>, fetch: boo
     }
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);
     if !agent.ping() {
-        bail!("orchard-agent is not reachable at {}.", config.daemon.guest_agent_addr);
+        bail!(
+            "orchard-agent is not reachable at {}. Start and sign in to macOS first.",
+            config.daemon.guest_agent_addr
+        );
     }
 
-    if !fetch {
-        println!("Querying Apple Software Update for available full macOS installers...");
-        let (code, stdout, stderr) = exec_agent_long(
-            &agent,
-            "sw_vers; softwareupdate --list-full-installers 2>&1",
-            Duration::from_secs(60),
-        )?;
-        print!("{stdout}");
+    let (_, current, _) = exec_agent_long(&agent, "sw_vers -productVersion", Duration::from_secs(30))?;
+    let current = current.trim().to_string();
+    if version.is_none() && !list_only && major_of(&current).is_some_and(|m| m >= UPGRADE_MAJOR) {
+        println!("macOS {current} is already installed; nothing to upgrade.");
+        return Ok(());
+    }
+
+    println!("macOS {current} is installed. Asking Apple Software Update for full installers...");
+    let (code, listing, stderr) = exec_agent_long(
+        &agent,
+        "softwareupdate --list-full-installers 2>&1",
+        Duration::from_secs(120),
+    )?;
+    if list_only {
+        print!("{listing}");
         if !stderr.is_empty() {
             eprint!("{stderr}");
         }
         if code != 0 {
             bail!("softwareupdate exited with code {code}");
         }
-        println!();
-        println!("To download macOS 26 Tahoe (required for Xcode 26 / Apple Developer App), run:");
-        println!("  wsm upgrade-macos --version 26.7.3 --fetch");
+        return Ok(());
+    }
+    let target = match version {
+        Some(v) => v.trim().to_string(),
+        None => newest_full_installer(&listing, UPGRADE_MAJOR).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Apple Software Update offered no macOS {UPGRADE_MAJOR} installer to this Mac:\n{listing}"
+            )
+        })?,
+    };
+    let major = major_of(&target).ok_or_else(|| anyhow::anyhow!("'{target}' is not a macOS version"))?;
+    let app_name = installer_app_name(major)
+        .ok_or_else(|| anyhow::anyhow!("Orchard cannot upgrade to macOS {major}"))?;
+    let app = format!("/Applications/Install macOS {app_name}.app");
+
+    // The installer (about 17.5 GB) and the upgrade itself need room on the system volume.
+    let (_, free, _) = exec_agent_long(&agent, "df -g / | awk 'NR==2 {print $4}'", Duration::from_secs(30))?;
+    if let Ok(gb) = free.trim().parse::<u64>()
+        && gb < 40
+    {
+        bail!(
+            "macOS has {gb} GB free; the upgrade needs about 40 GB. Free some space in macOS and run \
+             `wsm upgrade-macos` again."
+        );
+    }
+
+    let (have_app, _, _) = exec_agent_long(&agent, &format!("test -x '{app}/Contents/Resources/startosinstall'"), Duration::from_secs(30))?;
+    if have_app == 0 && !fetch_only {
+        println!("{app} is already in macOS; using it.");
+    } else {
+        println!("Downloading macOS {target} from Apple into macOS (about 17.5 GB; this can take a while)...");
+        let cmd = format!(
+            "softwareupdate --fetch-full-installer --full-installer-version '{}' 2>&1",
+            target.replace('\'', "")
+        );
+        let (code, stdout, stderr) = exec_agent_long(&agent, &cmd, Duration::from_secs(3 * 3600))?;
+        print!("{stdout}");
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        if code != 0 {
+            bail!("downloading the macOS {target} installer failed (exit {code})");
+        }
+    }
+    if fetch_only {
+        println!("Downloaded to {app}. Run `wsm upgrade-macos` to install it.");
         return Ok(());
     }
 
-    let ver = version.unwrap_or_else(|| "26.7.3".to_string());
-    println!("Downloading macOS {ver} full installer from Apple (~17.5 GB)...");
-    let cmd = format!(
-        "softwareupdate --fetch-full-installer --full-installer-version '{}' 2>&1",
-        ver.replace('\'', "")
+    // startosinstall --agreetolicense accepts Apple's licence on the user's behalf.
+    let release = wsm_integration::apple_recovery::MacOsRelease::parse(&major.to_string())?;
+    crate::ensure_macos_license_accepted(&config.data_dir(), release.slug(), accept_license)?;
+
+    // sudo uses the password of the account `wsm install-os` created when it is on the host,
+    // else passwordless sudo (which install-os also sets up). It reaches sudo through the
+    // environment, never the script or a command line.
+    let password = std::fs::read_to_string(wsm_core::setup_state::account_file_path(&config.data_dir()))
+        .ok()
+        .and_then(|t| serde_json::from_str::<crate::provision::AccountFile>(&t).ok())
+        .map(|a| a.password);
+    let sudo = if password.is_some() {
+        "printf '%s\\n' \"$ORCHARD_SUDO_PW\" | sudo -S -p '' -b"
+    } else {
+        "sudo -n -b"
+    };
+    let script = format!(
+        "{sudo} '{app}/Contents/Resources/startosinstall' --agreetolicense --nointeraction --forcequitapps \
+         >/tmp/orchard-upgrade.log 2>&1 || exit $?; sleep 20; \
+         if pgrep -x startosinstall >/dev/null; then echo started; else cat /tmp/orchard-upgrade.log; exit 1; fi"
     );
-    let (code, stdout, stderr) = exec_agent_long(&agent, &cmd, Duration::from_secs(3600))?;
-    print!("{stdout}");
-    if !stderr.is_empty() {
-        eprint!("{stderr}");
-    }
+    let env: Vec<(&str, &str)> = password.as_deref().map(|p| vec![("ORCHARD_SUDO_PW", p)]).unwrap_or_default();
+    let (code, stdout, stderr) = exec_agent_long_env(&agent, &script, &env, Duration::from_secs(120))?;
     if code != 0 {
-        bail!("failed to fetch macOS {ver} installer (exit {code})");
+        bail!(
+            "the macOS installer did not start (exit {code}):\n{}{}",
+            stdout.trim(),
+            stderr.trim()
+        );
     }
     println!(
-        "Downloaded! Start the upgrade inside macOS with:\n  wsm exec \"echo orchard | sudo -S '/Applications/Install macOS Tahoe.app/Contents/Resources/startosinstall' --agreetolicense --nointeraction --passprompt\""
+        "The upgrade to macOS {target} has started. macOS prepares it, restarts on its own and installs;\n\
+         this usually takes 30 to 60 minutes. Leave the VM running. Check progress with `wsm view`, and\n\
+         afterwards `wsm exec sw_vers` should report {target}."
     );
     Ok(())
 }
@@ -1239,8 +1351,25 @@ fn daemon_vm_state(control_addr: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_kcpassword, is_xcode_target, redact_diagnostic_text, validate_resource_limits,
+        encode_kcpassword, installer_app_name, is_xcode_target, newest_full_installer,
+        redact_diagnostic_text, validate_resource_limits,
     };
+
+    #[test]
+    fn picks_the_newest_tahoe_installer() {
+        let list = "Finding available software\n\
+Software Update found the following full installers:\n\
+* Title: macOS Tahoe, Version: 26.1, Size: 16884392KiB, Build: 25B78, Deferred: NO\n\
+* Title: macOS Tahoe, Version: 26.10, Size: 17021340KiB, Build: 25K10, Deferred: NO\n\
+* Title: macOS Tahoe, Version: 26.2, Size: 17021340KiB, Build: 25C56, Deferred: NO\n\
+* Title: macOS Sequoia, Version: 15.8.3, Size: 15300000KiB, Build: 24H241, Deferred: NO\n";
+        assert_eq!(newest_full_installer(list, 26).as_deref(), Some("26.10"));
+        assert_eq!(newest_full_installer(list, 15).as_deref(), Some("15.8.3"));
+        assert_eq!(newest_full_installer(list, 14), None);
+        assert_eq!(newest_full_installer("No full installers found.", 26), None);
+        assert_eq!(installer_app_name(26), Some("Tahoe"));
+        assert_eq!(installer_app_name(27), None);
+    }
 
     #[test]
     fn recognizes_xcode_targets() {

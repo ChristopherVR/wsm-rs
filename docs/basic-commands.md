@@ -92,7 +92,7 @@ Opens the inline macOS zsh shell (the same as plain `wsm`). `--gui` opens the ma
 | `wsm agent install` | Uploads, compiles and restarts the `orchard-agent` that matches this `wsm`. |
 | `wsm update` | Same as `wsm agent install`. WSL form: `wsm --update`. |
 | `wsm agent status` | Shows the agent's version and what is keeping macOS busy. |
-| `wsm upgrade-macos [--version <VERSION>] [--fetch]` | Lists Apple's full macOS installers, or with `--fetch` downloads one (about 17.5 GB). macOS 27 and later are refused. |
+| `wsm upgrade-macos [--version <VERSION>] [--fetch] [--list]` | Upgrades macOS in place to the newest macOS 26 Tahoe (downloads Apple's full installer, about 17.5 GB, and starts it). `--list` only lists installers, `--fetch` only downloads. macOS 27 and later are refused. |
 | `wsm trim [--password <PW>] [--force]` | Turns off background macOS services (Spotlight indexing, Siri, tips, widgets and others) to lower idle CPU use. |
 
 `--macos` takes `tahoe` (default), `sequoia`, `sonoma`, `ventura` or `monterey`, or the numbers 26, 15, 14, 13, 12. See [macOS versions](install/macos-versions.md).

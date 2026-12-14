@@ -88,6 +88,17 @@ impl MacOsRelease {
         }
     }
 
+    /// The lowercase name `parse` accepts (`tahoe`, `sequoia`, ...).
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Tahoe => "tahoe",
+            Self::Sequoia => "sequoia",
+            Self::Sonoma => "sonoma",
+            Self::Ventura => "ventura",
+            Self::Monterey => "monterey",
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Tahoe => "macOS 26 Tahoe",
@@ -544,6 +555,22 @@ enum SignaturePolicy {
 /// `BaseSystem.chunklist`. Returns `Ok(true)` only if both exist, the chunklist carries a valid
 /// Apple signature, and every chunk of the image matches. Images left by older Orchard
 /// versions (no chunklist next to them) are reported as unverified (`Ok(false)`).
+/// File next to a cached `BaseSystem.dmg` naming the release it boots.
+const RECOVERY_RELEASE_FILE: &str = "release.txt";
+
+/// The release of the Recovery cached in `dir`, `None` when it was not recorded (a cache from
+/// before the record existed) or cannot be read.
+pub fn cached_recovery_release(dir: &std::path::Path) -> Option<MacOsRelease> {
+    let text = std::fs::read_to_string(dir.join(RECOVERY_RELEASE_FILE)).ok()?;
+    MacOsRelease::parse(&text).ok()
+}
+
+/// Record which release the Recovery in `dir` boots, after it was downloaded.
+pub fn record_recovery_release(dir: &std::path::Path, release: MacOsRelease) -> Result<()> {
+    std::fs::write(dir.join(RECOVERY_RELEASE_FILE), release.slug())?;
+    Ok(())
+}
+
 pub fn verify_cached_recovery(dir: &std::path::Path) -> Result<bool> {
     use std::io::Read;
     let dmg = dir.join("BaseSystem.dmg");
@@ -931,6 +958,19 @@ mod tests {
         for r in [MacOsRelease::Sequoia, MacOsRelease::Sonoma, MacOsRelease::Ventura, MacOsRelease::Monterey] {
             assert_eq!(r.recovery_os(), "default");
         }
+    }
+
+    #[test]
+    fn cached_recovery_remembers_its_release() {
+        let dir = std::env::temp_dir().join(format!("wsm-recovery-release-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(cached_recovery_release(&dir), None, "an old cache has no record");
+        for r in [MacOsRelease::Tahoe, MacOsRelease::Sequoia, MacOsRelease::Monterey] {
+            assert_eq!(MacOsRelease::parse(r.slug()).unwrap(), r);
+            record_recovery_release(&dir, r).unwrap();
+            assert_eq!(cached_recovery_release(&dir), Some(r));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

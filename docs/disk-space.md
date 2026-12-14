@@ -37,7 +37,7 @@ wsm --install --disk-gb 120
 | Default size | 80 GiB (`--disk-gb`), enough for macOS plus Xcode |
 | Minimum | 64 GiB; smaller values are raised to 64 |
 
-The size is the most the disk can hold, not what it uses on the host. The file starts small and grows as macOS writes data. Full Xcode alone needs tens of GiB, and `wsm upgrade-macos --fetch` downloads a full macOS installer of about 17.5 GB into macOS, so plan for growth.
+The size is the most the disk can hold, not what it uses on the host. The file starts small and grows as macOS writes data. Full Xcode alone needs tens of GiB, and `wsm upgrade-macos` downloads a full macOS installer of about 17.5 GB into macOS, so plan for growth.
 
 Orchard has no command to make an existing disk larger. If you expect to need more space, choose a larger `--disk-gb` when you create the instance. `wsm setup --disk-image <path>` points an instance at a different, existing disk instead.
 

@@ -363,14 +363,20 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         disable: bool,
     },
-    /// List available Apple macOS full installers or fetch macOS 26 Tahoe for Xcode 26 / Apple Developer App.
+    /// Upgrade macOS in the VM to the newest macOS 26 Tahoe (needed for current App Store apps and Xcode 26).
     UpgradeMacos {
-        /// Target macOS version to download (e.g. 26.7.3).
+        /// macOS version to install (default: the newest macOS 26 Apple offers).
         #[arg(long)]
         version: Option<String>,
-        /// Download the full installer from Apple (~17.5 GB) instead of only listing versions.
+        /// Only download Apple's full installer into macOS (about 17.5 GB); do not start the upgrade.
         #[arg(long, default_value_t = false)]
         fetch: bool,
+        /// Only list the full macOS installers Apple offers.
+        #[arg(long, default_value_t = false)]
+        list: bool,
+        /// Accept Apple's macOS software licence agreement without asking.
+        #[arg(long, default_value_t = false)]
+        accept_macos_license: bool,
     },
     /// Execute a command inside the macOS guest (also: `wsm <program> [args]`, `wsm -- ...`).
     Exec {
@@ -1486,8 +1492,8 @@ async fn run() -> Result<()> {
             parity::cmd_autologin(&config, &user, &pw, disable)
         }
         Commands::Macos27 { action } => macos27::run(config, &cfg_path, action).await,
-        Commands::UpgradeMacos { version, fetch } => {
-            parity::cmd_upgrade_macos(&config, version, fetch)
+        Commands::UpgradeMacos { version, fetch, list, accept_macos_license } => {
+            parity::cmd_upgrade_macos(&config, version, fetch, list, accept_macos_license)
         }
         Commands::Exec {
             user,
@@ -2034,6 +2040,30 @@ async fn cmd_install_os(
         );
         return Ok(());
     }
+    // An unfinished install of another release is not resumed as if it were the one asked for.
+    let requested = MacOsRelease::parse(macos_release)?;
+    let existing = match existing {
+        Some(s)
+            if !opts.manual
+                && s.mode == SetupMode::Automatic
+                && MacOsRelease::parse(&s.macos).ok() != Some(requested) =>
+        {
+            let previous = MacOsRelease::parse(&s.macos).map_or(s.macos.clone(), |r| r.display_name().to_string());
+            if s.installer_launched {
+                anyhow::bail!(
+                    "an unfinished install of {previous} is already on {}.\n\
+                     Finish it with `wsm install-os --macos {}`, or delete that disk and run \
+                     `wsm install-os` again to install {}.",
+                    config.vm.disk_image.display(),
+                    s.macos,
+                    requested.display_name()
+                );
+            }
+            println!("Starting over: the unfinished install was for {previous}, not {}.", requested.display_name());
+            None
+        }
+        other => other,
+    };
     let disk_gb = existing
         .as_ref()
         .filter(|s| s.disk_gb >= 64 && !opts.manual)
@@ -2049,7 +2079,7 @@ async fn cmd_install_os(
         ensure_macos_license_accepted(&data_dir, macos_release, opts.accept_macos_license)?;
     }
 
-    let release = MacOsRelease::parse(macos_release)?;
+    let release = requested;
     let recovery_dir = data_dir.join("runtime").join("recovery");
     let img_dir = data_dir.join("images");
     let disk_gb = disk_gb.max(64);
@@ -2069,6 +2099,13 @@ async fn cmd_install_os(
     // 1. Download Apple BaseSystem.dmg if not already present
     let dmg_path = recovery_dir.join("BaseSystem.dmg");
     let raw_img = recovery_dir.join("BaseSystem.img");
+    // A Recovery of another release (or an unrecorded one) would install that release when the
+    // full installer cannot be copied in, so only the requested release's Recovery is reused.
+    if dmg_path.is_file() && wsm_integration::apple_recovery::cached_recovery_release(&recovery_dir) != Some(release) {
+        println!("[1/4] The cached Recovery is not {}; downloading the right one.", release.display_name());
+        let _ = std::fs::remove_file(&dmg_path);
+        let _ = std::fs::remove_file(&raw_img);
+    }
     if dmg_path.is_file() {
         let dir = recovery_dir.clone();
         let verified = tokio::task::spawn_blocking(move || {
@@ -2097,6 +2134,7 @@ async fn cmd_install_os(
             }
         })
         .await?;
+        wsm_integration::apple_recovery::record_recovery_release(&recovery_dir, release)?;
     } else {
         println!("[1/4] Apple BaseSystem.dmg already cached (verified against Apple's signed chunklist).");
     }
@@ -2334,7 +2372,7 @@ async fn prebuilt_agent(
 }
 
 /// Ask once (or take `--accept-macos-license`) and record the acceptance.
-fn ensure_macos_license_accepted(data_dir: &Path, macos: &str, flag: bool) -> Result<()> {
+pub(crate) fn ensure_macos_license_accepted(data_dir: &Path, macos: &str, flag: bool) -> Result<()> {
     use std::io::IsTerminal as _;
     use wsm_core::setup_state::{LicenseAcceptance, MACOS_LICENSE_URL, load_license_acceptance, save_license_acceptance};
     if load_license_acceptance(data_dir).is_some_and(|r| r.macos == macos) && !flag {

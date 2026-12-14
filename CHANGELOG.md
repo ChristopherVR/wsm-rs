@@ -3,6 +3,17 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+**Upgrading:** a VM installed with an older release (for example `--macos sequoia`) moves to macOS 26 Tahoe with `wsm upgrade-macos`. Current App Store apps and Xcode 26 need macOS 26.
+
+### Changed
+- `wsm upgrade-macos` now upgrades macOS in place to the newest macOS 26 Tahoe Apple offers: it downloads the full installer inside macOS and starts it with the account password `wsm install-os` created (or passwordless `sudo`), after checking for 40 GB of free space and asking for Apple's licence (`--accept-macos-license` to skip the question). It does nothing on macOS 26. `--list` keeps the old listing, `--fetch` only downloads. It used to suggest a fixed version and a `sudo` password (`orchard`) that Orchard's accounts do not have.
+
+### Fixed
+- `wsm install-os` (macOS 26 Tahoe by default) could install another release: it reused a Recovery downloaded for an earlier install of another release, which installs its own release when Apple's full installer cannot be copied in. The cached Recovery now records its release and is downloaded again when it does not match. Caches from earlier versions are downloaded again once.
+- `wsm install-os` resumed an unfinished install of another release and ignored `--macos`. It now starts over when the installer had not started yet, and otherwise stops and says how to finish or replace that install.
+
 ## [0.1.9] - 2026-12-14
 
 **Upgrading:** to sign in to an Apple Account in an existing VM, shut macOS down and run `wsm setup --rebuild-opencore` once. The machine keeps its serial number, board serial, UUID and ROM.

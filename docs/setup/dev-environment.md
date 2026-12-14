@@ -22,7 +22,7 @@ If you forget the password, reset it from macOS Recovery as you would on a Mac. 
 
 Install macOS updates with **System Settings > General > Software Update** inside macOS (open the full desktop with `wsm view`), or with `softwareupdate` in a macOS shell.
 
-`wsm upgrade-macos` lists the full macOS installers Apple offers, and `wsm upgrade-macos --version <version> --fetch` downloads one (about 17.5 GB). Orchard cannot run macOS 27 or later; see [macOS versions](../install/macos-versions.md).
+`wsm upgrade-macos` upgrades a VM on an older release to the newest macOS 26 Tahoe in place: it downloads Apple's full installer (about 17.5 GB) inside macOS and starts it, and macOS restarts on its own to finish (30 to 60 minutes). macOS needs about 40 GB free. `--list` only lists the installers Apple offers, `--fetch` only downloads, and `--version <version>` picks another version. Orchard cannot run macOS 27 or later; see [macOS versions](../install/macos-versions.md).
 
 ## Keep orchard-agent up to date
 

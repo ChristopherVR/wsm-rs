@@ -444,7 +444,7 @@ The first tool call boots or resumes macOS if needed, which can take a few minut
 | `wsm resources [--cpus N] [--memory MiB] [--resolution WxH] [--ui-scale S]` | Inspect or update CPUs, memory, resolution and scale |
 | `wsm trim [--force]` | Disable optional background services and Spotlight indexing |
 | `wsm compact` | Reclaim unused blocks from macos.qcow2 |
-| `wsm upgrade-macos [--version X] [--fetch]` | Upgrade macOS in-place (e.g. macOS 26 Tahoe) |
+| `wsm upgrade-macos [--version X] [--fetch] [--list]` | Upgrade macOS in place to the newest macOS 26 Tahoe |
 | `wsm vm-cmd` | Print the exact configured QEMU WHPX/KVM command line |
 | `wsm diagnostics` | Generate a redacted diagnostics bundle for troubleshooting |
 | `wsm gpu info \| bench` | Inspect Vulkan vGPU & run multi-threaded benchmarks |

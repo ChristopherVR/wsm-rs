@@ -39,7 +39,7 @@ The demo recordings in the README were made with macOS 15 on Windows. An install
 
 ### Upgrading macOS later
 
-Use Software Update inside macOS as usual. `wsm upgrade-macos` lists the full macOS installers Apple offers, and `wsm upgrade-macos --version <version> --fetch` downloads one (about 17.5 GB) into macOS.
+Use Software Update inside macOS as usual for updates within a release. `wsm upgrade-macos` upgrades a VM on an older release to the newest macOS 26 Tahoe in place: it downloads Apple's full installer (about 17.5 GB) inside macOS and starts it, and macOS restarts on its own to finish (30 to 60 minutes). macOS needs about 40 GB free. `--list` only lists the installers Apple offers, `--fetch` only downloads, and `--version <version>` picks another version.
 
 ## macOS 27 and later
 

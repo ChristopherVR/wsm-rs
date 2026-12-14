@@ -305,7 +305,7 @@ Orchard has no self-update command yet. To update:
 
    `wsm update` is the same as `wsm agent install` (and `wsm --update`). It uploads the agent source, compiles it in macOS (about a minute) and restarts it.
 
-Check the [Release notes](../release-notes.md) for changes. macOS itself updates through Software Update inside macOS. `wsm upgrade-macos` lists Apple's full macOS installers and, with `--version <x> --fetch`, downloads one.
+Check the [Release notes](../release-notes.md) for changes. macOS itself updates through Software Update inside macOS. To move a VM installed with an older release to macOS 26 Tahoe, run `wsm upgrade-macos`; see [macOS versions](macos-versions.md#upgrading-macos-later).
 
 ## Uninstall
 
