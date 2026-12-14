@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.8] - 2026-12-14
 
 **Upgrading:** to use iMessage or FaceTime in an existing VM, shut macOS down and run `wsm setup --rebuild-opencore` once. The machine keeps its UUID and ROM and gets a real serial number and board serial.
 
