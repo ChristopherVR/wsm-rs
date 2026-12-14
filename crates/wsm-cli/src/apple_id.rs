@@ -1,0 +1,183 @@
+//! `wsm apple-id`: sign macOS in to an Apple Account once, for iCloud, Messages, FaceTime and
+//! the App Store.
+//!
+//! The account comes from `--account`, `WSM_APPLE_ID` or `[apple_id] account` in wsm.toml. The
+//! password is never stored: with `WSM_APPLE_ID_PASSWORD` set it is typed for you, otherwise
+//! you type it yourself in the macOS window this command opens. Apple then asks for a
+//! verification code from one of your devices, which you type in the same window.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::Subcommand;
+use wsm_core::WsmConfig;
+use wsm_integration::agent::AgentClient;
+
+/// System Settings, Apple Account pane (macOS 13 and later).
+const APPLE_ACCOUNT_PANE: &str = "x-apple.systempreferences:com.apple.systempreferences.AppleIDSettings";
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum AppleIdCommands {
+    /// Open the Apple Account sign-in in macOS and fill in the account (and the password when
+    /// `WSM_APPLE_ID_PASSWORD` is set). You finish with the verification code in the window.
+    SignIn {
+        /// Apple Account email or phone number (default: `WSM_APPLE_ID`, then `[apple_id]
+        /// account` in wsm.toml).
+        #[arg(long)]
+        account: Option<String>,
+        /// Do not open the macOS window (`wsm view`) for you.
+        #[arg(long)]
+        no_view: bool,
+    },
+    /// Show whether macOS is signed in, and to which account.
+    Status,
+}
+
+pub async fn cmd_apple_id(config: &WsmConfig, action: AppleIdCommands) -> Result<()> {
+    match action {
+        AppleIdCommands::Status => {
+            let agent = ready_agent(config).await?;
+            match signed_in_account(&agent)? {
+                Some(a) => println!("macOS is signed in to the Apple Account {a}."),
+                None => println!("macOS is not signed in to an Apple Account. Run `wsm apple-id sign-in`."),
+            }
+            Ok(())
+        }
+        AppleIdCommands::SignIn { account, no_view } => sign_in(config, account, no_view).await,
+    }
+}
+
+/// `--account`, then `WSM_APPLE_ID`, then wsm.toml.
+pub fn resolve_account(arg: Option<String>, env: Option<String>, config: &WsmConfig) -> Option<String> {
+    [arg, env, config.apple_id.account.clone()]
+        .into_iter()
+        .flatten()
+        .map(|a| a.trim().to_string())
+        .find(|a| !a.is_empty())
+}
+
+async fn ready_agent(config: &WsmConfig) -> Result<AgentClient> {
+    if !crate::ensure_guest_ready(config).await {
+        bail!("macOS did not come up; check `wsm status`");
+    }
+    let token = wsm_integration::agent::load_or_create_agent_token()?;
+    Ok(AgentClient::with_token(config.daemon.guest_agent_addr.clone(), Some(token)))
+}
+
+/// The signed-in Apple Account, from `~/Library/Preferences/MobileMeAccounts.plist`.
+fn signed_in_account(agent: &AgentClient) -> Result<Option<String>> {
+    let r = agent.exec_shell(
+        "/usr/libexec/PlistBuddy -c 'Print :Accounts:0:AccountID' \"$HOME/Library/Preferences/MobileMeAccounts.plist\" 2>/dev/null",
+        Duration::from_secs(20),
+    )?;
+    let id = r.stdout.trim();
+    Ok((r.exit_code == 0 && !id.is_empty()).then(|| id.to_string()))
+}
+
+async fn sign_in(config: &WsmConfig, account: Option<String>, no_view: bool) -> Result<()> {
+    let account = resolve_account(account, std::env::var("WSM_APPLE_ID").ok(), config).context(
+        "no Apple Account given: pass --account, set WSM_APPLE_ID, or add `[apple_id] account = \"you@example.com\"` to wsm.toml",
+    )?;
+    if !wsm_hypervisor::keys::is_typable(&account) {
+        bail!("the account {account:?} has characters Orchard cannot type; sign in yourself in System Settings (`wsm view`)");
+    }
+    let password = std::env::var("WSM_APPLE_ID_PASSWORD").ok().filter(|p| !p.is_empty());
+    if let Some(p) = &password
+        && !wsm_hypervisor::keys::is_typable(p)
+    {
+        bail!("WSM_APPLE_ID_PASSWORD has characters Orchard cannot type; unset it and type the password in the macOS window");
+    }
+
+    let agent = ready_agent(config).await?;
+    if let Some(current) = signed_in_account(&agent)? {
+        println!("macOS is already signed in to the Apple Account {current}.");
+        return Ok(());
+    }
+
+    println!("Opening the Apple Account sign-in in System Settings...");
+    let r = agent.exec_shell(
+        &format!("/usr/bin/open '{APPLE_ACCOUNT_PANE}' && sleep 4 && /usr/bin/osascript -e 'tell application \"System Settings\" to activate' >/dev/null 2>&1; true"),
+        Duration::from_secs(60),
+    )?;
+    if r.exit_code != 0 {
+        bail!("could not open System Settings: {}", r.stderr.trim());
+    }
+    if !no_view {
+        // The whole macOS screen, so the sign-in sheet and the code prompt are visible.
+        let exe = std::env::current_exe().unwrap_or_else(|_| "wsm".into());
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["view", "--desktop"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(path) = crate::CONFIG_PATH.get() {
+            cmd.arg("--config").arg(path);
+        }
+        let _ = cmd.spawn();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+
+    // The sheet opens with the email field focused: type the account, then Return.
+    let cfg = config.clone();
+    let acct = account.clone();
+    let pw = password.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut q = connect_qmp(&cfg)?;
+        let pace = wsm_hypervisor::keys::TypingPace::default().slower(2);
+        q.type_text(&acct, pace)?;
+        q.key_chord(&["ret"], Duration::from_millis(60))?;
+        if let Some(p) = pw {
+            std::thread::sleep(Duration::from_secs(5));
+            q.type_text(&p, pace)?;
+            q.key_chord(&["ret"], Duration::from_millis(60))?;
+        }
+        Ok(())
+    })
+    .await??;
+
+    if password.is_some() {
+        println!("Typed {account} and the password from WSM_APPLE_ID_PASSWORD.");
+    } else {
+        println!("Typed {account}. Type your Apple Account password in the macOS window.");
+    }
+    println!(
+        "Apple then sends a verification code to your other devices: type it in the macOS window.\n\
+         If macOS asks for this Mac's password, it is in runtime/macos-account.json in Orchard's data folder.\n\
+         Check the result with `wsm apple-id status`."
+    );
+    Ok(())
+}
+
+fn connect_qmp(config: &WsmConfig) -> Result<wsm_hypervisor::BlockingQmp> {
+    let mut eps = vec![config.daemon.qmp_endpoint(false)];
+    if cfg!(windows) && !matches!(eps[0], wsm_core::QmpEndpoint::Tcp(_)) {
+        eps.push(config.daemon.qmp_endpoint(true));
+    }
+    let mut last = String::new();
+    for ep in &eps {
+        match wsm_hypervisor::BlockingQmp::connect(ep) {
+            Ok(c) => return Ok(c),
+            Err(e) => last = format!("{ep:?}: {e}"),
+        }
+    }
+    bail!("could not reach the VM's keyboard (QMP): {last}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_comes_from_flag_then_env_then_config() {
+        let mut cfg = WsmConfig::default();
+        cfg.apple_id.account = Some("toml@example.com".into());
+        assert_eq!(
+            resolve_account(Some("flag@example.com".into()), Some("env@example.com".into()), &cfg).as_deref(),
+            Some("flag@example.com")
+        );
+        assert_eq!(resolve_account(None, Some(" env@example.com ".into()), &cfg).as_deref(), Some("env@example.com"));
+        assert_eq!(resolve_account(None, Some("".into()), &cfg).as_deref(), Some("toml@example.com"));
+        cfg.apple_id.account = None;
+        assert_eq!(resolve_account(None, None, &cfg), None);
+    }
+}

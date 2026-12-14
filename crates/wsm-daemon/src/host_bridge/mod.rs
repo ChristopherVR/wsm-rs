@@ -25,6 +25,7 @@
 //! the request handling already proven against Finder in the Python bridge.
 
 mod drops;
+mod airdrop;
 mod changes;
 mod interop;
 mod litter;
@@ -106,6 +107,9 @@ pub struct HostBridgeConfig {
     pub drops_dir: PathBuf,
     /// Allow macOS to run host programs through `POST /<token>/interop/exec` (WSL interop).
     pub interop: bool,
+    /// AirDrop through the host radio: `GET /<token>/airdrop/devices` and
+    /// `POST /<token>/airdrop/send` (`None` = off, both answer 403).
+    pub airdrop: Option<wsm_core::AirDropConfig>,
     /// Extra host ports never reported by `/host-ports` (on top of every Orchard instance's
     /// port block, see `ports::is_orchard_port`). Use [`HostBridgeConfig::exclude_daemon_ports`].
     pub excluded_ports: Vec<u16>,
@@ -123,6 +127,7 @@ impl HostBridgeConfig {
             roots_provider: None,
             drops_dir,
             interop: false,
+            airdrop: None,
             excluded_ports: Vec::new(),
         }
     }
@@ -243,6 +248,7 @@ pub async fn start_host_bridge(cfg: HostBridgeConfig) -> Result<HostBridgeHandle
         roots: RootSet::new(cfg.roots, cfg.roots_provider),
         drops_dir: cfg.drops_dir,
         interop: cfg.interop,
+        airdrop: cfg.airdrop.clone(),
         excluded_ports: excluded,
         litter: litter::LitterStore::default(),
         lock_prefix: wsm_integration::random_token_hex(8)?,
@@ -347,6 +353,7 @@ pub(crate) struct BridgeState {
     roots: RootSet,
     drops_dir: PathBuf,
     interop: bool,
+    airdrop: Option<wsm_core::AirDropConfig>,
     excluded_ports: Vec<u16>,
     litter: litter::LitterStore,
     lock_prefix: String,

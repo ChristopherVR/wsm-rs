@@ -67,10 +67,39 @@ orchard_pick_target() {
     [ -n "$V" ]
 }
 
-# A = Recovery's installer app, if it has the command-line installer.
+# Apple's full installer, downloaded once on the host by `wsm install-os` and attached as a raw
+# disk of exactly $1 bytes (rounded up to a sector): copy it to Macintosh HD and expand it there,
+# so the installation needs no download. `installer` checks the package's Apple signature.
+# Exit 3: no such disk (Recovery's own installer downloads macOS instead).
+orchard_stage_installer() {
+    orchard_pick_target || { orchard_log "Macintosh HD is not mounted and writable"; return 1; }
+    N=$1
+    S=
+    for d in $(diskutil list | grep '^/dev/disk' | cut -d' ' -f1); do
+        b=$(orchard_size_bytes "$d")
+        [ "$b" -ge "$N" ] && [ "$b" -lt $(( N + 512 )) ] && S=$d
+    done
+    [ -n "$S" ] || { orchard_log "the installer disk ($N bytes) is not attached"; return 3; }
+    for a in "$V"/Applications/Install\ macOS*.app; do
+        [ -f "$a/Contents/SharedSupport/SharedSupport.dmg" ] && { orchard_log "already expanded: $a"; return 0; }
+    done
+    P="$V/OrchardInstallAssistant.pkg"
+    orchard_log "copying $N bytes from $S"
+    dd if="/dev/r${S#/dev/}" bs=8m 2>/dev/null | head -c "$N" > "$P"
+    G=$(stat -f %z "$P" 2>/dev/null)
+    [ "$G" = "$N" ] || { orchard_log "copied ${G:-0} of $N bytes"; rm -f "$P"; return 1; }
+    orchard_log "expanding the installer"
+    installer -pkg "$P" -target "$V"
+    c=$?
+    rm -f "$P"
+    return $c
+}
+
+# A = the installer app with the command-line installer. The full installer expanded on
+# Macintosh HD (orchard_stage_installer) comes last in the list, so it wins over Recovery's.
 orchard_find_installer() {
     A=
-    for a in /Install\ macOS*.app /Applications/Install\ macOS*.app /Volumes/*/Install\ macOS*.app; do
+    for a in /Install\ macOS*.app /Applications/Install\ macOS*.app /Volumes/*/Install\ macOS*.app /Volumes/*/Applications/Install\ macOS*.app; do
         [ -x "$a/Contents/Resources/startosinstall" ] && A=$a
     done
     [ -n "$A" ]

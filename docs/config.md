@@ -249,6 +249,26 @@ Optional section. Settings Orchard keeps in step between the host and macOS.
 
 `wsmd` reads `[input]` and `[guest]` when it starts (see [Applying changes](#applying-changes)); `wsm trim` applies them right away.
 
+### `[airdrop]`
+
+Optional section. AirDrop through a Wi-Fi card on the host with [Owly](https://github.com/t4t5/owly). See [AirDrop and Apple Account](airdrop.md).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `enabled` | boolean | `false` | Run Owly's AirDrop receiver while `wsmd` runs, and accept sends from macOS. |
+| `command` | list of strings | `[]` | How to run Owly. Empty: `owly` on Linux, `wsl.exe -- owly` on Windows. |
+| `adapter_usb` | string | none | Windows: the USB Wi-Fi adapter (`vid:pid`) that usbipd-win forwards into WSL before Owly starts. |
+| `name` | string | the host name | The name iPhones see. |
+| `accept` | `"ask"` or `"always"` | `"ask"` | `ask` shows **Accept** and **Decline** in macOS for each transfer; `always` accepts every transfer. |
+
+### `[apple_id]`
+
+Optional section.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `account` | string | none | The Apple Account `wsm apple-id sign-in` types (`WSM_APPLE_ID` and `--account` win over it). The password is never read from `wsm.toml`. |
+
 ### macOS settings Orchard applies
 
 Besides `[input]` and `[guest]`, `wsmd` applies these in macOS once per macOS session (and `wsm agent install` and `wsm trim` apply them right away), so seamless windows never go black or locked after a while:
@@ -298,6 +318,9 @@ sync_time_zone = true
 |---|---|
 | `WSM_RUNTIME_DIR` | Look for firmware in `$WSM_RUNTIME_DIR/firmware` first. |
 | `WSM_APPLE_SMC_KEY` | The Apple SMC key, instead of `apple-smc-key.txt`. See [Apple SMC key](apple-smc-key.md). |
+| `WSM_APPLE_ID` | The Apple Account for `wsm apple-id sign-in`. |
+| `WSM_APPLE_ID_PASSWORD` | The Apple Account password for `wsm apple-id sign-in` to type. Read from the environment only, never stored. |
+| `WSM_WSL_DISTRO` | Windows: the WSL distribution QEMU runs in. Empty means the default distribution; unset means Orchard's own distribution when it is installed. |
 | `WSM_AGENT_BINARY` | Path of an x86_64 `orchard-agent` binary for `wsm install-os` and `wsm repair` to put on macOS, instead of the release asset (for development builds). |
 
 ## Files `wsm install-os` keeps
@@ -311,6 +334,8 @@ All in the instance's data folder (the shared data folder for the built-in `macO
 | `runtime/macos-account.json` | The `orchard` account's user name and random password, readable only by you. |
 | `runtime/setup/orchard-setup.img` | The read-only USB stick with the setup scripts; it exists only while the install runs and is deleted after the first-boot setup. |
 | `logs/provision.log` | Every stage, typed command and result. `logs/failure-screen.png` is the screen when a stage failed. |
+| `runtime/setup/installer.json` | Which cached full installer the install attaches to the VM (see [The full installer cache](install/install.md#the-full-installer-cache)). |
+| `cache/macos-installers/` | Apple's full installers, in the default instance's data folder, shared by every instance. |
 | `cache/orchard-agent/<version>/` | The prebuilt orchard-agent downloaded from the release, after its SHA-256 matched `SHA256SUMS.txt`. |
 
 ## Related pages

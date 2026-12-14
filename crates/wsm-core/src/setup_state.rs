@@ -348,6 +348,42 @@ pub fn setup_stick_path(data_dir: &Path) -> PathBuf {
         .join("orchard-setup.img")
 }
 
+/// `<data>/runtime/setup/installer.json`: Apple's full installer that `wsm install-os` downloaded
+/// on the host (`{"path": ..., "size": ...}`). While it exists and macOS is not installed, the
+/// package is attached to the VM as a read-only disk, so Recovery copies it instead of
+/// downloading macOS through the VM's slower network.
+pub fn installer_link_path(data_dir: &Path) -> PathBuf {
+    runtime_dir(data_dir).join("setup").join("installer.json")
+}
+
+/// The full installer package to attach and its exact size, when the link names a package of
+/// that size.
+pub fn installer_link(data_dir: &Path) -> Option<(PathBuf, u64)> {
+    #[derive(serde::Deserialize)]
+    struct Link {
+        path: PathBuf,
+        size: u64,
+    }
+    let link: Link = serde_json::from_slice(&std::fs::read(installer_link_path(data_dir)).ok()?).ok()?;
+    let len = std::fs::metadata(&link.path).ok()?.len();
+    (len == link.size && link.size > 0).then_some((link.path, link.size))
+}
+
+/// Record (or with `None`, forget) the full installer for the next install.
+pub fn set_installer_link(data_dir: &Path, pkg: Option<(&Path, u64)>) -> std::io::Result<()> {
+    let path = installer_link_path(data_dir);
+    match pkg {
+        Some((p, size)) => {
+            std::fs::create_dir_all(path.parent().unwrap_or(data_dir))?;
+            std::fs::write(&path, serde_json::json!({ "path": p, "size": size }).to_string())
+        }
+        None => match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
 /// `<data>/logs/provision.log`.
 pub fn provision_log_path(data_dir: &Path) -> PathBuf {
     data_dir.join("logs").join("provision.log")

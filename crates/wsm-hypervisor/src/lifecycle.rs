@@ -319,15 +319,17 @@ impl VmLifecycleManager {
 
         let child = if backend == VmBackendKind::QemuWslKvm {
             // Enable kvm.ignore_msrs=1 (macOS reads MSRs KVM does not emulate) and, only if the
-            // default WSL user cannot open /dev/kvm yet, grant it access. Never kill other QEMUs:
-            // this daemon only manages the VM it started.
-            let _ = Command::new("wsl")
+            // default WSL user cannot open /dev/kvm yet, grant it access. The check reads the mode
+            // bits: `[ -w ]` runs as root here and is always true, which left /dev/kvm at 0660
+            // (root:kvm) and QEMU failing with "Permission denied". Never kill other QEMUs: this
+            // daemon only manages the VM it started.
+            let _ = wsl_command()
                 .args([
                     "-u",
                     "root",
                     "bash",
                     "-c",
-                    "echo 1 > /sys/module/kvm/parameters/ignore_msrs; [ -w /dev/kvm ] || chmod 666 /dev/kvm",
+                    "echo 1 > /sys/module/kvm/parameters/ignore_msrs; [ \"$(stat -c %a /dev/kvm)\" = 666 ] || chmod 666 /dev/kvm",
                 ])
                 .status()
                 .await;
@@ -342,7 +344,7 @@ impl VmLifecycleManager {
             let usb_helper = if usb_script.is_empty() {
                 None
             } else {
-                Command::new("wsl")
+                wsl_command()
                     // `-e`: no outer shell, so the script's `$` and quotes reach bash intact.
                     .args(["-u", "root", "-e", "bash", "-c", &usb_script])
                     .stdin(std::process::Stdio::null())
@@ -377,8 +379,24 @@ impl VmLifecycleManager {
                 "qemu-system-x86_64".to_string(),
             ];
             wsl_args.extend(spec.args.clone());
+            // Clients reach QMP through `wsl` in the same distribution (see `qmp_command`).
+            if let QmpEndpoint::WslUnix(sock) = self.qmp_endpoint() {
+                wsm_core::wsl::record_qmp_distro(&sock, wsm_core::wsl::distro().as_deref());
+            }
             info!(gui, "spawning QEMU macOS guest via WSL2 hardware KVM (/dev/kvm + WSLg)");
-            match Command::new("wsl").args(&wsl_args).kill_on_drop(true).spawn() {
+            let mut wsl_cmd = wsl_command();
+            wsl_cmd.args(&wsl_args).kill_on_drop(true);
+            // QEMU's errors go to logs/qemu.log, as on the native backend ("see the QEMU log").
+            let log_dir = wsm_core::default_data_dir().join("logs");
+            let _ = std::fs::create_dir_all(&log_dir);
+            if let Ok(file) = std::fs::File::create(log_dir.join("qemu.log"))
+                && let Ok(err_file) = file.try_clone()
+            {
+                wsl_cmd
+                    .stdout(std::process::Stdio::from(file))
+                    .stderr(std::process::Stdio::from(err_file));
+            }
+            match wsl_cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     self.inner.write().state = VmState::Error;
@@ -629,4 +647,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+/// `wsl` with Orchard's WSL distribution selected when it is installed (see `wsm_core::wsl`).
+fn wsl_command() -> Command {
+    let mut c = Command::new("wsl");
+    c.args(wsm_core::wsl::select_args());
+    c
 }

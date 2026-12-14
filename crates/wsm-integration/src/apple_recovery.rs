@@ -154,16 +154,21 @@ pub struct ChunkEntry {
     pub sha256: [u8; 32],
 }
 
-/// A structurally validated Apple chunklist (`CNKL`, file version 1, SHA-256 chunks,
-/// RSA-2048 signature).
+/// A structurally validated Apple chunklist (`CNKL`, file version 1, SHA-256 chunks). Recovery
+/// images carry an RSA-2048 signature (signature method 1); full installers
+/// (`InstallAssistant.pkg.integrityDataV1`) end in a plain SHA-256 of the file instead (method
+/// 2), which only proves integrity, so they are trusted through HTTPS to Apple's CDN and the
+/// package's own Apple signature.
 #[derive(Debug, Clone)]
 pub struct Chunklist {
     chunks: Vec<ChunkEntry>,
     total_size: u64,
     /// SHA-256 over the file bytes preceding the signature (what Apple signs).
     signed_digest: [u8; 32],
-    /// Raw signature bytes as stored in the file (little-endian integer).
+    /// Raw signature bytes as stored in the file (little-endian integer); zero for method 2.
     signature_le: [u8; CHUNKLIST_SIGNATURE_SIZE],
+    /// Whether the file carries an RSA signature (method 1).
+    rsa_signed: bool,
 }
 
 impl Chunklist {
@@ -188,7 +193,7 @@ impl Chunklist {
         );
         let (file_version, chunk_method, sig_method) = (raw[8], raw[9], raw[10]);
         ensure!(
-            file_version == 1 && chunk_method == 1 && sig_method == 1,
+            file_version == 1 && chunk_method == 1 && (sig_method == 1 || sig_method == 2),
             "unsupported chunklist format (version {file_version}, chunk method {chunk_method}, signature method {sig_method})"
         );
         let chunk_count = u64_at(12);
@@ -208,9 +213,10 @@ impl Chunklist {
             chunks_end <= sig_offset,
             "chunklist chunk table (ends at {chunks_end}) overlaps signature (at {sig_offset})"
         );
+        let sig_size = if sig_method == 1 { CHUNKLIST_SIGNATURE_SIZE } else { 32 };
         ensure!(
-            sig_offset.checked_add(CHUNKLIST_SIGNATURE_SIZE as u64) == Some(raw.len() as u64),
-            "chunklist signature offset {sig_offset} does not leave exactly {CHUNKLIST_SIGNATURE_SIZE} signature bytes at the end of a {}-byte file",
+            sig_offset.checked_add(sig_size as u64) == Some(raw.len() as u64),
+            "chunklist signature offset {sig_offset} does not leave exactly {sig_size} signature bytes at the end of a {}-byte file",
             raw.len()
         );
 
@@ -236,13 +242,21 @@ impl Chunklist {
         let sig_offset = sig_offset as usize;
         let signed_digest: [u8; 32] = Sha256::digest(&raw[..sig_offset]).into();
         let mut signature_le = [0u8; CHUNKLIST_SIGNATURE_SIZE];
-        signature_le.copy_from_slice(&raw[sig_offset..]);
+        if sig_method == 1 {
+            signature_le.copy_from_slice(&raw[sig_offset..]);
+        } else {
+            ensure!(
+                raw[sig_offset..] == signed_digest,
+                "chunklist digest does not match its contents"
+            );
+        }
 
         Ok(Self {
             chunks,
             total_size,
             signed_digest,
             signature_le,
+            rsa_signed: sig_method == 1,
         })
     }
 
@@ -257,6 +271,9 @@ impl Chunklist {
 
     /// Verify the chunklist's RSA signature against Apple's chunklist public keys.
     pub fn verify_apple_signature(&self) -> Result<()> {
+        if !self.rsa_signed {
+            bail!("this chunklist carries no Apple signature, only a digest");
+        }
         if APPLE_CHUNKLIST_KEYS
             .iter()
             .any(|n| rsa_pkcs1_sha256_verify_le(n, &self.signature_le, &self.signed_digest))
@@ -781,7 +798,7 @@ async fn verify_existing_prefix(part: &Path, chunklist: &Chunklist) -> Result<(u
     .context("partial download verification task failed")?
 }
 
-async fn read_body_capped(
+pub(crate) async fn read_body_capped(
     resp: reqwest::Response,
     cap: usize,
     stall_timeout: Duration,

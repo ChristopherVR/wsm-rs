@@ -201,7 +201,7 @@ fn open_transport(endpoint: &QmpEndpoint) -> Result<Transport, QmpError> {
             Ok((Box::new(s.try_clone()?), Box::new(s), None))
         }
         QmpEndpoint::WslUnix(path) => {
-            let mut cmd = std::process::Command::new("wsl");
+            let mut cmd = wsm_core::wsl::qmp_command(path);
             cmd.args(wsl_relay_args(path))
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -575,6 +575,8 @@ for line in f:
     f.write(b'{"return":{"status":"running"}}\n')
 os.unlink(p)
 "#;
+        // The default distribution (python3), with no QMP record: what clients use for a VM an
+        // older wsmd started.
         let mut srv = std::process::Command::new("wsl")
             .args(["--cd", "~", "-e", "python3", "-c", server, &sock])
             .stdout(std::process::Stdio::piped())

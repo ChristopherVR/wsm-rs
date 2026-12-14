@@ -165,16 +165,43 @@ wsm install-os --macos tahoe
 
 1. Builds the OpenCore boot image if there is none yet (see [The OpenCore boot image](#the-opencore-boot-image) below).
 2. Downloads `BaseSystem.dmg` for the chosen release from Apple and checks it against Apple's signed chunklist (a cached copy is checked again and replaced if it fails).
-3. Converts it to a bootable image with `qemu-img` and creates the sparse virtual disk (`--disk-gb`, default 80, never less than 64).
-4. Boots macOS Recovery with a small read-only USB stick holding Orchard's setup scripts, opens Terminal by typing into the VM's keyboard, erases the 80 GiB disk as APFS `Macintosh HD` and runs Apple's installer (`startosinstall`). The installer downloads the rest of macOS from Apple and restarts several times.
-5. When macOS has installed, it starts the disk's own Recovery once more and sets macOS up offline: the account `orchard` with a random password, automatic login, no password for `sudo`, every Setup Assistant screen marked as seen, and orchard-agent with its token.
-6. Starts macOS and waits until orchard-agent answers from the signed-in desktop.
+3. Converts it to a bootable image with `qemu-img` and creates the sparse virtual disk (`--disk-gb`, default 80, never less than 64). On Windows with the WSL2 backend, the disk goes into [Orchard's WSL distribution](#orchards-wsl-distribution-windows).
+4. Downloads Apple's full installer for the release on the host (see [The full installer cache](#the-full-installer-cache)), or reuses the copy from an earlier install.
+5. Boots macOS Recovery with a small read-only USB stick holding Orchard's setup scripts, opens Terminal by typing into the VM's keyboard, erases the 80 GiB disk as APFS `Macintosh HD`, copies the full installer onto it and runs Apple's installer (`startosinstall`), which restarts several times.
+6. When macOS has installed, it starts the disk's own Recovery once more and sets macOS up offline: the account `orchard` with a random password, automatic login, no password for `sudo`, every Setup Assistant screen marked as seen, and orchard-agent with its token.
+7. Starts macOS and waits until orchard-agent answers from the signed-in desktop.
 
 It prints the stage, percent and elapsed time as it goes, for example `[Installing macOS] 61% (installing, disk 14.2 GiB) - 42m10s`. The whole install takes about 1 to 2 hours, mostly Apple's download. Leave the VM's keyboard alone while Orchard types into Recovery (`wsm view` shows the screen). `wsm status` shows the progress from another terminal, and everything is logged to `logs/provision.log` in the data folder.
 
 If a stage fails, `wsm install-os` stops with the reason, saves the screen as `logs/failure-screen.png` and keeps its progress in `runtime/setup-state.json`. Run `wsm install-os` again to continue from that stage (it does not erase an installed disk again).
 
 The account's password is in `runtime/macos-account.json` (readable only by you). `wsm login`, `wsm autologin` and `wsm trim` can use it.
+
+### The full installer cache
+
+Inside the VM, macOS can only download through QEMU's user-mode network, which is much slower than the host's own connection (18 MiB/s in the VM against 60 MiB/s on the host, measured on one PC). So `wsm install-os` downloads Apple's full installer (`InstallAssistant.pkg`, about 15 GB for macOS 15) on the host first:
+
+- It looks up the newest full installer for the release in Apple's software update catalog, and downloads it over 8 connections. Every 10 MiB chunk is checked against Apple's integrity data. An interrupted download resumes where it stopped.
+- The package is attached to the VM as a read-only disk. Recovery copies it to `Macintosh HD`, expands it with Apple's `installer` (which checks the package's Apple signature) and runs its `startosinstall`, so macOS needs no download.
+- It is kept in `cache/macos-installers` in the data folder (the default instance's data folder, also for other instances) and reused by every later install. A newer macOS version replaces it.
+- If the catalog cannot be reached, the drive has too little space, or the copy fails in Recovery, the install falls back to Recovery downloading macOS as before.
+
+`wsm setup --macos <RELEASE> --download-installer` downloads it ahead of time. `--no-installer-cache` skips it. Delete the folder to free the space.
+
+### Orchard's WSL distribution (Windows)
+
+With the WSL2 backend, QEMU runs inside WSL. WSL reaches the Windows drive through a file-sharing layer that is much slower than its own Linux disk: on one PC, writes were 5 times slower and small random reads about 160 times slower. Linux distributions also ship old QEMUs (Ubuntu 22.04: QEMU 6.2).
+
+So for a new install, `wsm install-os` creates a small WSL distribution named `Orchard` (Alpine Linux with a current QEMU from Alpine's packages, 11.1 in December 2026). Its disk file is in `wsl/Orchard` in the data folder. The macOS disk and the recovery image go inside it, at `\\wsl.localhost\Orchard\var\lib\orchard\images\<VM name>\`, which `wsm.toml` names as `disk_image`. Orchard then runs QEMU in this distribution, also for VMs whose disks stay on the Windows drive. Your own WSL distributions are not changed.
+
+| Command | What it does |
+| --- | --- |
+| `wsm wsl install` | Creates the distribution (`wsm install-os` does it when needed). |
+| `wsm wsl status` | Whether it exists, its QEMU version, and where this instance's disk is. |
+| `wsm wsl move-disk [--delete-original]` | Moves an existing macOS disk from the Windows drive into the distribution. macOS must be shut down. |
+| `wsm wsl uninstall --yes` | Removes the distribution and every macOS disk inside it. |
+
+`--no-wsl-distro` on `wsm install-os` keeps the disk on the Windows drive. `WSM_WSL_DISTRO=<name>` runs QEMU in another distribution (empty: the default distribution). Back up a disk inside the distribution like any other file: `copy \\wsl.localhost\Orchard\var\lib\orchard\images\wsm-macos-default\macos.qcow2 D:\backup\` while macOS is shut down, or `wsl --export Orchard orchard.tar`.
 
 When the macOS Recovery for your release has no command-line installer, Orchard opens Apple's installer in a window instead: click **Continue**, **Agree**, choose **Macintosh HD** (already erased) and **Continue**. Orchard takes over again when macOS has installed.
 
@@ -200,7 +227,15 @@ macOS starts through the OpenCore boot loader. Orchard builds its boot image on 
 2. It generates `config.plist` for the VM and checks it with OpenCore's own `ocvalidate`.
 3. It writes a GPT disk image with a FAT32 EFI partition to `runtime/firmware/OpenCore.img` in the data folder.
 
-The data folder is `%LOCALAPPDATA%\wsm-rs\wsm\data` on Windows and `~/.local/share/wsm` on Linux. If `vm.opencore_image` in `wsm.toml` already points to an existing image (for example the one from `reims-vgpu`), Orchard keeps it. To build a fresh image, run `wsm setup --rebuild-opencore`; it keeps the machine's SMBIOS UUID and ROM.
+The data folder is `%LOCALAPPDATA%\wsm-rs\wsm\data` on Windows and `~/.local/share/wsm` on Linux. If `vm.opencore_image` in `wsm.toml` already points to an existing image (for example the one from `reims-vgpu`), Orchard keeps it. To build a fresh image, run `wsm setup --rebuild-opencore`; it keeps the machine's SMBIOS UUID, ROM, serial number and board serial (MLB).
+
+#### Machine identity (iMessage and FaceTime)
+
+Each image Orchard builds gets its own identity as an `iMac20,1`: a random system UUID, a random 6-byte ROM, and a serial number and board serial (MLB) in Apple's real format, generated the same way as acidanthera's `macserial` tool. The network card is marked as built-in, so macOS reports `en0` as a built-in interface. Apple's iMessage and FaceTime need all of this to activate.
+
+Images built by Orchard 0.1.7 and earlier carry OpenCore's placeholder serial (`W00000000001`), which Apple rejects. Run `wsm setup --rebuild-opencore` once (with macOS shut down) to give the image a real serial and MLB; the UUID and ROM stay the same, so macOS keeps its settings. If `vm.opencore_image` points to an image from `reims-vgpu` instead, a rebuild replaces it with Orchard's image, which does not include reims-vgpu's graphics kexts: set `SystemSerialNumber` and `MLB` in that image's own `config.plist` instead.
+
+The serial is random, so it is unlikely but possible that it belongs to a real Mac. If Apple's [Check Coverage](https://checkcoverage.apple.com) page recognises it, rebuild with a new identity: move the image away and run `wsm setup --rebuild-opencore`.
 
 ### `wsm setup`
 

@@ -5,7 +5,23 @@ into its GitHub release notes.
 
 ## [Unreleased]
 
+**Upgrading:** to use iMessage or FaceTime in an existing VM, shut macOS down and run `wsm setup --rebuild-opencore` once. The machine keeps its UUID and ROM and gets a real serial number and board serial.
+
+### Added
+- iMessage and FaceTime support: the OpenCore image now gives each VM an `iMac20,1` serial number and matching board serial (MLB) in Apple's format, generated like acidanthera's `macserial`, instead of OpenCore's placeholders, and marks the network card as built-in so `en0` is reported as built-in. New ROM values are valid unicast MAC addresses.
+- AirDrop (experimental, off by default): with a Wi-Fi card that [Owly](https://github.com/t4t5/owly) supports on the host (a USB adapter inside WSL2 on Windows), iPhones, iPads and Macs can AirDrop files to macOS, which asks Accept or Decline and saves them to `~/Downloads`. macOS sends files with the Finder Quick Action **Send with AirDrop (via PC)** or `orchard-airdrop`; the host with `wsm airdrop send`. Turn it on with `[airdrop] enabled = true` and run `wsm airdrop setup`.
+- `wsm apple-id sign-in` opens the Apple Account sign-in in macOS and types the account from `--account`, `WSM_APPLE_ID` or `[apple_id] account` in wsm.toml (and the password only when `WSM_APPLE_ID_PASSWORD` is set; it is never stored). `wsm apple-id status` shows the signed-in account.
+
+- Faster installs: `wsm install-os` downloads Apple's full macOS installer on the host over 8 connections (resumable, every 10 MiB chunk checked against Apple's integrity data), keeps it for later installs and instances, and Recovery copies it from a disk instead of downloading macOS through the VM's slower network. On a test PC the 15.6 GB macOS 15.8.3 installer took 285 seconds at 52 MiB/s, where the VM got 18 MiB/s. `wsm setup --download-installer` fetches it ahead of time; `--no-installer-cache` skips it. If it cannot be used, Recovery downloads macOS as before.
+- Orchard's own WSL distribution (Windows, WSL2 backend): `wsm install-os` creates a small Alpine Linux distribution named `Orchard` with a current QEMU (11.1, instead of the 6.2 in Ubuntu 22.04) and puts new macOS disks and the recovery image on its Linux file system, which was 2.4 times faster for writes and about 150 times faster for small random reads than the Windows drive on the test PC. `wsm wsl status`, `wsm wsl move-disk` (for existing disks), `wsm wsl uninstall`; `--no-wsl-distro` keeps the old layout.
+
+### Fixed
+- macOS could not start on the WSL2 backend when `/dev/kvm` was not yet open to the WSL user: the check ran as root, which can always write, so access was never granted and QEMU failed with "Permission denied".
+- A `wsm.toml` pointing to UEFI firmware, a QEMU or a reims-vgpu ROM that no longer exists (for example after removing reims-vgpu) now falls back to the defaults instead of leaving a VM that cannot start.
+- On the WSL2 backend, QEMU's errors are now written to `logs/qemu.log` like on the other backends.
+
 ### Changed
+- The network card is always at PCI slot 3 (where it already was), so OpenCore's built-in property applies to it.
 - The GitHub README now has an animated Orchard banner, demos grouped by task, and separate command tables for apps, setup and development.
 - The Orchard documentation homepage now has an animated landscape, a motion toggle, and a demo player for macOS apps, Safari testing, and file transfers.
 

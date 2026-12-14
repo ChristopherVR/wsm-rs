@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use plist::{Dictionary, Value};
 use sha2::{Digest, Sha256};
 
-use crate::efi_image;
+use crate::{efi_image, mac_serial};
 
 /// Pinned OpenCorePkg release.
 pub const OPENCORE_VERSION: &str = "1.0.8";
@@ -62,6 +62,8 @@ const DRIVERS: [&str; 4] = [
     "OpenPartitionDxe.efi",
     "ResetNvramEntry.efi",
 ];
+/// PCI path of the network card: slot 3 of the root complex (`addr=0x3` in `wsm_hypervisor`).
+pub const NIC_DEVICE_PATH: &str = "PciRoot(0x0)/Pci(0x3,0x0)";
 const APPLE_NVRAM_GUID: &str = "7C436110-AB2A-4BBB-A880-FE41995C9F82";
 const CONFIG_PATH: &str = "EFI/OC/config.plist";
 const DOWNLOAD_MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -88,29 +90,40 @@ pub fn is_raw_disk_image(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("img") || e.eq_ignore_ascii_case("raw"))
 }
 
-/// Per-machine values OpenCore exposes to macOS through SMBIOS. Kept across rebuilds of the
-/// same image so macOS keeps seeing the same machine.
+/// Per-machine values OpenCore exposes to macOS through SMBIOS and NVRAM. Kept across rebuilds
+/// of the same image so macOS keeps seeing the same machine. iMessage and FaceTime need all four
+/// to be unique and well-formed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineIdentity {
     /// `PlatformInfo.Generic.SystemUUID`.
     pub system_uuid: String,
     /// `PlatformInfo.Generic.ROM` (6 bytes).
     pub rom: [u8; 6],
+    /// `PlatformInfo.Generic.SystemSerialNumber` (`iMac20,1` format).
+    pub serial: String,
+    /// `PlatformInfo.Generic.MLB`, matching [`Self::serial`].
+    pub mlb: String,
 }
 
 impl MachineIdentity {
-    /// A fresh random identity: version 4 UUID and random ROM bytes.
+    /// A fresh random identity: version 4 UUID, random unicast ROM, new serial and MLB.
     pub fn generate() -> Result<Self> {
         let mut rom = [0u8; 6];
         getrandom::fill(&mut rom)
             .map_err(|e| anyhow::anyhow!("OS random generator failed: {e}"))?;
+        // Shaped like a MAC address: the multicast bit clear.
+        rom[0] &= 0xFE;
+        let pair = mac_serial::generate()?;
         Ok(Self {
             system_uuid: efi_image::format_uuid(&efi_image::random_uuid_bytes()?),
             rom,
+            serial: pair.serial,
+            mlb: pair.mlb,
         })
     }
 
-    /// Read the identity from a generated `config.plist`.
+    /// Read the identity from a generated `config.plist`. An image built before Orchard set a
+    /// serial (Sample.plist placeholders) keeps its UUID and ROM and gets a new serial and MLB.
     pub fn from_config_plist(xml: &[u8]) -> Option<Self> {
         let root = Value::from_reader(Cursor::new(xml)).ok()?;
         let generic = root
@@ -122,7 +135,18 @@ impl MachineIdentity {
         let system_uuid = generic.get("SystemUUID")?.as_string()?.to_string();
         let rom: [u8; 6] = generic.get("ROM")?.as_data()?.try_into().ok()?;
         let zero = system_uuid.chars().all(|c| c == '0' || c == '-');
-        (system_uuid.len() == 36 && !zero).then_some(Self { system_uuid, rom })
+        if system_uuid.len() != 36 || zero {
+            return None;
+        }
+        let text = |k: &str| generic.get(k).and_then(Value::as_string).unwrap_or("").to_string();
+        let (serial, mlb) = (text("SystemSerialNumber"), text("MLB"));
+        let (serial, mlb) = if mac_serial::is_usable(&serial, &mlb) {
+            (serial, mlb)
+        } else {
+            let pair = mac_serial::generate().ok()?;
+            (pair.serial, pair.mlb)
+        };
+        Some(Self { system_uuid, rom, serial, mlb })
     }
 
     /// Read the identity from the `config.plist` of an existing OpenCore raw image.
@@ -351,7 +375,17 @@ fn apply_orchard_config(root: &mut Dictionary, id: &MachineIdentity) -> Result<(
         nvram.insert("WriteFlash".into(), b(true));
     }
 
-    // PlatformInfo: serial and MLB stay Sample.plist placeholders.
+    // DeviceProperties: the network card is built-in, so macOS reports en0 as built-in
+    // (iMessage and FaceTime refuse to activate otherwise). QEMU places it at this address.
+    {
+        let dp = dict(root, "DeviceProperties")?;
+        let mut props = Dictionary::new();
+        props.insert("built-in".into(), data(&[1]));
+        dict(dp, "Add")?.insert(NIC_DEVICE_PATH.into(), Value::Dictionary(props));
+    }
+
+    // PlatformInfo: a real-format serial and MLB (Sample.plist ships placeholders that Apple's
+    // services reject). UpdateNVRAM also writes ROM and MLB to the variables iMessage reads.
     {
         let pi = dict(root, "PlatformInfo")?;
         pi.insert("Automatic".into(), b(true));
@@ -364,6 +398,8 @@ fn apply_orchard_config(root: &mut Dictionary, id: &MachineIdentity) -> Result<(
         g.insert("SpoofVendor".into(), b(true));
         g.insert("SystemUUID".into(), s(&id.system_uuid));
         g.insert("ROM".into(), data(&id.rom));
+        g.insert("SystemSerialNumber".into(), s(&id.serial));
+        g.insert("MLB".into(), s(&id.mlb));
     }
 
     // UEFI
@@ -991,11 +1027,14 @@ mod tests {
         assert!(deleted.contains(&s("boot-args")) && deleted.contains(&s("csr-active-config")));
         let g = ["PlatformInfo", "Generic"];
         assert_eq!(get(&v, &[g[0], g[1], "SystemProductName"]), &s("iMac20,1"));
+        assert_eq!(get(&v, &[g[0], g[1], "SystemSerialNumber"]), &s(&id.serial));
+        assert_eq!(get(&v, &[g[0], g[1], "MLB"]), &s(&id.mlb));
+        assert!(mac_serial::is_usable(&id.serial, &id.mlb), "{id:?}");
+        assert_eq!(id.rom[0] & 1, 0, "ROM must be a unicast MAC");
         assert_eq!(
-            get(&v, &[g[0], g[1], "SystemSerialNumber"]),
-            &s("W00000000001")
+            get(&v, &["DeviceProperties", "Add", NIC_DEVICE_PATH, "built-in"]),
+            &data(&[1])
         );
-        assert_eq!(get(&v, &[g[0], g[1], "MLB"]), &s("M0000000000000001"));
         assert_eq!(MachineIdentity::from_config_plist(&xml), Some(id));
         let drivers = get(&v, &["UEFI", "Drivers"]).as_array().unwrap();
         let paths: Vec<&str> = drivers
@@ -1023,6 +1062,20 @@ mod tests {
             acpi[0].as_dictionary().unwrap().get("Path"),
             Some(&s(ACPI_TABLE))
         );
+    }
+
+    #[test]
+    fn placeholder_serial_is_replaced_and_uuid_rom_kept() {
+        let mut id = MachineIdentity::generate().unwrap();
+        id.serial = mac_serial::SAMPLE_SERIAL.into();
+        id.mlb = mac_serial::SAMPLE_MLB.into();
+        let xml = generate_opencore_config_plist(FAKE_SAMPLE.as_bytes(), &id).unwrap();
+        let read = MachineIdentity::from_config_plist(&xml).unwrap();
+        assert_eq!((&read.system_uuid, read.rom), (&id.system_uuid, id.rom));
+        assert!(mac_serial::is_usable(&read.serial, &read.mlb), "{read:?}");
+        // A real pair survives a rebuild.
+        let again = generate_opencore_config_plist(FAKE_SAMPLE.as_bytes(), &read).unwrap();
+        assert_eq!(MachineIdentity::from_config_plist(&again), Some(read));
     }
 
     #[test]

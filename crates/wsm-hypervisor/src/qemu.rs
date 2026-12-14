@@ -47,18 +47,11 @@ pub fn build_macos_qemu_command(
     build_macos_qemu_command_with_display(config, host_os, hypervisor, false)
 }
 
-/// Convert a Windows path (`C:\Users\...`) to its WSL2 mount path (`/mnt/c/Users/...`).
+/// Convert a Windows path to the path QEMU sees inside WSL2: `C:\Users\...` becomes
+/// `/mnt/c/Users/...`, and a file inside Orchard's WSL distribution (`\\wsl.localhost\Orchard\...`)
+/// its Linux path.
 pub fn windows_path_to_wsl(path: &std::path::Path) -> String {
-    let s = path.to_string_lossy().replace('\\', "/");
-    let s = s.strip_prefix("//?/").unwrap_or(&s);
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
-        let rest = s[2..].trim_start_matches('/');
-        format!("/mnt/{drive}/{rest}")
-    } else {
-        s.to_string()
-    }
+    wsm_core::wsl::linux_path(path)
 }
 
 /// The graphics `config` asks for without probing the host: basic for `[gpu] backend =
@@ -306,6 +299,12 @@ pub fn build_macos_qemu_command_with_graphics(
             "-device".into(),
             format!("{device},bus={recovery_bus},drive=MacRecovery"),
         ]);
+        // Apple's full installer, downloaded on the host by `wsm install-os`: a raw disk whose
+        // bytes are the package. Recovery copies it to Macintosh HD instead of downloading macOS
+        // through the VM's network. A throwaway write layer keeps the file unchanged.
+        if let Some((pkg, _)) = wsm_core::setup_state::installer_link(&config.data_dir()) {
+            args.extend(installer_disk_args(&fmt_path(&pkg)));
+        }
     }
 
     args.extend([
@@ -395,7 +394,9 @@ pub fn build_macos_qemu_command_with_graphics(
         if use_reims_vgpu {
             "virtio-net-pci,netdev=net0,addr=0x3".into()
         } else {
-            "vmxnet3,netdev=net0".into()
+            // Same slot as the virtio-net card: OpenCore marks the device at this path built-in
+            // (`NIC_DEVICE_PATH`), which iMessage and FaceTime require of en0.
+            "vmxnet3,netdev=net0,addr=0x3".into()
         },
     ]);
 
@@ -546,6 +547,20 @@ fn select_install_media_in(config: &WsmConfig, data_dir: &std::path::Path) -> Op
         .find(|p| p.is_file())
 }
 
+/// QEMU arguments attaching Apple's installer package `path` as a raw SATA disk (port 5, free
+/// in both the reims-vgpu and the basic layout).
+pub fn installer_disk_args(path: &str) -> Vec<String> {
+    vec![
+        "-drive".into(),
+        format!(
+            "id=OrchardInstaller,if=none,format=raw,snapshot=on,file={}",
+            path.replace(',', ",,")
+        ),
+        "-device".into(),
+        "ide-hd,bus=sata.5,drive=OrchardInstaller".into(),
+    ]
+}
+
 /// QEMU arguments attaching the raw image `path` as a read-only USB stick.
 pub fn setup_stick_args(path: &str) -> Vec<String> {
     vec![
@@ -679,6 +694,8 @@ mod tests {
         assert!(cmd.contains("usb-host,id=usb-046d-085e,bus=xhci.0,vendorid=0x046d,productid=0x085e"));
         assert!(cmd.contains("usb-host,id=usb-05ac-12a8,bus=xhci.0,vendorid=0x05ac,productid=0x12a8"));
         assert!(cmd.contains("qemu-xhci,id=xhci,p2=8,p3=8"), "{cmd}");
+        // OpenCore marks PciRoot(0x0)/Pci(0x3,0x0) built-in for iMessage: the NIC must be there.
+        assert!(cmd.contains("vmxnet3,netdev=net0,addr=0x3"), "{cmd}");
         // VNC has no password: it must never listen beyond loopback, even in WSL2 mode.
         assert!(cmd.contains("-vnc 127.0.0.1:0"));
         assert!(!cmd.contains("-vnc :0"));
@@ -780,6 +797,13 @@ mod tests {
         save(&dir, &st).unwrap();
         assert_eq!(select_install_media_in(&cfg, &dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installer_disk_is_a_protected_sata_disk_on_a_free_port() {
+        let a = installer_disk_args("/data,x/InstallAssistant.pkg");
+        assert_eq!(a[1], "id=OrchardInstaller,if=none,format=raw,snapshot=on,file=/data,,x/InstallAssistant.pkg");
+        assert_eq!(a[3], "ide-hd,bus=sata.5,drive=OrchardInstaller");
     }
 
     #[test]

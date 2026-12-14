@@ -211,7 +211,9 @@ Check the hypervisor, QEMU, Vulkan and SMC key results. [Troubleshoot missing pr
 wsm install-os
 ```
 
-After you accept Apple's license, Orchard downloads macOS Tahoe from Apple and builds a boot image from [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg). Allow about one to two hours. Run `wsm status` in another terminal to follow progress.
+After you accept Apple's license, Orchard downloads macOS Tahoe from Apple and builds a boot image from [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg). Run `wsm status` in another terminal to follow progress.
+
+Two things keep the install fast. Orchard downloads Apple's full installer on the host over several connections, checking every chunk, and keeps it, so later installs and instances need no macOS download. On Windows, new disks go into Orchard's own small WSL distribution, which has a current QEMU and a Linux file system several times faster than the Windows drive. See [faster installs](https://christophervr.github.io/wsm-rs/install/install/#the-full-installer-cache).
 
 The managed installer creates the `orchard` account with automatic login and installs `orchard-agent`. Check it with `wsm agent status`. For guided installs and development builds without a prebuilt agent, follow the [manual agent steps](#manual-agent-setup) before launching apps.
 
@@ -279,6 +281,16 @@ Orchard starts or resumes macOS when needed. After the last app, shell, command 
 | Register Windows Explorer actions for Apple packages | `wsm register-shell` |
 | Run [Safari WebDriver tests](https://christophervr.github.io/wsm-rs/tutorials/safari-webdriver/) | `wsm safari http://localhost:3000 --webdriver` |
 | Check the background runtime | `wsm status` |
+| Sign in to iCloud, Messages and FaceTime | `wsm apple-id sign-in` |
+| AirDrop files to and from iPhones (supported Wi-Fi card needed) | `wsm airdrop send photo.jpg` |
+
+### iMessage, FaceTime and AirDrop
+
+Each VM gets its own real-format Mac identity: an `iMac20,1` serial number and matching board serial, a unique ROM and system UUID, and a network card that reports as built-in. Apple's activation checks for these before Messages and FaceTime work. Set your Apple Account once, as `[apple_id] account` in `wsm.toml` or `WSM_APPLE_ID`, then run `wsm apple-id sign-in`. It opens the sign-in screen with your account typed in, and you enter the password and verification code there. Orchard never stores the password.
+
+The VM has no Wi-Fi radio, so AirDrop runs on the host through [Owly](https://github.com/t4t5/owly), an open AirDrop implementation. iPhones see your PC in their share sheet. macOS asks **Accept** or **Decline** and saves the files to `~/Downloads`. To send, use **Send with AirDrop (via PC)** in Finder or `wsm airdrop send`. You need a Wi-Fi card that Owly supports; on Windows, that is a USB adapter forwarded into WSL. The iPhone must be set to **Everyone for 10 minutes**.
+
+See [AirDrop and Apple Account](https://christophervr.github.io/wsm-rs/airdrop/).
 
 [Host files and clipboard](https://christophervr.github.io/wsm-rs/filesystems/) · [Swift and Xcode](https://christophervr.github.io/wsm-rs/tutorials/xcode-and-swift/) · [Docker and CI](#docker-and-ci-support) · [Benchmarks](#benchmarks)
 
@@ -295,6 +307,8 @@ Orchard starts or resumes macOS when needed. After the last app, shell, command 
 | Swift and SwiftUI with Command Line Tools | Working | Working |
 | Metal 3 acceleration | Optional `reims-vgpu` | Optional `reims-vgpu` |
 | Full Xcode and iOS Simulator | Awaiting end-to-end verification | Awaiting end-to-end verification |
+| iMessage and FaceTime | Mac identity and built-in network card in place; sign-in awaiting end-to-end verification | Same |
+| AirDrop | Experimental: needs a USB Wi-Fi adapter that Owly supports, forwarded into WSL | Experimental: needs a Wi-Fi card that Owly supports |
 
 **macOS versions.** Orchard runs an Intel Mac guest from macOS 12 Monterey through 26 Tahoe. macOS 27 requires Apple silicon and cannot be installed directly. An [experimental conversion](https://christophervr.github.io/wsm-rs/install/macos-27/) is available on Windows with `reims-vgpu`.
 
@@ -408,7 +422,10 @@ The first tool call boots or resumes macOS if needed, which can take a few minut
 | --- | --- |
 | `wsm doctor` | Diagnose WHPX/KVM, Vulkan, reims-vgpu Metal 3, and QEMU readiness |
 | `wsm install-os [--macos tahoe\|sequoia\|...]` | First install: download macOS from Apple, create the disk, build OpenCore, boot the installer |
-| `wsm setup [--download] [--rebuild-opencore]` | Write wsm.toml, download the recovery image only, or rebuild the OpenCore image |
+| `wsm setup [--download] [--download-installer] [--rebuild-opencore]` | Write wsm.toml, download the recovery image or Apple's full installer only, or rebuild the OpenCore image |
+| `wsm wsl install \| status \| move-disk \| uninstall` | Windows: Orchard's own WSL distribution with a current QEMU and a fast Linux disk for macOS |
+| `wsm apple-id sign-in \| status` | Sign macOS in to your Apple Account (iCloud, Messages, FaceTime) |
+| `wsm airdrop setup \| status \| devices \| send \| doctor` | AirDrop through a Wi-Fi card on the host ([Owly](https://github.com/t4t5/owly)) |
 | `wsm start \| stop \| pause \| resume` | Manage the background macOS runtime via wsmd |
 | `wsm status [--json]` | VM state, resources, agent and integration settings (`wsm --status`) |
 | `wsm list \| shutdown \| export \| import` | WSL-style instance management (`-l -v`, `--shutdown`, `--export`, `--import`) |

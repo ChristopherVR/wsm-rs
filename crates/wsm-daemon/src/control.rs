@@ -56,6 +56,25 @@ pub enum DaemonRequest {
     UsbDetach {
         id: String,
     },
+    /// What the AirDrop bridge is doing.
+    AirDropStatus,
+    /// AirDrop devices in range (`owly browse` for `seconds`).
+    AirDropDevices {
+        #[serde(default = "default_browse_seconds")]
+        seconds: u64,
+    },
+    /// Send host files with AirDrop to `to` (a name or ID; the first device found if `None`).
+    AirDropSend {
+        paths: Vec<String>,
+        #[serde(default)]
+        to: Option<String>,
+    },
+    /// `owly doctor`: what the Wi-Fi card can do for AirDrop.
+    AirDropDoctor,
+}
+
+fn default_browse_seconds() -> u64 {
+    10
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

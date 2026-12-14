@@ -29,6 +29,73 @@ pub struct WsmConfig {
     /// macOS settings the host keeps in step with itself (`[guest]`).
     #[serde(default)]
     pub guest: GuestConfig,
+    /// AirDrop through a Wi-Fi radio on the host (`[airdrop]`).
+    #[serde(default)]
+    pub airdrop: AirDropConfig,
+    /// The Apple Account `wsm apple-id` signs macOS in with (`[apple_id]`).
+    #[serde(default)]
+    pub apple_id: AppleIdConfig,
+}
+
+/// AirDrop settings (`[airdrop]` in wsm.toml).
+///
+/// macOS in the VM has no Wi-Fi radio, so AirDrop runs on the host through Owly
+/// (<https://github.com/t4t5/owly>), an open AWDL and AirDrop implementation for Linux. Files
+/// an iPhone sends arrive in macOS `~/Downloads`; `orchard-airdrop` in macOS and
+/// `wsm airdrop send` on the host send files. On Windows, Owly runs inside WSL2 with a USB
+/// Wi-Fi adapter that usbipd-win forwards into WSL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AirDropConfig {
+    /// Run the AirDrop bridge (off by default: it needs a supported Wi-Fi card).
+    #[serde(default)]
+    pub enabled: bool,
+    /// How to run Owly. Empty means `owly` on Linux and `wsl.exe -- owly` on Windows (the
+    /// default WSL distro). Paths are translated to `/mnt/<drive>/...` when the first word
+    /// is `wsl` or `wsl.exe`.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// USB Wi-Fi adapter (`vid:pid`) to forward into WSL with usbipd-win (Windows only). It
+    /// stays with WSL while AirDrop runs and never goes to macOS.
+    #[serde(default)]
+    pub adapter_usb: Option<String>,
+    /// The name iPhones and Macs see (default: Owly's, the host name).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// What to do with incoming transfers: `ask` shows Accept and Decline in macOS (the
+    /// default), `always` accepts everything.
+    #[serde(default)]
+    pub accept: AirDropAccept,
+}
+
+impl Default for AirDropConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            command: Vec::new(),
+            adapter_usb: None,
+            name: None,
+            accept: AirDropAccept::Ask,
+        }
+    }
+}
+
+/// `[airdrop] accept` values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AirDropAccept {
+    #[default]
+    Ask,
+    Always,
+}
+
+/// `[apple_id]` in wsm.toml: the Apple Account `wsm apple-id sign-in` uses. The password is
+/// never stored here: `wsm apple-id sign-in` reads `WSM_APPLE_ID_PASSWORD` when it is set,
+/// and otherwise leaves the password field for you to type in the macOS window.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppleIdConfig {
+    /// Apple Account email or phone number (`WSM_APPLE_ID` overrides it).
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 /// Input settings applied inside macOS (`[input]` in wsm.toml).
@@ -698,7 +765,46 @@ impl Default for WsmConfig {
             automount: AutomountConfig::default(),
             input: InputConfig::default(),
             guest: GuestConfig::default(),
+            airdrop: AirDropConfig::default(),
+            apple_id: AppleIdConfig::default(),
         }
+    }
+}
+
+impl VmConfig {
+    /// Fall back to `defaults` for runtime files that no longer exist: the UEFI firmware, a
+    /// custom QEMU and the reims-vgpu graphics ROM. Without this, removing a runtime the config
+    /// points to (such as reims-vgpu's folder) leaves a VM that can never start again. The
+    /// firmware's variable store is only replaced together with a missing firmware, because
+    /// it holds macOS's NVRAM (boot settings, and the ROM and MLB iMessage reads).
+    /// Returns what changed, for logging.
+    pub fn forget_missing_runtime(&mut self, defaults: &VmConfig) -> Vec<String> {
+        let mut changed = Vec::new();
+        if !self.ovmf_code.as_os_str().is_empty() && !self.ovmf_code.is_file() {
+            changed.push(format!(
+                "UEFI firmware {} is gone; using {}",
+                self.ovmf_code.display(),
+                defaults.ovmf_code.display()
+            ));
+            self.ovmf_code = defaults.ovmf_code.clone();
+            if !self.ovmf_vars.is_file() {
+                self.ovmf_vars = defaults.ovmf_vars.clone();
+            }
+        }
+        if let Some(q) = &self.qemu_binary
+            && q.is_absolute()
+            && !q.is_file()
+        {
+            changed.push(format!("QEMU {} is gone; using the default QEMU", q.display()));
+            self.qemu_binary = defaults.qemu_binary.clone().filter(|d| d.is_file());
+        }
+        if let Some(r) = &self.reims_rom
+            && !r.is_file()
+        {
+            changed.push(format!("reims-vgpu ROM {} is gone", r.display()));
+            self.reims_rom = None;
+        }
+        changed
     }
 }
 
@@ -707,8 +813,9 @@ impl WsmConfig {
         if path.exists() {
             let content = std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read config file {}", path.display()))?;
-            let cfg: Self = toml::from_str(&content)
+            let mut cfg: Self = toml::from_str(&content)
                 .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+            cfg.vm.forget_missing_runtime(&Self::default().vm);
             Ok(cfg)
         } else {
             Ok(Self::default())
@@ -860,6 +967,36 @@ mod interop_default_tests {
         assert_eq!(parse("vulkan"), GpuBackendKind::Reims);
         assert_eq!(parse("software"), GpuBackendKind::Basic);
         assert_eq!(parse("vmware-svga"), GpuBackendKind::Basic);
+    }
+
+    #[test]
+    fn missing_runtime_files_fall_back_to_defaults() {
+        let dir = std::env::temp_dir().join(format!("wsm-forget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let code = dir.join("CODE.fd");
+        let vars = dir.join("VARS.fd");
+        std::fs::write(&code, b"c").unwrap();
+        let mut defaults = WsmConfig::default().vm;
+        defaults.ovmf_code = code.clone();
+        defaults.ovmf_vars = vars.clone();
+        defaults.qemu_binary = None;
+
+        let mut vm = defaults.clone();
+        vm.ovmf_code = dir.join("gone/OVMF_CODE.fd");
+        vm.ovmf_vars = dir.join("gone/OVMF_VARS.fd");
+        vm.qemu_binary = Some(dir.join("gone/qemu-system-x86_64.exe"));
+        vm.reims_rom = Some(dir.join("gone/ReimsGraphics.rom"));
+        assert_eq!(vm.forget_missing_runtime(&defaults).len(), 3);
+        assert_eq!((vm.ovmf_code.clone(), vm.ovmf_vars.clone()), (code.clone(), vars.clone()));
+        assert_eq!((vm.qemu_binary.clone(), vm.reims_rom.clone()), (None, None));
+
+        // Existing files are kept; so is a variable store whose firmware still exists.
+        let mut kept = defaults.clone();
+        kept.ovmf_vars = dir.join("custom-vars.fd");
+        kept.qemu_binary = Some("qemu-system-x86_64".into());
+        assert!(kept.forget_missing_runtime(&defaults).is_empty());
+        assert_eq!(kept.ovmf_vars, dir.join("custom-vars.fd"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

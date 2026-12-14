@@ -24,7 +24,10 @@ use crate::control::{ControlAuth, DaemonRequest, DaemonResponse, Rejection};
 /// Longest accepted control request line (an `InstallPackage` path or `ExecCommand` fits easily).
 const CONTROL_MAX_LINE_BYTES: u64 = 1 << 20;
 
+mod airdrop;
 mod usb;
+
+pub use airdrop::airdrop_inbox;
 
 /// Main multi-threaded WSM-RS Host Daemon coordinating all subsystems.
 pub struct WsmDaemon {
@@ -61,6 +64,8 @@ pub struct WsmDaemon {
     guest_settings: parking_lot::Mutex<GuestSettingsState>,
     /// USB passthrough: iPhone / iPad auto-attach, live attach and detach, usbipd-win.
     usb: usb::UsbState,
+    /// What the AirDrop receiver is doing, for `wsm airdrop status`.
+    airdrop_status: parking_lot::Mutex<String>,
 }
 
 /// Guest profile and time zone already applied, per agent session.
@@ -220,6 +225,7 @@ impl WsmDaemon {
             automount_misses: AtomicU64::new(0),
             guest_settings: parking_lot::Mutex::new(GuestSettingsState::default()),
             usb: usb::UsbState::default(),
+            airdrop_status: parking_lot::Mutex::new("starting".into()),
         })
     }
 
@@ -690,6 +696,41 @@ impl WsmDaemon {
             DaemonRequest::UsbList => self.usb_list().await,
             DaemonRequest::UsbAttach { id } => self.usb_attach(&id).await,
             DaemonRequest::UsbDetach { id } => self.usb_detach(&id).await,
+            DaemonRequest::AirDropStatus => DaemonResponse::Ok {
+                message: self.airdrop_status_text(),
+            },
+            DaemonRequest::AirDropDevices { seconds } => {
+                if !self.config.airdrop.enabled {
+                    return DaemonResponse::Error { message: self.airdrop_status_text() };
+                }
+                match crate::airdrop::browse(&self.config.airdrop, seconds.clamp(2, 60)).await {
+                    Ok(list) if list.is_empty() => DaemonResponse::Ok {
+                        message: "No AirDrop devices in range. Set the iPhone or iPad to receive from \"Everyone for 10 minutes\" and keep it unlocked.".into(),
+                    },
+                    Ok(list) => DaemonResponse::Ok {
+                        message: list
+                            .iter()
+                            .map(|d| format!("{}  ({})", d.name, d.id))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    },
+                    Err(e) => DaemonResponse::Error { message: format!("{e:#}") },
+                }
+            }
+            DaemonRequest::AirDropSend { paths, to } => {
+                if !self.config.airdrop.enabled {
+                    return DaemonResponse::Error { message: self.airdrop_status_text() };
+                }
+                let files: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
+                match crate::airdrop::send(&self.config.airdrop, &files, to.as_deref()).await {
+                    Ok(message) => DaemonResponse::Ok { message },
+                    Err(e) => DaemonResponse::Error { message: format!("{e:#}") },
+                }
+            }
+            DaemonRequest::AirDropDoctor => match crate::airdrop::doctor(&self.config.airdrop).await {
+                Ok(message) => DaemonResponse::Ok { message },
+                Err(e) => DaemonResponse::Error { message: format!("{e:#}") },
+            },
         }
     }
 
@@ -1011,6 +1052,11 @@ impl WsmDaemon {
                     cfg.drops_port = self.config.daemon.bridge_drops_port;
                     cfg.webdav_port = self.config.daemon.bridge_webdav_port;
                     cfg.interop = self.config.interop.enabled;
+                    cfg.airdrop = self
+                        .config
+                        .airdrop
+                        .enabled
+                        .then(|| self.config.airdrop.clone());
                     cfg.exclude_daemon_ports(&self.config.daemon);
                     match crate::host_bridge::start_host_bridge(cfg).await {
                         Ok(h) => {
@@ -1086,6 +1132,11 @@ impl WsmDaemon {
                     }
                 }
             });
+        }
+
+        // AirDrop through Owly on the host (off unless `[airdrop] enabled = true`).
+        if self.config.airdrop.enabled && !self.simulator_mode {
+            tokio::spawn(Arc::clone(&self).airdrop_supervisor());
         }
 
         // USB: attach iPhones and iPads as they appear, follow QEMU restarts, and on the WSL2

@@ -1,4 +1,7 @@
 mod agent_client;
+mod airdrop;
+mod apple_id;
+mod wsl_store;
 mod ios;
 mod macos27;
 #[cfg(target_os = "windows")]
@@ -122,6 +125,14 @@ enum Commands {
         /// unattended install runs Apple's installer with `--agreetolicense` on your behalf.
         #[arg(long, default_value_t = false)]
         accept_macos_license: bool,
+        /// Let Recovery download macOS through the VM instead of downloading Apple's full
+        /// installer on the host first (about 15 GB, kept for later installs and instances).
+        #[arg(long, default_value_t = false)]
+        no_installer_cache: bool,
+        /// Windows, WSL2 backend: keep the macOS disk on the Windows drive and run QEMU in the
+        /// default WSL distribution, instead of Orchard's own distribution (`wsm wsl`).
+        #[arg(long, default_value_t = false)]
+        no_wsl_distro: bool,
     },
     /// Re-run only the first-boot setup on an installed disk: the `orchard` account and its
     /// automatic login, Setup Assistant skipped, orchard-agent (like WSM's "Repair").
@@ -134,6 +145,10 @@ enum Commands {
         /// Download the official macOS BaseSystem.dmg directly from Apple's recovery servers.
         #[arg(long, default_value_t = false)]
         download: bool,
+        /// Only download Apple's full installer for `--macos` (about 15 GB) into the shared
+        /// cache, so a later `wsm install-os` needs no macOS download.
+        #[arg(long, default_value_t = false)]
+        download_installer: bool,
         /// Resolve and verify the live Apple Recovery CDN URL without downloading the full image.
         #[arg(long, default_value_t = false)]
         check_only: bool,
@@ -153,7 +168,8 @@ enum Commands {
         #[arg(long)]
         ovmf_code: Option<PathBuf>,
         /// Rebuild the OpenCore boot image from the pinned OpenCorePkg release (keeps the
-        /// machine's SMBIOS UUID and ROM). Without it, the image is built only when missing.
+        /// machine's SMBIOS UUID, ROM, serial and MLB; replaces a placeholder serial). Without
+        /// it, the image is built only when missing.
         #[arg(long, default_value_t = false)]
         rebuild_opencore: bool,
     },
@@ -268,6 +284,22 @@ enum Commands {
     },
     /// Mount all Windows host drives (/Volumes/Host/C, D, ...) and sync WSL-style network config inside macOS.
     MountHost,
+    /// AirDrop with iPhones, iPads and Macs through the host's Wi-Fi radio (Owly).
+    Airdrop {
+        #[command(subcommand)]
+        action: airdrop::AirDropCommands,
+    },
+    /// Orchard's own WSL distribution (Windows): a current QEMU, and the macOS disk on a Linux
+    /// file system, which is several times faster than the Windows drive.
+    Wsl {
+        #[command(subcommand)]
+        action: wsl_store::WslCommands,
+    },
+    /// Sign macOS in to your Apple Account (iCloud, Messages, FaceTime, App Store).
+    AppleId {
+        #[command(subcommand)]
+        action: apple_id::AppleIdCommands,
+    },
     /// Configure host PC hardware passthrough (audio output, microphone, Bluetooth, webcam, USB).
     Devices {
         #[command(subcommand)]
@@ -933,11 +965,23 @@ async fn run() -> Result<()> {
             force,
             manual,
             accept_macos_license,
+            no_installer_cache,
+            no_wsl_distro,
         } => {
-            let opts = InstallOsOptions { headless, force, manual, accept_macos_license };
+            let opts = InstallOsOptions { headless, force, manual, accept_macos_license, no_installer_cache, no_wsl_distro };
             cmd_install_os(config, &cfg_path, &macos, disk_gb, opts).await
         }
         Commands::Repair => cmd_repair(config, &cfg_path).await,
+        Commands::Setup { macos, download_installer: true, .. } => {
+            let release = MacOsRelease::parse(&macos)?;
+            match prepare_full_installer(release).await {
+                Some((p, _)) => {
+                    println!("Ready: {}", p.display());
+                    Ok(())
+                }
+                None => anyhow::bail!("the full installer was not downloaded"),
+            }
+        }
         Commands::Setup {
             macos,
             download,
@@ -948,6 +992,7 @@ async fn run() -> Result<()> {
             opencore,
             ovmf_code,
             rebuild_opencore,
+            download_installer: _,
         } => {
             cmd_setup(
                 config,
@@ -1349,6 +1394,9 @@ async fn run() -> Result<()> {
             Ok(())
         }
         Commands::Devices { action } => cmd_devices(config, &cfg_path, action).await,
+        Commands::Airdrop { action } => airdrop::cmd_airdrop(&config, action).await,
+        Commands::AppleId { action } => apple_id::cmd_apple_id(&config, action).await,
+        Commands::Wsl { action } => wsl_store::cmd_wsl(config, &cfg_path, action).await,
         Commands::Install { path, inspect_only } => {
             if let Ok(inspection) = inspect_apple_package(&path) {
                 println!("Package Inspection:");
@@ -1883,6 +1931,83 @@ struct InstallOsOptions {
     force: bool,
     manual: bool,
     accept_macos_license: bool,
+    no_installer_cache: bool,
+    no_wsl_distro: bool,
+}
+
+/// Where downloaded full installers are kept: shared by every instance.
+fn installer_cache_dir() -> PathBuf {
+    wsm_core::default_data_dir().join("cache").join("macos-installers")
+}
+
+/// Find or download Apple's full installer for `release` on the host, and record it for the
+/// install (see `setup_state::installer_link`). Every problem (offline, no space, Apple's
+/// servers) is reported and leaves the install to download macOS inside Recovery as before.
+async fn prepare_full_installer(release: MacOsRelease) -> Option<(PathBuf, u64)> {
+    use wsm_integration::apple_installer;
+    let dir = installer_cache_dir();
+    println!("[4/4] Apple's full {} installer (downloaded once on this PC, then reused)...", release.display_name());
+    let inst = match apple_installer::latest(release).await {
+        Ok(i) => i,
+        Err(e) => {
+            if let Some((p, meta)) = apple_installer::cached(&dir, release).into_iter().next() {
+                println!("      Apple's catalog is not reachable ({e:#}); using the cached {} ({}).", meta.installer.version, meta.installer.build);
+                return Some((p, meta.installer.size));
+            }
+            println!("      Could not look up the installer ({e:#}); Recovery will download macOS instead.");
+            return None;
+        }
+    };
+    let final_path = dir.join(inst.file_name());
+    let have = apple_installer::cached(&dir, release).into_iter().any(|(p, _)| p == final_path);
+    if have {
+        println!("      macOS {} ({}) already downloaded: {}", inst.version, inst.build, final_path.display());
+        return Some((final_path, inst.size));
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    let part_len = std::fs::metadata(dir.join(format!("{}.part", inst.file_name()))).map(|m| m.len()).unwrap_or(0);
+    let need = inst.size.saturating_sub(part_len.min(inst.size)) + (2 << 30);
+    if let Some((vol, free)) = wsm_core::preflight::volume_for(&dir)
+        && free < need
+    {
+        println!(
+            "      Not enough space on {vol} for the {:.1} GiB installer ({:.1} GiB free); Recovery will download macOS instead.",
+            inst.size as f64 / (1u64 << 30) as f64,
+            free as f64 / (1u64 << 30) as f64
+        );
+        return None;
+    }
+    println!(
+        "      Downloading macOS {} ({}), {:.1} GiB, over {} connections to {}",
+        inst.version,
+        inst.build,
+        inst.size as f64 / (1u64 << 30) as f64,
+        apple_installer::DEFAULT_CONNECTIONS,
+        dir.display()
+    );
+    let started = std::time::Instant::now();
+    let last = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let progress = {
+        let last = last.clone();
+        move |done: u64, total: u64| {
+            let pct = done * 100 / total.max(1);
+            let step = pct / 5;
+            if last.swap(step, std::sync::atomic::Ordering::Relaxed) != step {
+                let secs = started.elapsed().as_secs_f64().max(0.1);
+                println!("      {:>3}%  {:.1} / {:.1} GiB  {:.0} MiB/s", pct, done as f64 / (1u64 << 30) as f64, total as f64 / (1u64 << 30) as f64, done as f64 / 1048576.0 / secs);
+            }
+        }
+    };
+    match apple_installer::download(&inst, release, &dir, apple_installer::DEFAULT_CONNECTIONS, progress).await {
+        Ok(p) => {
+            println!("      Downloaded and verified in {:.0}s.", started.elapsed().as_secs_f64());
+            Some((p, inst.size))
+        }
+        Err(e) => {
+            println!("      {e:#}\n      Recovery will download macOS instead.");
+            None
+        }
+    }
 }
 
 async fn cmd_install_os(
@@ -1987,6 +2112,36 @@ async fn cmd_install_os(
         println!("[2/4] Bootable BaseSystem.img already ready.");
     }
 
+    // Windows, WSL2 backend: a new disk goes into Orchard's WSL distribution, on a Linux file
+    // system (several times faster than the Windows drive), with its current QEMU.
+    if cfg!(windows)
+        && !opts.no_wsl_distro
+        && !config.vm.disk_image.is_file()
+        && wsm_core::capabilities::detect_host_capabilities().hypervisor == wsm_core::HypervisorKind::WslKvm
+    {
+        println!("[3/4] Orchard's WSL distribution (fast Linux disk and a current QEMU)...");
+        match wsl_store::ensure_distro(false).await {
+            Ok(_) => {
+                let name = config.vm.disk_image.file_name().and_then(|n| n.to_str()).unwrap_or("macos.qcow2").to_string();
+                let rel = wsl_store::store_rel(&config, &name);
+                config.vm.disk_image = wsl_store::store_path(&rel);
+                if !config.vm.disk_image.is_file() {
+                    println!("[3/4] Creating {disk_gb} GiB sparse macOS disk at {}...", config.vm.disk_image.display());
+                    config.vm.disk_image = wsl_store::create_store_disk(&rel, disk_gb)?;
+                }
+                let media_rel = wsl_store::store_rel(&config, "BaseSystem.img");
+                let media = tokio::task::spawn_blocking({
+                    let raw_img = raw_img.clone();
+                    move || wsm_integration::wsl_distro::copy_into_store(&raw_img, &media_rel)
+                })
+                .await??;
+                config.vm.install_media = Some(media);
+                config.save(cfg_path)?;
+            }
+            Err(e) => println!("      Could not set up Orchard's WSL distribution ({e:#}); the disk stays on the Windows drive."),
+        }
+    }
+
     // 3. Reserve minimum 64+ GiB sparse macos.qcow2 virtual disk
     let disk_path = &config.vm.disk_image;
     if !disk_path.is_file() {
@@ -2047,6 +2202,12 @@ async fn cmd_install_os(
     }
     if from > SetupStage::Preparing {
         println!("Continuing the earlier install at: {}", from.title());
+    }
+    // 4. Apple's full installer on the host, so Recovery copies it instead of downloading
+    //    macOS through the VM's slower network.
+    if from <= SetupStage::StartingInstaller {
+        let pkg = if opts.no_installer_cache { None } else { prepare_full_installer(release).await };
+        setup_state::set_installer_link(&data_dir, pkg.as_ref().map(|(p, n)| (p.as_path(), *n)))?;
     }
     state.enter(from.max(SetupStage::CreatingDisk), now);
     setup_state::save(&data_dir, &state)?;
