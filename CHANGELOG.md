@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.13] - 2026-12-14
 
 ### Added
 - `wsm install-os --installer <InstallAssistant.pkg>` uses a local package in place. Orchard checks its size and SHA-256 chunks against the requested release in Apple's online catalog. Keep the package available until setup finishes.
