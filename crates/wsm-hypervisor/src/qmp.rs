@@ -84,6 +84,19 @@ impl BlockingQmp {
     /// Connect to `endpoint`, read the greeting, and enter command mode (`qmp_capabilities`).
     pub fn connect(endpoint: &QmpEndpoint) -> Result<Self, QmpError> {
         let (reader, writer, child) = open_transport(endpoint)?;
+        // A relay pipe has no read timeout, and QEMU greets only one QMP client at a time: while
+        // another client (an install, `wsm view`) holds the connection, the greeting never comes.
+        // Kill the relay if the handshake does not finish in time, so the read returns and the
+        // `wsl.exe` process does not pile up (hundreds did during a long install).
+        let handshake = child.clone().map(|guard| {
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                if wait.recv_timeout(IO_TIMEOUT) != Ok(()) {
+                    guard.kill();
+                }
+            });
+            done
+        });
         let mut c = Self {
             reader: BufReader::new(reader),
             writer,
@@ -91,6 +104,9 @@ impl BlockingQmp {
         };
         let _greeting = c.read_json_line()?;
         c.execute("qmp_capabilities", None)?;
+        if let Some(done) = handshake {
+            let _ = done.send(());
+        }
         Ok(c)
     }
 
@@ -548,6 +564,45 @@ mod tests {
         let _ = c.execute("quit", None);
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A QEMU busy with another client accepts but never greets: the connect gives up and its
+    /// `wsl.exe` relay exits. Needs WSL 2 with python3.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn wsl_relay_without_greeting_times_out_and_exits() {
+        let sock = format!(".orchard/run/qmp-silent-{}.sock", std::process::id());
+        let server = r#"
+import os, socket, sys, time
+p = sys.argv[1]
+os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+if os.path.exists(p): os.unlink(p)
+s = socket.socket(socket.AF_UNIX); s.bind(p); s.listen(8)
+print('ready', flush=True)
+time.sleep(40)
+os.unlink(p)
+"#;
+        let mut srv = std::process::Command::new("wsl")
+            .args(["--cd", "~", "-e", "python3", "-c", server, &sock])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(srv.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        let count = || {
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &format!("(Get-CimInstance Win32_Process -Filter \"Name='wsl.exe'\" | Where-Object {{ $_.CommandLine -match 'UNIX-CONNECT' -and $_.CommandLine -match 'qmp-silent-{}' }}).Count", std::process::id())])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().unwrap_or(0)
+        };
+        let started = std::time::Instant::now();
+        assert!(BlockingQmp::connect(&QmpEndpoint::WslUnix(sock)).is_err());
+        assert!(started.elapsed() < IO_TIMEOUT + Duration::from_secs(5), "{:?}", started.elapsed());
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(count(), 0, "the relay is gone");
+        let _ = srv.kill();
     }
 
     /// Needs WSL 2 with python3: `cargo test -p wsm-hypervisor -- --ignored wsl_relay`.

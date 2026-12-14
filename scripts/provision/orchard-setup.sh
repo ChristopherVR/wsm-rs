@@ -69,7 +69,10 @@ orchard_pick_target() {
 
 # Apple's full installer, downloaded once on the host by `wsm install-os` and attached as a raw
 # disk of exactly $1 bytes (rounded up to a sector): copy it to Macintosh HD and expand it there,
-# so the installation needs no download. `installer` checks the package's Apple signature.
+# so the installation needs no download. `installer` checks the package's Apple signature and
+# writes the app. The package's only script then hard-links the package itself into the app as
+# Contents/SharedSupport/SharedSupport.dmg (the package doubles as that disk image); it fails
+# in Recovery, so that step is done here.
 # Exit 3: no such disk (Recovery's own installer downloads macOS instead).
 orchard_stage_installer() {
     orchard_pick_target || { orchard_log "Macintosh HD is not mounted and writable"; return 1; }
@@ -89,10 +92,19 @@ orchard_stage_installer() {
     G=$(stat -f %z "$P" 2>/dev/null)
     [ "$G" = "$N" ] || { orchard_log "copied ${G:-0} of $N bytes"; rm -f "$P"; return 1; }
     orchard_log "expanding the installer"
-    installer -pkg "$P" -target "$V"
-    c=$?
+    installer -pkg "$P" -target "$V" || orchard_log "installer reported an error (its script cannot run in Recovery)"
+    A=
+    for a in "$V"/Applications/Install\ macOS*.app; do
+        [ -x "$a/Contents/Resources/startosinstall" ] && A=$a
+    done
+    [ -n "$A" ] || { orchard_log "installer did not write the app"; rm -f "$P"; return 1; }
+    D="$A/Contents/SharedSupport"
+    mkdir -p "$D" && chmod 755 "$D"
+    [ -s "$D/SharedSupport.dmg" ] || ln -f "$P" "$D/SharedSupport.dmg" || return 1
+    chmod 644 "$D/SharedSupport.dmg"
     rm -f "$P"
-    return $c
+    [ "$(stat -f %z "$D/SharedSupport.dmg")" = "$N" ] || { orchard_log "SharedSupport.dmg has the wrong size"; return 1; }
+    orchard_log "ready: $A"
 }
 
 # A = the installer app with the command-line installer. The full installer expanded on

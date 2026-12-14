@@ -95,7 +95,9 @@ b=$(diskutil info $d|sed -n 's/.*Disk Size:.*(\\([0-9]*\\) Bytes).*/\\1/p');\
 [ \"${{b:-0}}\" -ge {bytes} ]&&[ \"${{b:-0}}\" -lt {end} ]&&S=$d;done;[ -n \"$S\" ]||exit 3;\
 ls \"$V\"/Applications/Install\\ macOS*.app/Contents/SharedSupport/SharedSupport.dmg&&exit 0;\
 P=\"$V/OrchardInstallAssistant.pkg\";dd if=/dev/r${{S#/dev/}} bs=8m|head -c {bytes} >\"$P\";\
-[ \"$(stat -f %z \"$P\")\" = {bytes} ]&&installer -pkg \"$P\" -target \"$V\";c=$?;rm -f \"$P\";exit $c",
+[ \"$(stat -f %z \"$P\")\" = {bytes} ]||exit 1;installer -pkg \"$P\" -target \"$V\";\
+A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app|tail -1);[ -x \"$A/Contents/Resources/startosinstall\" ]||exit 1;\
+mkdir -p \"$A/Contents/SharedSupport\";ln -f \"$P\" \"$A/Contents/SharedSupport/SharedSupport.dmg\"&&rm -f \"$P\"",
             end = bytes + 512
         ),
         (Step::StartInstall, true) => from_stick("orchard_start_install"),
