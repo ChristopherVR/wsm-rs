@@ -195,6 +195,12 @@ pub struct VmConfig {
     /// (like WSL's `localhostForwarding`). Ports already in use on the host are skipped.
     #[serde(default = "default_true")]
     pub localhost_forwarding: bool,
+    /// Make `kern.hv_vmm_present` read 0 in macOS, through a kernel patch in the OpenCore image.
+    /// macOS 14 and later refuse Apple Account sign-in (iCloud, Messages, FaceTime, the App
+    /// Store) on a machine that reports a hypervisor. Takes effect after
+    /// `wsm setup --rebuild-opencore`.
+    #[serde(default = "default_true")]
+    pub hide_hypervisor: bool,
     /// Enable QEMU I/O threads per VirtIO block device for high disk concurrency.
     pub enable_iothreads: bool,
     /// Pin vCPU threads to host physical cores when supported.
@@ -725,6 +731,7 @@ impl Default for WsmConfig {
                 idle_pause_secs: 300,
                 idle_shutdown_secs: 0,
                 localhost_forwarding: true,
+                hide_hypervisor: true,
                 enable_iothreads: true,
                 pin_vcpus: true,
             },

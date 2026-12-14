@@ -238,12 +238,26 @@ pub fn generate_opencore_config_plist_with(
     identity: &MachineIdentity,
     macos27: bool,
 ) -> Result<Vec<u8>> {
+    generate_opencore_config_plist_opts(sample_plist, identity, macos27, true)
+}
+
+/// [`generate_opencore_config_plist_with`]; `hide_hypervisor` adds [`hide_vmm_patches`]
+/// (`vm.hide_hypervisor`).
+pub fn generate_opencore_config_plist_opts(
+    sample_plist: &[u8],
+    identity: &MachineIdentity,
+    macos27: bool,
+    hide_hypervisor: bool,
+) -> Result<Vec<u8>> {
     let mut root = Value::from_reader(Cursor::new(sample_plist))
         .context("OpenCorePkg Sample.plist is not a valid property list")?;
     let dict = root
         .as_dictionary_mut()
         .context("OpenCorePkg Sample.plist root is not a dictionary")?;
     apply_orchard_config(dict, identity)?;
+    if !hide_hypervisor {
+        set_kernel_patches(dict, Vec::new())?;
+    }
     if macos27 {
         apply_macos27_boot_config(dict)?;
     }
@@ -565,6 +579,11 @@ pub fn apply_macos27_sip(root: &mut Dictionary) -> Result<()> {
     Ok(())
 }
 
+fn set_kernel_patches(root: &mut Dictionary, patches: Vec<Value>) -> Result<()> {
+    dict(root, "Kernel")?.insert("Patch".into(), Value::Array(patches));
+    Ok(())
+}
+
 /// Kernel patches that make `kern.hv_vmm_present` read 0.
 ///
 /// Since macOS 14 the Apple Account service (akd) refuses to provision a machine that reports a
@@ -728,9 +747,11 @@ pub async fn ensure_release_zip(cache_dir: &Path) -> Result<PathBuf> {
 pub fn build_opencore_image(
     zip_bytes: &[u8],
     identity: &MachineIdentity,
+    hide_hypervisor: bool,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let payload = extract_payload(zip_bytes)?;
-    let config = generate_opencore_config_plist(&payload.sample_plist, identity)?;
+    let config =
+        generate_opencore_config_plist_opts(&payload.sample_plist, identity, false, hide_hypervisor)?;
     let mut files = payload.files;
     files.push((CONFIG_PATH.to_string(), config.clone()));
     files.push((
@@ -743,7 +764,7 @@ pub fn build_opencore_image(
 
 /// Build the OpenCore boot disk at `output` from the release archive at `zip_path`, keeping the
 /// machine identity of an image already at `output`. The file is replaced atomically.
-pub fn write_opencore_image(zip_path: &Path, output: &Path) -> Result<()> {
+pub fn write_opencore_image(zip_path: &Path, output: &Path, hide_hypervisor: bool) -> Result<()> {
     let zip_bytes = std::fs::read(zip_path)
         .with_context(|| format!("failed to read {}", zip_path.display()))?;
     if sha256_hex(&zip_bytes) != OPENCORE_RELEASE_SHA256 {
@@ -756,7 +777,7 @@ pub fn write_opencore_image(zip_path: &Path, output: &Path) -> Result<()> {
         Some(id) => id,
         None => MachineIdentity::generate()?,
     };
-    let (image, _) = build_opencore_image(&zip_bytes, &identity)?;
+    let (image, _) = build_opencore_image(&zip_bytes, &identity, hide_hypervisor)?;
     let dir = output
         .parent()
         .context("OpenCore image path has no parent directory")?;
@@ -794,11 +815,12 @@ pub fn opencore_image_target(configured: &Path) -> PathBuf {
 
 /// Make sure a bootable OpenCore image exists. Nothing is built while `configured` exists
 /// (unless `rebuild`); otherwise the image is built from the pinned OpenCorePkg release,
-/// downloaded into `cache_dir` on first use.
+/// downloaded into `cache_dir` on first use. `hide_hypervisor`: `vm.hide_hypervisor`.
 pub async fn ensure_opencore_image(
     configured: &Path,
     cache_dir: &Path,
     rebuild: bool,
+    hide_hypervisor: bool,
 ) -> Result<OpenCoreImageStatus> {
     if !rebuild && configured.is_file() {
         return Ok(OpenCoreImageStatus {
@@ -815,7 +837,8 @@ pub async fn ensure_opencore_image(
     }
     let zip_path = ensure_release_zip(cache_dir).await?;
     let out = target.clone();
-    tokio::task::spawn_blocking(move || write_opencore_image(&zip_path, &out)).await??;
+    tokio::task::spawn_blocking(move || write_opencore_image(&zip_path, &out, hide_hypervisor))
+        .await??;
     Ok(OpenCoreImageStatus {
         path: target,
         built: true,
@@ -824,7 +847,11 @@ pub async fn ensure_opencore_image(
 
 /// Generate the `config.plist` Orchard would put into a new image (identity taken from the
 /// existing raw image at `existing_image` when there is one). Downloads the release on first use.
-pub async fn render_config_plist(existing_image: &Path, cache_dir: &Path) -> Result<Vec<u8>> {
+pub async fn render_config_plist(
+    existing_image: &Path,
+    cache_dir: &Path,
+    hide_hypervisor: bool,
+) -> Result<Vec<u8>> {
     let zip_path = ensure_release_zip(cache_dir).await?;
     let zip_bytes = std::fs::read(&zip_path)?;
     let payload = extract_payload(&zip_bytes)?;
@@ -832,7 +859,7 @@ pub async fn render_config_plist(existing_image: &Path, cache_dir: &Path) -> Res
         Some(id) => id,
         None => MachineIdentity::generate()?,
     };
-    generate_opencore_config_plist(&payload.sample_plist, &identity)
+    generate_opencore_config_plist_opts(&payload.sample_plist, &identity, false, hide_hypervisor)
 }
 
 #[cfg(test)]
@@ -936,6 +963,18 @@ mod tests {
         assert_eq!(plain, off);
         let v = Value::from_reader(Cursor::new(&plain)).unwrap();
         assert!(get(&v, &["Misc", "Boot"]).as_dictionary().unwrap().get("InstanceIdentifier").is_none());
+    }
+
+    #[test]
+    fn hide_hypervisor_can_be_turned_off() {
+        let id = MachineIdentity::generate().unwrap();
+        let patches = |hide: bool| {
+            let xml = generate_opencore_config_plist_opts(FAKE_SAMPLE.as_bytes(), &id, false, hide).unwrap();
+            let v = Value::from_reader(Cursor::new(xml)).unwrap();
+            get(&v, &["Kernel", "Patch"]).as_array().unwrap().len()
+        };
+        assert_eq!(patches(true), 2);
+        assert_eq!(patches(false), 0);
     }
 
     #[test]
@@ -1147,7 +1186,7 @@ mod tests {
     fn builds_image_from_release_zip() {
         let zip = fake_release_zip();
         let id = MachineIdentity::generate().unwrap();
-        let (mut img, config) = build_opencore_image(&zip, &id).unwrap();
+        let (mut img, config) = build_opencore_image(&zip, &id, true).unwrap();
         assert_eq!(img.len() as u64, OPENCORE_IMAGE_BYTES);
         let read = |img: &mut Vec<u8>, p: &str| efi_image::read_esp_file(img, p).unwrap();
         assert_eq!(read(&mut img, "EFI/BOOT/BOOTx64.efi"), b"bootx64");
@@ -1188,7 +1227,7 @@ mod tests {
         let zip_path = dir.join(OPENCORE_RELEASE_FILE);
         std::fs::write(&zip_path, fake_release_zip()).unwrap();
         let out = dir.join("OpenCore.img");
-        let err = write_opencore_image(&zip_path, &out)
+        let err = write_opencore_image(&zip_path, &out, true)
             .unwrap_err()
             .to_string();
         assert!(err.contains("does not match"), "{err}");
@@ -1196,7 +1235,7 @@ mod tests {
 
         // An image built earlier keeps its SMBIOS identity across a rebuild.
         let id = MachineIdentity::generate().unwrap();
-        let (img, _) = build_opencore_image(&fake_release_zip(), &id).unwrap();
+        let (img, _) = build_opencore_image(&fake_release_zip(), &id, true).unwrap();
         std::fs::write(&out, img).unwrap();
         assert_eq!(MachineIdentity::from_image(&out), Some(id));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1225,7 +1264,7 @@ mod tests {
         let out_dir = PathBuf::from(std::env::var("WSM_OC_OUT").unwrap());
         std::fs::create_dir_all(&out_dir).unwrap();
         let out = out_dir.join("OpenCore.img");
-        write_opencore_image(&zip, &out).unwrap();
+        write_opencore_image(&zip, &out, true).unwrap();
         let mut img = std::fs::read(&out).unwrap();
         let config = efi_image::read_esp_file(&mut img, CONFIG_PATH).unwrap();
         std::fs::write(out_dir.join("config.plist"), config).unwrap();
