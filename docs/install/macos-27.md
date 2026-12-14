@@ -50,7 +50,7 @@ The `fixconfig` changes to macOS 27's OpenCore configuration are the ones WSM ma
 - About **100 GB free** on the drive holding the disk image, and about **40 GB free inside macOS 26** (macOS 27's volumes go into the same disk).
 - **Apple's Kernel Debug Kit** `Kernel_Debug_Kit_27.2_build_26B123.dmg`. Download it yourself from [developer.apple.com/download/all](https://developer.apple.com/download/all/) (free Apple Developer sign-in) and pass it with `--kdk`. Its SHA-256 must be `c582c072188a15d8dbe0b878ab84563af8fb2baa25da2ea9565140de3df2228c`. Orchard does not download the KDK and does not let Liberator fetch it from another host.
 
-`wsm macos27 status` lists every requirement, the step progress and the files the build keeps.
+`wsm macos27 status` shows build progress, the selected OpenCore image, the version reported by orchard-agent, GPU losses and the files the build keeps. Before the build finishes it also lists the requirements.
 
 ## Running it
 
@@ -82,7 +82,19 @@ macOS 27 built this way runs with **SIP lowered** (`csr-active-config` `0x00000A
 
 ## Recovery
 
-macOS 27's OpenCore configuration cannot start Recovery (it stops on the verbose text screen). The build therefore keeps an unchanged copy of macOS 26's OpenCore image, `OpenCore-macos26-recovery.<ext>`, next to the build state. To start Recovery, point `vm.opencore_image` at that copy, run `wsm --shutdown`, start macOS, and afterwards point it back at `OpenCore-macos27.<ext>`. `wsm macos27 status` prints both paths.
+The build saves the original macOS 26 OpenCore image for Recovery. To select that image, shut down Orchard and run the following commands.
+
+```powershell
+wsm --shutdown
+wsm macos27 boot-image recovery
+wsm start
+```
+
+When finished, run `wsm --shutdown`, then `wsm macos27 boot-image system` and `wsm start`. The selector updates `vm.opencore_image` for the chosen instance. It leaves the disk and both saved images unchanged. The generic `wsm setup --rebuild-opencore` command refuses to overwrite these images.
+
+### Graphics recovery
+
+Orchard requires reims-vgpu on WHPX for the macOS 27 system image. After a device loss, wsmd requests an orderly shutdown and retries on the GPU up to three times in a rolling 24-hour period. On the fourth loss it requests shutdown and stops retrying. If the guest does not shut down, the watchdog leaves the process running. Check `wsm doctor` and `wsm diagnostics` before trying again. Use `wsm gpu reset` to clear the selected instance's retry history after correcting the problem.
 
 ## Known limitations
 

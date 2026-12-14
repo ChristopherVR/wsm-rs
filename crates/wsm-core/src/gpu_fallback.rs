@@ -142,6 +142,8 @@ pub enum GpuAction {
     RestartOnGpu,
     /// Record the fallback and restart on basic graphics.
     UseBasic,
+    /// The guest requires the GPU, so basic graphics would leave it unbootable.
+    Shutdown,
     /// Nothing Orchard can fix (no Vulkan driver): the start error says what to install.
     TellUser,
 }
@@ -152,6 +154,18 @@ pub fn gpu_action(fault: GpuFault, losses: u32) -> GpuAction {
         GpuFault::DeviceLost if losses <= 1 => GpuAction::RestartOnGpu,
         GpuFault::DeviceLost | GpuFault::BelowFloor => GpuAction::UseBasic,
         GpuFault::NoVulkan => GpuAction::TellUser,
+    }
+}
+
+/// A converted guest cannot use the SVGA fallback, including during first boot.
+pub fn recovery_action(fault: GpuFault, losses: u32, needs_gpu: bool) -> GpuAction {
+    if !needs_gpu {
+        return gpu_action(fault, losses);
+    }
+    match fault {
+        GpuFault::None => GpuAction::Nothing,
+        GpuFault::DeviceLost if losses <= 3 => GpuAction::RestartOnGpu,
+        _ => GpuAction::Shutdown,
     }
 }
 
@@ -173,6 +187,7 @@ pub struct FallbackRecord {
 pub struct GpuFallbackState {
     pub device_losses: u32,
     pub last_loss: u64,
+    pub recent_losses: Vec<u64>,
     pub fallback: Option<FallbackRecord>,
 }
 
@@ -196,10 +211,13 @@ impl GpuFallbackState {
 
     /// Count a device loss at `now` and return how many fell in the last day.
     pub fn record_loss(&mut self, now: u64) -> u32 {
-        if now.saturating_sub(self.last_loss) > LOSS_WINDOW_SECS {
-            self.device_losses = 0;
+        // Old state only recorded the last timestamp. Preserve its retry budget.
+        if self.recent_losses.is_empty() && self.device_losses > 0 {
+            self.recent_losses.resize(self.device_losses.min(4) as usize, self.last_loss);
         }
-        self.device_losses += 1;
+        self.recent_losses.retain(|&time| now.saturating_sub(time) <= LOSS_WINDOW_SECS);
+        self.recent_losses.push(now);
+        self.device_losses = self.recent_losses.len() as u32;
         self.last_loss = now;
         self.device_losses
     }
@@ -269,6 +287,17 @@ mod tests {
     }
 
     #[test]
+    fn macos27_never_restarts_on_svga() {
+        for count in 1..=3 {
+            assert_eq!(recovery_action(GpuFault::DeviceLost, count, true), GpuAction::RestartOnGpu);
+        }
+        for fault in [GpuFault::DeviceLost, GpuFault::BelowFloor, GpuFault::NoVulkan] {
+            assert_eq!(recovery_action(fault, 4, true), GpuAction::Shutdown);
+        }
+        assert_eq!(recovery_action(GpuFault::DeviceLost, 2, false), GpuAction::UseBasic);
+    }
+
+    #[test]
     fn restart_once_then_switch() {
         assert_eq!(gpu_action(GpuFault::None, 5), GpuAction::Nothing);
         assert_eq!(gpu_action(GpuFault::DeviceLost, 1), GpuAction::RestartOnGpu);
@@ -282,7 +311,8 @@ mod tests {
         let mut s = GpuFallbackState::default();
         assert_eq!(s.record_loss(1_000), 1);
         assert_eq!(s.record_loss(1_000 + 3600), 2);
-        assert_eq!(s.record_loss(1_000 + 3600 + LOSS_WINDOW_SECS + 1), 1);
+        assert_eq!(s.record_loss(1_000 + LOSS_WINDOW_SECS + 1), 2);
+        assert_eq!(s.record_loss(1_000 + LOSS_WINDOW_SECS * 2 + 2), 1);
     }
 
     #[test]

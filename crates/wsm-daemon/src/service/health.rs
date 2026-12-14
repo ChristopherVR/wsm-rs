@@ -1,0 +1,279 @@
+//! Follow a single QEMU launch. Never force-kill a guest for a watchdog decision.
+use super::{WsmDaemon, epoch_secs};
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::time::Duration;
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use tracing::warn;
+use wsm_core::gpu_fallback::{
+    GpuAction, GpuFallbackState, GpuFault, GraphicsChoice, gpu_fault_in_log, recovery_action,
+};
+use wsm_hypervisor::{QmpClient, VmBackendKind, VmState};
+
+/// Snapshot the end so even a continuously writing driver cannot keep us here.
+/// Re-read enough bytes to match markers split across polls or buffers.
+fn scan(mut file: impl Read + Seek, offset: u64) -> std::io::Result<(u64, GpuFault)> {
+    const OVERLAP: usize = 64;
+    let end = file.seek(SeekFrom::End(0))?;
+    if offset == end {
+        return Ok((end, GpuFault::None));
+    }
+    let start = if offset > end {
+        0
+    } else {
+        offset.saturating_sub(OVERLAP as u64)
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let mut input = file.take(end - start);
+    let mut buf = vec![0; 65536 + OVERLAP];
+    let mut carry = 0;
+    let mut latest = GpuFault::None;
+    loop {
+        let n = input.read(&mut buf[carry..])?;
+        if n == 0 {
+            break;
+        }
+        let size = carry + n;
+        let found = gpu_fault_in_log(&String::from_utf8_lossy(&buf[..size]));
+        if found != GpuFault::None {
+            latest = found;
+        }
+        carry = size.min(OVERLAP);
+        buf.copy_within(size - carry..size, 0);
+    }
+    Ok((end - input.limit(), latest))
+}
+
+#[derive(Default)]
+struct Pressure {
+    consecutive: u8,
+}
+
+impl Pressure {
+    // Require both substantial excess resident memory and low host headroom on
+    // two polls. Normal allocation of the guest's configured RAM is expected.
+    fn observe(&mut self, guest: u64, rss: u64, available: u64) -> bool {
+        if rss >= guest.saturating_add(4096.max(guest / 2)) && available < 2048 {
+            self.consecutive = self.consecutive.saturating_add(1);
+        } else {
+            self.consecutive = 0;
+        }
+        self.consecutive >= 2
+    }
+}
+
+fn memory(pid: u32) -> Option<(u64, u64)> {
+    let pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+    sys.refresh_memory();
+    Some((
+        sys.process(pid)?.memory() >> 20,
+        sys.available_memory() >> 20,
+    ))
+}
+
+/// Read both counters in the guest's host distribution. Never use the
+/// Windows relay's working set as an estimate of the Linux process.
+async fn wsl_memory(pid_file: &str) -> Option<(u64, u64)> {
+    let mut cmd = tokio::process::Command::from(wsm_core::wsl::command());
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let script = r#"
+        pid=$(cat "$1") || exit 1
+        case "$pid" in ''|*[!0-9]*) exit 1 ;; esac
+        case "$(cat "/proc/$pid/comm")" in qemu-system-*) ;; *) exit 1 ;; esac
+        awk '/^VmRSS:/ { print $2 } /^MemAvailable:/ { print $2 }' "/proc/$pid/status" /proc/meminfo
+    "#;
+    cmd.args([
+        "--cd",
+        "~",
+        "-e",
+        "sh",
+        "-c",
+        script,
+        "orchard-memory",
+        pid_file,
+    ])
+    .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(4), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut kib = std::str::from_utf8(&output.stdout).ok()?.split_whitespace();
+    Some((
+        kib.next()?.parse::<u64>().ok()? / 1024,
+        kib.next()?.parse::<u64>().ok()? / 1024,
+    ))
+}
+
+impl WsmDaemon {
+    pub(super) async fn watch_health(self: Arc<Self>) {
+        let mut launch = 0;
+        let mut offset = 0;
+        let mut pressure = Pressure::default();
+        let mut handled = false;
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let st = self.vm.status();
+            let (graphics, generation) = self.vm.launched_graphics();
+            if launch != generation {
+                launch = generation;
+                offset = 0;
+                pressure = Pressure::default();
+                handled = false;
+            }
+            if !matches!(st.state, VmState::Running | VmState::Error) {
+                pressure = Pressure::default();
+                continue;
+            }
+            if let Some(pid) = st.pid {
+                let sample = if st.backend == VmBackendKind::QemuWslKvm {
+                    wsl_memory(&self.config.daemon.wsl_pid_file()).await
+                } else {
+                    tokio::task::spawn_blocking(move || memory(pid))
+                        .await
+                        .ok()
+                        .flatten()
+                };
+                if let Some((rss, available)) = sample {
+                    if pressure.observe(st.memory_mb, rss, available)
+                        && self.vm.status().pid == Some(pid)
+                    {
+                        warn!(
+                            pid,
+                            rss, available, "QEMU memory pressure (MiB), requesting guest shutdown"
+                        );
+                        self.health_shutdown(launch).await;
+                        pressure = Pressure::default();
+                        handled = true;
+                        continue;
+                    }
+                } else {
+                    pressure = Pressure::default();
+                }
+            }
+            if handled || graphics != Some(GraphicsChoice::Reims) {
+                continue;
+            }
+            let path = self.config.data_dir().join("logs/qemu.log");
+            let Ok(Ok((next, fault))) =
+                tokio::task::spawn_blocking(move || scan(std::fs::File::open(path)?, offset)).await
+            else {
+                continue;
+            };
+            offset = next;
+            if fault == GpuFault::None || self.vm.launched_graphics().1 != launch {
+                continue;
+            }
+            handled = true;
+            let path = self.config.gpu_state_path();
+            let mut record = GpuFallbackState::load(&path);
+            let now = epoch_secs();
+            let losses = if fault == GpuFault::DeviceLost {
+                record.record_loss(now)
+            } else {
+                0
+            };
+            let mut action = recovery_action(fault, losses, self.config.uses_macos27());
+            if action == GpuAction::UseBasic {
+                if self.config.gpu.backend == wsm_core::GpuBackendKind::Reims {
+                    action = GpuAction::TellUser;
+                } else {
+                    let reason = if fault == GpuFault::DeviceLost {
+                        "device-lost"
+                    } else {
+                        "below-floor"
+                    };
+                    record.record_fallback(reason, now);
+                }
+            }
+            if let Err(e) = record.save(&path) {
+                warn!(error = %e, "cannot persist GPU retry budget, stopping automatic restarts");
+                action = GpuAction::Shutdown;
+            }
+            warn!(?fault, losses, ?action, "GPU fault");
+            if matches!(action, GpuAction::Nothing | GpuAction::TellUser) {
+                continue;
+            }
+            if self.vm.status().state == VmState::Running && !self.health_shutdown(launch).await {
+                continue;
+            }
+            if action != GpuAction::Shutdown
+                && self.vm.launched_graphics().1 == launch
+                && matches!(self.vm.status().state, VmState::Stopped | VmState::Error)
+                && let Err(e) = self.vm.start().await
+            {
+                warn!(error = %e, "restart after GPU fault failed");
+            }
+        }
+    }
+
+    /// Ask for an orderly stop only. Do not use the normal stop timeout's kill path.
+    async fn health_shutdown(&self, launch: u64) -> bool {
+        if self.vm.launched_graphics().1 != launch {
+            return false;
+        }
+        if !self.request_guest_shutdown().await
+            && self.vm.launched_graphics().1 == launch
+            && let Ok(mut qmp) = QmpClient::connect(&self.vm.qmp_endpoint()).await
+        {
+            let _ = qmp.system_powerdown().await;
+        }
+        for _ in 0..90 {
+            if self.vm.launched_graphics().1 != launch {
+                return false;
+            }
+            if matches!(self.vm.status().state, VmState::Stopped | VmState::Error) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        warn!("macOS has not shut down. Check the guest before restarting");
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn scan_detects_buried_split_and_newer_faults() {
+        let mut data = vec![0xff; 65530];
+        data.extend_from_slice(b"(rt-device-lost)");
+        data.resize(500_000, 0);
+        let (offset, fault) = scan(Cursor::new(&data), 0).unwrap();
+        assert_eq!(fault, GpuFault::DeviceLost);
+        assert_eq!(scan(Cursor::new(&data), offset).unwrap().1, GpuFault::None);
+        data.extend_from_slice(b"vkCreateInstance failed");
+        assert_eq!(
+            scan(Cursor::new(&data), offset + 5).unwrap().1,
+            GpuFault::NoVulkan
+        );
+        assert_eq!(
+            scan(Cursor::new(b"rt-refused-no-device"), offset)
+                .unwrap()
+                .1,
+            GpuFault::BelowFloor
+        );
+    }
+
+    #[test]
+    fn memory_guard_needs_sustained_excess_and_pressure() {
+        let mut guard = Pressure::default();
+        assert!(!guard.observe(8192, 8192, 512));
+        assert!(!guard.observe(8192, 13000, 512));
+        assert!(!guard.observe(8192, 13000, 4096));
+        assert!(!guard.observe(8192, 13000, 512));
+        assert!(guard.observe(8192, 13000, 512));
+    }
+}

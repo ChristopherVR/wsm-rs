@@ -15,6 +15,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Test WinGet release scripts with mocked GitHub calls
+        shell: pwsh
+        run: |
+          ./scripts/test-close-superseded-winget-prs.ps1
+          ./scripts/test-reply-winget-cla.ps1
+
+      - name: Test macOS 27 guest helpers
+        run: bash scripts/test-macos27.sh
+
       - name: Verify zero em-dashes across repository
         run: |
           if grep -rn --include="*.md" --include="*.rs" --include="*.toml" --include="*.yml" $'\xe2\x80\x94' .; then

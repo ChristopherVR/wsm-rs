@@ -49,6 +49,11 @@ pub enum Macos27Command {
     },
     /// Show the build's step progress and what it needs.
     Status,
+    /// Select a saved OpenCore image for the next start, after wsm --shutdown.
+    BootImage {
+        #[arg(value_enum)]
+        image: BootImage,
+    },
     /// Delete macOS 26 from the disk once macOS 27 works (about 60 GB; keeps 26's Recovery).
     #[command(name = "remove-26")]
     Remove26 {
@@ -59,6 +64,12 @@ pub enum Macos27Command {
         #[arg(long)]
         password: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum BootImage {
+    System,
+    Recovery,
 }
 
 // ---- Pinned values (from WSM 0.2.7 `wsm27-build.sh`) ---------------------------------------
@@ -611,12 +622,7 @@ pub struct BuildPaths {
 
 /// The build's files for a configuration.
 pub fn build_paths(config: &WsmConfig) -> BuildPaths {
-    let image = &config.vm.disk_image;
-    let stem = image.file_stem().and_then(|s| s.to_str()).unwrap_or("macos");
-    let dir = image
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!("{stem}-macos27"));
+    let dir = config.macos27_dir();
     let ext = config
         .vm
         .opencore_image
@@ -678,6 +684,9 @@ fn free_gib(path: &Path) -> Option<u64> {
 
 fn reims_vgpu_active(config: &WsmConfig) -> bool {
     config.vm.reims_rom.as_deref().is_some_and(Path::is_file)
+        && config.gpu.backend != wsm_core::GpuBackendKind::Basic
+        && (config.gpu.backend == wsm_core::GpuBackendKind::Reims
+            || wsm_core::gpu_fallback::GpuFallbackState::load(&config.gpu_state_path()).fallback.is_none())
         && detect_host_capabilities().hypervisor != HypervisorKind::WslKvm
 }
 
@@ -755,6 +764,12 @@ impl Guest {
         let mut env = vec![("ORCHARD_SUDO_PW", self.password.as_str())];
         env.extend_from_slice(extra_env);
         let r = self.agent.exec_shell_env(&cmd, &env, timeout)?;
+        if r.timed_out {
+            bail!("{script} timed out after {} seconds", timeout.as_secs());
+        }
+        if r.exit_code != 0 && !r.stdout.contains("ORCHARD27-BUILD: FAIL") && script != REMOVE_SCRIPT {
+            bail!("{script} exited with code {}: {} {}", r.exit_code, r.stdout.trim(), r.stderr.trim());
+        }
         Ok(r.stdout)
     }
 
@@ -885,11 +900,37 @@ fn admin_password(given: Option<String>) -> Result<String> {
 pub async fn run(config: WsmConfig, cfg_path: &Path, cmd: Macos27Command) -> Result<()> {
     match cmd {
         Macos27Command::Status => status(&config).await,
+        Macos27Command::BootImage { image } => {
+            let paths = build_paths(&config);
+            let _lock = BuildLock::take(&paths.lock)?;
+            if vm_state(&config).await.is_some() || AgentClient::new(&config.daemon.guest_agent_addr).ping()
+                || crate::instance_qmp_alive(&config.daemon)
+            {
+                bail!("run 'wsm --shutdown' before switching boot images");
+            }
+            let mut config = config;
+            select_image(&mut config, &paths, image)?;
+            config.save(cfg_path)?;
+            println!("Next boot uses {}. Run 'wsm start' when ready.", config.vm.opencore_image.display());
+            Ok(())
+        }
         Macos27Command::Build { kdk, accept_liberator_license, password } => {
             build(config, cfg_path, kdk, accept_liberator_license, password).await
         }
         Macos27Command::Remove26 { yes, password } => remove_26(&config, yes, password).await,
     }
+}
+
+fn select_image(config: &mut WsmConfig, paths: &BuildPaths, image: BootImage) -> Result<()> {
+    let selected = match image {
+        BootImage::System => &paths.working_opencore,
+        BootImage::Recovery => &paths.recovery_opencore,
+    };
+    if !selected.is_file() || selected.metadata()?.len() == 0 {
+        bail!("no usable saved boot image at {}", selected.display());
+    }
+    config.vm.opencore_image = selected.clone();
+    Ok(())
 }
 
 async fn status(config: &WsmConfig) -> Result<()> {
@@ -906,6 +947,12 @@ async fn status(config: &WsmConfig) -> Result<()> {
         ),
     };
     println!("  State: {state_text}");
+    println!("  Selected boot image: {}", config.vm.opencore_image.display());
+    let gpu = wsm_core::gpu_fallback::GpuFallbackState::load(&config.gpu_state_path());
+    if gpu.fallback.is_some() || config.gpu.backend == wsm_core::GpuBackendKind::Basic {
+        println!("  Basic graphics cannot boot macOS 27. Check 'wsm doctor' and the GPU backend.");
+    }
+    println!("  Recorded GPU losses: {}", gpu.device_losses);
     println!("  Liberator: {LIBERATOR_RELEASE_URL} (PolyForm Noncommercial 1.0.0, downloaded inside macOS)");
     println!("  Kernel Debug Kit: {KDK_FILE}, SHA-256 {KDK_SHA256}");
     println!("\nSteps:");
@@ -942,9 +989,12 @@ async fn status(config: &WsmConfig) -> Result<()> {
             None => KdkCheck::NotGiven,
         },
     };
-    println!("\nRequirements:");
-    for c in check_requirements(&req) {
-        println!("  [{}] {}", if c.ok { "ok" } else { "--" }, c.text);
+    println!("  Running macOS: {}", req.macos_version.as_deref().unwrap_or("agent unavailable"));
+    if state.state != RunState::Done {
+        println!("\nBuild requirements:");
+        for c in check_requirements(&req) {
+            println!("  [{}] {}", if c.ok { "ok" } else { "--" }, c.text);
+        }
     }
     if state.state == RunState::Done && req.macos_version.as_deref().is_some_and(|v| v.starts_with("26.")) {
         println!("  Note: macOS 26 is running although the build is done (Recovery image in use?).");
@@ -962,11 +1012,7 @@ async fn status(config: &WsmConfig) -> Result<()> {
         show("OpenCore before build", o);
     }
     if paths.recovery_opencore.is_file() {
-        println!(
-            "\nRecovery: macOS 27's OpenCore configuration cannot start Recovery. To start macOS 26's\n\
-             Recovery, set vm.opencore_image to the \"macOS 26 Recovery\" file above, run `wsm --shutdown`\n\
-             and start macOS, then set it back to the macOS 27 file when you are done."
-        );
+        println!("After 'wsm --shutdown', select 'wsm macos27 boot-image recovery' for macOS 26 Recovery or 'wsm macos27 boot-image system' to return.");
     }
     Ok(())
 }
@@ -1007,6 +1053,13 @@ async fn build(
     state.save(&paths.state)?;
 
     let guest = Guest::new(&config, admin_password(password)?);
+    if start > 0 && config.vm.opencore_image == paths.recovery_opencore {
+        bail!("select 'wsm macos27 boot-image system' before resuming the build");
+    }
+    if start > 0 && STEPS[start].id != "firstboot" {
+        // A resumed step may be waiting on a stopped or auto-paused VM.
+        start_vm(&config).await?;
+    }
     if start > 0 && guest.agent.ping() {
         // Catch a wrong password now rather than as a script that never answers.
         guest.check_sudo()?;
@@ -1183,9 +1236,9 @@ async fn finish(
 ) -> Result<()> {
     if config.vm.work_disk.is_none() {
         // Finished already (interrupted after the work disk was removed).
-        if let Some(v) = guest.version().filter(|v| is_macos27_or_later(v)) {
-            state.macos27_version = Some(v);
-        }
+        let v = wait_for_macos(guest, 30).await.filter(|v| is_macos27_or_later(v))
+            .context("cannot confirm macOS 27 after detaching the work disk")?;
+        state.macos27_version = Some(v);
         return Ok(());
     }
     match wait_for_macos(guest, 30).await {
@@ -1259,7 +1312,14 @@ async fn guest_step(s: &Step, config: &WsmConfig, state: &BuildState, guest: &Gu
     };
     let (mut attempt, mut reboots, mut rerun_used) = (0u32, 0u32, false);
     loop {
-        let out = guest.run_script(BUILD_SCRIPT, s.id, &env, call_timeout).unwrap_or_default();
+        let out = match guest.run_script(BUILD_SCRIPT, s.id, &env, call_timeout) {
+            Ok(out) => out,
+            Err(e) if attempt >= 3 => return Err(e.context(format!("running {}", s.id))),
+            Err(e) => {
+                eprintln!("  {} did not answer: {e}", s.id);
+                String::new()
+            }
+        };
         match after_run(parse_build_output(&out, s.id).as_ref(), attempt, reboots) {
             AfterRun::Done => return Ok(()),
             AfterRun::Fail(m) => bail!("{m}"),
@@ -1629,6 +1689,25 @@ mod tests {
         assert_eq!(p.working_opencore, p.dir.join("OpenCore-macos27.qcow2"));
         cfg.vm.opencore_image = PathBuf::from("OpenCore.img");
         assert_eq!(build_paths(&cfg).working_opencore, p.dir.join("OpenCore-macos27.img"));
+    }
+
+    #[test]
+    fn recovery_switch_preserves_disk_and_refuses_missing_image() {
+        let dir = std::env::temp_dir().join(format!("orchard-images-{}", std::process::id()));
+        let mut config = WsmConfig::default();
+        config.vm.disk_image = dir.join("test.qcow2");
+        let paths = build_paths(&config);
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        assert!(select_image(&mut config, &paths, BootImage::Recovery).is_err());
+        std::fs::write(&paths.working_opencore, b"system").unwrap();
+        std::fs::write(&paths.recovery_opencore, b"recovery").unwrap();
+        select_image(&mut config, &paths, BootImage::System).unwrap();
+        assert!(config.uses_macos27());
+        select_image(&mut config, &paths, BootImage::Recovery).unwrap();
+        assert!(!config.uses_macos27());
+        assert_eq!(config.vm.disk_image, dir.join("test.qcow2"));
+        assert_eq!(std::fs::read(&paths.working_opencore).unwrap(), b"system");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

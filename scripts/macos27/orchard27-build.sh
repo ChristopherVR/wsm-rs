@@ -80,7 +80,13 @@ background() {
     if [ -f "$S/$STEP.exit" ] && [ "$(cat "$S/$STEP.exit")" = 0 ]; then ok "already done"; fi
     if [ -f "$S/$STEP.pid" ] && kill -0 "$(cat "$S/$STEP.pid")" 2>/dev/null; then say "RUNNING $STEP"; exit 0; fi
     rm -f "$S/$STEP.exit"
-    ( trap '' HUP; cd /tmp; "$@" > "$S/$STEP.log" 2>&1; echo $? > "$S/$STEP.exit" ) > /dev/null 2>&1 < /dev/null &
+    # Isolate steps using set -e or exit so the supervisor always records the result.
+    (
+        trap '' HUP
+        cd /tmp
+        ( "$@" ) > "$S/$STEP.log" 2>&1
+        echo $? > "$S/$STEP.exit.tmp" && mv "$S/$STEP.exit.tmp" "$S/$STEP.exit"
+    ) > /dev/null 2>&1 < /dev/null &
     echo $! > "$S/$STEP.pid"
     disown 2>/dev/null || true
     say "STARTED $STEP"
@@ -147,7 +153,10 @@ do_kdk() {
 
 do_collections() {
     set -e
+    # A resumed build can inherit group-writable directories from the APFS mount.
     mkdir -p -m 700 "$KC" "$KCWORK"
+    chmod go-w "$W"
+    chmod 700 "$KC" "$KCWORK"
     dmg="$KCWORK/$KDK_DMG"
     [ "$(sha "$dmg")" = "$KDK_SHA" ] || { echo "the Kernel Debug Kit is missing or changed (run the kdk step)"; exit 4; }
     mkc="$KIT/laydown/make-kernel-collections.sh"
@@ -166,6 +175,7 @@ do_collections() {
 }
 
 do_laydown() {
+    chmod go-w "$W" || exit 1
     bash "$KIT/laydown/lay-down-27.sh" --work "$LAY" --kernel-collections "$KC" --user "$U" --enable-ssh --apply
 }
 
@@ -214,6 +224,7 @@ prepare)
         diskutil eraseDisk APFS OrchardWork GPT "$disk" >/dev/null || die "could not format the work disk $disk"
     fi
     [ -d "$W" ] || die "the work disk did not mount"
+    chmod go-w "$W" || die "cannot prepare the work volume for kernel collections"
     mkdir -p "$S"
     free=$(df -g "$W" | awk 'NR==2 {print $4}')
     [ "${free:-0}" -ge 60 ] || die "the work disk has only ${free} GB free"

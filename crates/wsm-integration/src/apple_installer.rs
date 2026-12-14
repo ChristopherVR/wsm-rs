@@ -220,6 +220,46 @@ pub async fn latest(release: MacOsRelease) -> Result<FullInstaller> {
     pick(found).with_context(|| format!("could not read the version of any {} installer", release.display_name()))
 }
 
+/// Check a package in place against Apple's current catalog. A copied sidecar alone
+/// cannot establish the release or certify that a transfer completed intact.
+pub async fn verify_local(path: &Path, release: MacOsRelease) -> Result<(PathBuf, u64)> {
+    let path = std::path::absolute(path)?;
+    let meta = std::fs::metadata(&path).with_context(|| format!("opening {}", path.display()))?;
+    ensure!(meta.is_file() && meta.len() > 0, "expected a full InstallAssistant.pkg file");
+    let client = client()?;
+    let catalog = get_small(&client, CATALOG_URL, CATALOG_MAX_BYTES).await?;
+    let mut mismatch = None;
+    for candidate in candidates(&catalog, release)?.into_iter().filter(|c| c.size == meta.len()) {
+        let raw = get_small(&client, &candidate.integrity_url, SMALL_MAX_BYTES).await?;
+        let list = Chunklist::parse(&raw)?;
+        ensure!(list.total_size() == candidate.size, "Apple's catalog and chunklist disagree");
+        let source = path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            verify_reader(std::fs::File::open(source)?, &list)
+        }).await?;
+        match result {
+            Ok(()) => return Ok((path, candidate.size)),
+            Err(e) => mismatch = Some(e),
+        }
+    }
+    if let Some(e) = mismatch {
+        return Err(e.context("the supplied installer failed verification"));
+    }
+    bail!("no {} InstallAssistant.pkg of this size in Apple's current catalog", release.display_name())
+}
+
+fn verify_reader(mut source: impl std::io::Read, chunks: &Chunklist) -> Result<()> {
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut verifier = chunks.verifier();
+    loop {
+        let n = source.read(&mut buffer)?;
+        if n == 0 {
+            return verifier.finish();
+        }
+        verifier.update(&buffer[..n])?;
+    }
+}
+
 /// Metadata kept next to a complete cached installer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedInstaller {
@@ -531,6 +571,10 @@ mod tests {
         raw.extend_from_slice(&digest);
         let c = Chunklist::parse(&raw).unwrap();
         assert_eq!(c.total_size(), 6);
+        verify_reader(&b"abcdef"[..], &c).unwrap();
+        for bad in [b"abcde".as_slice(), b"abcdex", b"abcdefg"] {
+            assert!(verify_reader(bad, &c).is_err());
+        }
         assert!(c.verify_apple_signature().is_err());
         let mut v = c.verifier();
         v.update(b"abcdef").unwrap();

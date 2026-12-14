@@ -17,6 +17,7 @@ mod selfinstall;
 mod shell;
 mod usb;
 mod viewer;
+mod window_sync;
 #[cfg(target_os = "linux")]
 mod viewer_linux;
 mod webdriver;
@@ -129,6 +130,9 @@ enum Commands {
         /// installer on the host first (about 15 GB, kept for later installs and instances).
         #[arg(long, default_value_t = false)]
         no_installer_cache: bool,
+        /// Use a local InstallAssistant.pkg in place. Checks Apple's online catalog and hashes.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["manual", "no_installer_cache"])]
+        installer: Option<PathBuf>,
         /// Windows, WSL2 backend: keep the macOS disk on the Windows drive and run QEMU in the
         /// default WSL distribution, instead of Orchard's own distribution (`wsm wsl`).
         #[arg(long, default_value_t = false)]
@@ -770,6 +774,7 @@ fn may_start_vm(cmd: &Commands) -> bool {
             | Commands::Safari { .. }
             | Commands::Mcp { .. }
             | Commands::InstallOs { .. }
+            | Commands::Macos27 { action: macos27::Macos27Command::Build { .. } }
             | Commands::Repair
             | Commands::Login { .. }
             | Commands::MountHost
@@ -1002,9 +1007,10 @@ async fn run() -> Result<()> {
             manual,
             accept_macos_license,
             no_installer_cache,
+            installer,
             no_wsl_distro,
         } => {
-            let opts = InstallOsOptions { headless, force, manual, accept_macos_license, no_installer_cache, no_wsl_distro };
+            let opts = InstallOsOptions { headless, force, manual, accept_macos_license, no_installer_cache, installer, no_wsl_distro };
             cmd_install_os(config, &cfg_path, &macos, disk_gb, opts).await
         }
         Commands::Repair => cmd_repair(config, &cfg_path).await,
@@ -1685,7 +1691,7 @@ async fn run() -> Result<()> {
             }
             GpuCommands::Reset => {
                 use wsm_core::gpu_fallback::GpuFallbackState;
-                let path = GpuFallbackState::default_path();
+                let path = config.gpu_state_path();
                 let mut st = GpuFallbackState::load(&path);
                 let had = st.fallback.take();
                 st.clear();
@@ -1941,7 +1947,7 @@ fn print_graphics_choice(
     vk: &wsm_gpu::VulkanProbeInfo,
 ) {
     use wsm_core::gpu_fallback::{GpuFallbackState, choose_graphics};
-    let state = GpuFallbackState::load(&GpuFallbackState::default_path());
+    let state = GpuFallbackState::load(&config.gpu_state_path());
     let installed = wsm_hypervisor::reims_runtime_installed(config, caps.hypervisor);
     let d = choose_graphics(config.gpu.backend, installed, &vk.floor(), &state);
     println!(
@@ -1951,10 +1957,12 @@ fn print_graphics_choice(
         d.reason
     );
     if state.device_losses > 0 {
-        println!(
-            "  GPU device losses:  {} in the last day (a second one switches to basic graphics)",
-            state.device_losses
-        );
+        let policy = if config.uses_macos27() {
+            "macOS 27 stops after three GPU retries"
+        } else {
+            "a second loss switches automatic graphics to basic"
+        };
+        println!("  GPU device losses:  {} ({policy})", state.device_losses);
     }
     if let Some(sel) = vk.selected()
         && (sel.vendor_id == 0x1002 || sel.vendor_id == 0x8086)
@@ -1975,6 +1983,7 @@ struct InstallOsOptions {
     manual: bool,
     accept_macos_license: bool,
     no_installer_cache: bool,
+    installer: Option<PathBuf>,
     no_wsl_distro: bool,
 }
 
@@ -2113,6 +2122,15 @@ async fn cmd_install_os(
     }
 
     let release = requested;
+    let supplied = if let Some(path) = opts.installer.as_deref() {
+        if existing.as_ref().is_some_and(|s| s.installer_launched) {
+            anyhow::bail!("the installer is already running or finished. Resume without --installer");
+        }
+        println!("Verifying {} against Apple's {} catalog...", path.display(), release.display_name());
+        Some(wsm_integration::apple_installer::verify_local(path, release).await?)
+    } else {
+        None
+    };
     let recovery_dir = data_dir.join("runtime").join("recovery");
     let img_dir = data_dir.join("images");
     let disk_gb = disk_gb.max(64);
@@ -2281,7 +2299,11 @@ async fn cmd_install_os(
     // 4. Apple's full installer on the host, so Recovery copies it instead of downloading
     //    macOS through the VM's slower network.
     if from <= SetupStage::StartingInstaller {
-        let pkg = if opts.no_installer_cache { None } else { prepare_full_installer(release).await };
+        let pkg = match supplied {
+            Some(pkg) => Some(pkg),
+            None if opts.no_installer_cache => None,
+            None => prepare_full_installer(release).await,
+        };
         setup_state::set_installer_link(&data_dir, pkg.as_ref().map(|(p, n)| (p.as_path(), *n)))?;
     }
     state.enter(from.max(SetupStage::CreatingDisk), now);
@@ -2625,6 +2647,12 @@ async fn provision_opencore(config: &mut WsmConfig, rebuild: bool) -> Result<()>
         OPENCORE_VERSION, ensure_opencore_image, opencore_cache_dir, opencore_image_target,
     };
     let configured = config.vm.opencore_image.clone();
+    if config.uses_macos27() || configured == macos27::build_paths(config).recovery_opencore {
+        if rebuild || !configured.is_file() {
+            anyhow::bail!("cannot replace the macOS 27 build's boot images with a generic OpenCore image. See 'wsm macos27 status'");
+        }
+        return Ok(());
+    }
     if rebuild || (!configured.is_file() && !opencore_image_target(&configured).is_file()) {
         println!(
             "Building the OpenCore boot image from OpenCorePkg {OPENCORE_VERSION} (acidanthera, BSD-3-Clause)..."
@@ -3476,6 +3504,15 @@ fn extract_localhost_port(url: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::{char_to_qmp_keys, extract_localhost_port, parse_virtual_gb};
+
+    #[test]
+    fn installer_file_is_for_unattended_cache_enabled_installs() {
+        use clap::Parser;
+        for flag in ["--no-installer-cache", "--manual"] {
+            assert!(super::Cli::try_parse_from(["wsm", "install-os", "--installer", "local.pkg", flag]).is_err());
+        }
+        assert!(super::Cli::try_parse_from(["wsm", "install-os", "--installer", "local.pkg"]).is_ok());
+    }
 
     #[test]
     fn reads_the_virtual_size_from_qemu_img_info() {

@@ -113,6 +113,9 @@ struct PopupWin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Geometry {
     crop: Rect,
+    id: u32,
+    order: Vec<(u32, i32, i32, u32, u32)>,
+    clear: bool,
     /// Crop-relative regions covered by other apps' windows.
     covers: Vec<Rect>,
     popups: Vec<PopupWin>,
@@ -120,7 +123,7 @@ struct Geometry {
 
 enum UserEvent {
     Rfb(RfbEvent),
-    Geometry(Geometry),
+    Geometry(Geometry, Instant),
     /// Agent answered a programmatic resize with the new window rectangle.
     CropHint(Rect),
     AppGone,
@@ -260,6 +263,9 @@ struct App {
     covers: Vec<Rect>,
     popups: Vec<PopupWin>,
     clean: CleanCache,
+    candidate: crate::window_sync::Candidate<CleanCache>,
+    geometry: Option<Geometry>,
+    settling: bool,
     menubar: (u32, u32, u32),
     menubar_visible: bool,
     menubar_dwell_since: Option<Instant>,
@@ -437,6 +443,9 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
         covers: Vec::new(),
         popups: Vec::new(),
         clean: CleanCache::default(),
+        candidate: Default::default(),
+        geometry: None,
+        settling: true,
         menubar: (36, 560, 25),
         menubar_visible: false,
         menubar_dwell_since: None,
@@ -855,15 +864,15 @@ impl App {
             return;
         }
 
+        // Capture at most one proposal per poll. A later matching geometry
+        // report promotes it by swapping buffers, never from a stale cover list.
         if let Some(b) = &base
-            && self.covers.is_empty() {
-                for r in &regions {
-                    self.clean.update(&fb, b, r);
-                }
-                if regions.contains(&full_rect) || regions.iter().any(|r| r.intersect(&b.dst) == Some(b.dst)) {
-                    self.clean.valid = true;
-                }
-            }
+            && self.geometry.as_ref().is_some_and(|g| g.clear && Some(g.crop) == self.crop)
+            && !self.settling && self.candidate.begin()
+        {
+            self.candidate.pixels.update(&fb, b, &b.dst);
+            self.candidate.pixels.valid = true;
+        }
         for r in &regions {
             if self.is_seamless && base.is_some() {
                 let scene = Scene {
@@ -981,6 +990,7 @@ impl App {
         }
         let size_changed = self.crop.map(|c| (c.w, c.h)) != Some((crop.w, crop.h));
         self.crop = Some(crop);
+        self.candidate.cancel();
         self.clean.reset(crop.w, crop.h);
         if size_changed {
             self.snap_window_to_crop();
@@ -1833,6 +1843,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(c) = self.crop {
                     self.crop = Some(clamp_crop(c.x as i32, c.y as i32, c.w, c.h, width, height));
                 }
+                self.candidate.cancel();
+                self.geometry = None;
                 self.clean.valid = false;
                 self.mark_full();
             }
@@ -1845,18 +1857,27 @@ impl ApplicationHandler<UserEvent> for App {
                 self.reconnecting = false;
                 *self.shared.writer.lock().unwrap_or_else(|e| e.into_inner()) = writer;
                 self.fb = fb;
+                self.candidate.cancel();
+                self.geometry = None;
                 self.clean.valid = false;
                 self.mark_full();
             }
-            UserEvent::Geometry(g) => {
-                let popups_changed = g.popups != self.popups;
-                let covers_changed = g.covers != self.covers;
-                self.popups = g.popups;
-                self.covers = g.covers;
-                self.popups_stale = true;
-                if Some(g.crop) != self.crop {
+            UserEvent::Geometry(g, poll_started) => {
+                let changed = self.geometry.as_ref() != Some(&g);
+                if self.geometry.as_ref().is_some_and(|prev| prev.id != g.id) {
+                    self.clean.valid = false;
+                }
+                self.candidate.confirm(poll_started, !changed && g.clear, &mut self.clean);
+                let repaint = changed || self.settling;
+                self.settling = changed;
+                if changed {
+                    self.popups.clone_from(&g.popups);
+                    self.covers.clone_from(&g.covers);
+                    self.popups_stale = true;
                     self.apply_crop(g.crop);
-                } else if popups_changed || covers_changed {
+                    self.geometry = Some(g);
+                }
+                if repaint {
                     self.mark_full();
                 }
             }
@@ -2368,6 +2389,7 @@ fn spawn_tracker(ctx: TrackerCtx) {
                 || shared.menubar_active.load(Ordering::Relaxed)
                 || Instant::now() < menu_recent_until;
             std::thread::sleep(Duration::from_millis(if fast { 60 } else { 180 }));
+            let poll_started = Instant::now();
             let Ok(all) = agent.list_all_windows() else {
                 continue;
             };
@@ -2461,15 +2483,16 @@ fn spawn_tracker(ctx: TrackerCtx) {
             let crop = clamp_crop(win.x, win.y, win.w, win.h, fw, fh);
             let prev_crop = last_geom.as_ref().map(|g| g.crop);
             let geom = Geometry {
+                id: win.id,
+                order: all.iter().map(|w| (w.id, w.x, w.y, w.w, w.h)).collect(),
+                clear: !off_screen && my_idx == 0 && covers.is_empty() && popups.is_empty(),
                 // Keep the last clean crop while the window is (transiently) off-screen.
                 crop: if off_screen { prev_crop.unwrap_or(crop) } else { crop },
                 covers,
                 popups,
             };
-            if last_geom.as_ref() != Some(&geom) {
-                last_geom = Some(geom.clone());
-                let _ = proxy.send_event(UserEvent::Geometry(geom));
-            }
+            last_geom = Some(geom.clone());
+            let _ = proxy.send_event(UserEvent::Geometry(geom, poll_started));
 
             if is_child {
                 continue;

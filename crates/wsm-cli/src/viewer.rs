@@ -94,7 +94,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         DragDetect, GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL,
-        VK_LBUTTON, VK_LCONTROL, VK_MENU, VK_SHIFT,
+        VK_LBUTTON, VK_RBUTTON, VK_LCONTROL, VK_MENU, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{
         DragAcceptFiles, DragFinish, DragQueryFileW, HDROP,
@@ -129,6 +129,14 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
     use crate::agent_client::AgentClient;
     use crate::dcomp::{DCompDevice, DCompSurface, apply_opaque_and_round_corners};
+
+    fn primary_down() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::SM_SWAPBUTTON;
+        unsafe {
+            let key = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+            GetAsyncKeyState(key.0 as i32) < 0
+        }
+    }
 
     // Enable Per-Monitor DPI v2 BEFORE creating any window so Windows never blurry-scales pixels
     unsafe {
@@ -308,6 +316,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         clean_w: u32,
         clean_h: u32,
         clean_px: Vec<u8>,
+        pending: crate::window_sync::Candidate<Vec<u8>>,
+        cache_allowed: bool,
+        order_update: Option<(u32, Vec<u32>)>,
         cover_rects: Vec<CoverRect>,
         stack_changed_at: Instant,
         // Dynamically detected traffic-light centroids (yellow minimize, green zoom)
@@ -343,6 +354,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
     struct ViewerShared {
         fb: Arc<Mutex<FrameState>>,
+        order_property: HSTRING,
         input_tx: Sender<InputEv>,
         held_keys: Mutex<HashSet<u32>>,
         held_buttons: AtomicU8,
@@ -645,6 +657,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         clean_w: 0,
         clean_h: 0,
         clean_px: Vec::new(),
+        pending: Default::default(),
+        cache_allowed: false,
+        order_update: None,
         cover_rects: Vec::new(),
         stack_changed_at: Instant::now(),
         traffic_min: None,
@@ -681,6 +696,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     let use_dcomp = dcomp_dev.is_some();
 
     let shared = Arc::new(ViewerShared {
+        order_property: HSTRING::from(format!("Orchard.GuestWindow.{}", opts.vnc_addr)),
         fb: Arc::clone(&fb),
         input_tx: input_tx.clone(),
         held_keys: Mutex::new(HashSet::new()),
@@ -1102,6 +1118,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             let mut missing_streak = 0u32;
             let mut spawned_children: HashSet<u32> = HashSet::new();
             let mut last_stack_sig = String::new();
+            let mut last_order = Vec::new();
+            let mut settle_pending = false;
             let mut last_fs_escape = Instant::now() - Duration::from_secs(10);
             let mut last_clamp_at = Instant::now() - Duration::from_secs(10);
             let mut last_tile_at = Instant::now() - Duration::from_secs(10);
@@ -1123,6 +1141,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 };
                 std::thread::sleep(Duration::from_millis(if fast { 60 } else { 180 }));
 
+                let poll_started = Instant::now();
                 let Ok(all_wins) = ag.list_all_windows() else {
                     continue;
                 };
@@ -1145,11 +1164,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 if let Some(my_idx) = my_pos {
                     missing_streak = 0;
                     let win = normal_wins[my_idx];
+                    let switched = current_wid != Some(win.id);
                     current_wid = Some(win.id);
                     app_lower = win.owner.to_ascii_lowercase();
 
                     let mut sig = String::with_capacity(normal_wins.len() * 24);
-                    for (i, w) in normal_wins.iter().enumerate() {
+                    for (i, w) in all_wins.iter().enumerate() {
                         use std::fmt::Write as _;
                         let _ = write!(sig, "{}:{}:{},{},{},{};", w.id, i, w.x, w.y, w.w, w.h);
                     }
@@ -1292,10 +1312,36 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         h: win.h.max(80).min(fh),
                     };
                     let changed = g.crop != Some(new_crop);
+                    // Do not save sheets or menus into the parent's background.
+                    let clear = !off_screen && covers.is_empty() && popups.is_empty()
+                        && !g.in_size_move && my_idx == 0;
+                    if switched || changed {
+                        g.pending.cancel();
+                        if switched || g.clean_w != new_crop.w || g.clean_h != new_crop.h {
+                            g.clean_px.clear();
+                        }
+                    }
+                    let FrameState { pending, clean_px, .. } = &mut *g;
+                    if pending.confirm(poll_started, clear && !stack_changed && !changed, clean_px) {
+                        g.clean_w = new_crop.w;
+                        g.clean_h = new_crop.h;
+                    }
+                    g.cache_allowed = clear;
                     g.cover_rects = covers;
                     g.active_popups = popups;
                     if stack_changed {
                         g.stack_changed_at = Instant::now();
+                        settle_pending = true;
+                        g.dirty = true;
+                    } else if settle_pending && g.stack_changed_at.elapsed() >= Duration::from_millis(250) {
+                        settle_pending = false;
+                        let order: Vec<_> = normal_wins.iter().map(|w| w.id).collect();
+                        if order != last_order {
+                            last_order.clone_from(&order);
+                            g.order_update = Some((win.id, order));
+                        }
+                        g.dirty = true;
+                        let _ = frame_tx_track.send(false);
                     }
                     if changed && !off_screen {
                         g.crop = Some(new_crop);
@@ -1670,17 +1716,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     }
                 }
 
-                // Update clean pixel cache once the macOS stack has settled (> 250ms)
-                let settled = g.stack_changed_at.elapsed() > Duration::from_millis(250);
-                if settled && g.cover_rects.is_empty() {
-                    g.clean_w = cw as u32;
-                    g.clean_h = ch as u32;
-                    g.clean_px.resize(need, 0);
-                    g.clean_px.copy_from_slice(scratch);
-                } else if g.clean_w != cw as u32 || g.clean_h != ch as u32 {
-                    g.clean_px.clear();
-                    g.clean_w = 0;
-                    g.clean_h = 0;
+                // Keep the previous clean pixels until a later window list confirms this crop.
+                if g.cache_allowed && !g.in_size_move && g.stack_changed_at.elapsed() >= Duration::from_millis(250)
+                    && g.pending.begin()
+                {
+                    g.pending.pixels.resize(need, 0);
+                    g.pending.pixels.copy_from_slice(scratch);
                 }
 
                 // Snapshot for WM_NCHITTEST pixel classifier
@@ -2345,8 +2386,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                         };
                         let dragged = unsafe { DragDetect(hwnd, pt).as_bool() };
-                        let still_down =
-                            unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+                        let still_down = primary_down();
                         if dragged && still_down {
                             // Borderless WS_POPUP windows need explicit restore when dragging
                             // from a maximized state (like native Aero drag-to-unmaximize).
@@ -2646,6 +2686,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 let _ = unsafe { KillTimer(Some(hwnd), 1) };
                 wsm_integration::win_shell::clear_window_app_identity(hwnd);
                 if let Some(s) = &shared_opt {
+                    use windows::Win32::UI::WindowsAndMessaging::RemovePropW;
+                    let _ = unsafe { RemovePropW(hwnd, &s.order_property) };
                     s.flush_held_inputs();
                 }
                 LRESULT(0)
@@ -3093,6 +3135,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
     let mut btn_mask: u8 = 0;
     let mut window_shown = false;
+    let mut last_fit = None;
     let mut last_prog_size: (i32, i32) = (win_w, win_h);
     let mut applying_snap = false;
     let mut resize_cooldown_until: Option<Instant> = None;
@@ -3126,8 +3169,35 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     let (drag_out_tx, drag_out_rx) = unbounded::<(u64, Vec<String>)>();
 
     while !CLOSED_FLAG.load(Ordering::SeqCst) {
-        if fb.lock().unwrap_or_else(|e| e.into_inner()).closed {
-            break;
+        let order_update = {
+            let mut g = fb.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed { break; }
+            g.order_update.take()
+        };
+        if let Some((id, order)) = order_update {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::UI::WindowsAndMessaging::{GetPropW, SetPropW, GetWindow, GW_HWNDNEXT};
+            // Only lower our own HWND within an adjacent group of this instance's windows.
+            // Do not raise it over unrelated programs or redirect keyboard focus.
+            unsafe {
+                let _ = SetPropW(hwnd, &shared.order_property, Some(HANDLE(id as usize as *mut _)));
+                let mut current = hwnd;
+                let mut behind = None;
+                for _ in 0..128 {
+                    let Ok(next) = GetWindow(current, GW_HWNDNEXT) else { break };
+                    current = next;
+                    if !IsWindowVisible(next).as_bool() || IsIconic(next).as_bool() { continue; }
+                    let other = GetPropW(next, &shared.order_property).0 as usize as u32;
+                    if other == 0 { break; }
+                    if order.iter().take_while(|&&w| w != id).any(|&w| w == other) {
+                        behind = Some(next);
+                    }
+                }
+                if let Some(other) = behind {
+                    let _ = SetWindowPos(hwnd, Some(other), 0, 0, 0, 0,
+                        SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                }
+            }
         }
 
         // WM_ACTIVATE is not enough: a window that is already its thread's active window (one
@@ -3168,7 +3238,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             }
             drag_out = DragOut::Done;
             let still_held = (btn_mask & 1) != 0
-                && unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+                && primary_down();
             if win_files.is_empty() || !still_held {
                 continue;
             }
@@ -3212,7 +3282,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         // If HID edge-drag already resized macOS close to the user's target, keep it 1:1.
         // If macOS didn't reach the target (e.g. fast drag or past screen edge), cleanly apply
         // the user's requested size via the agent instead of fighting them and snapping back!
-        if is_seamless && unsafe { !IsZoomed(hwnd).as_bool() } {
+        if is_seamless && unsafe { !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
             let settle_info = {
                 let mut g = fb.lock().unwrap_or_else(|e| e.into_inner());
                 if !g.in_size_move {
@@ -3286,21 +3356,34 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     let _ = unsafe { GetClientRect(hwnd, &mut cr) };
                     let cur_w = cr.right - cr.left;
                     let cur_h = cr.bottom - cr.top;
-                    if (cur_w - cw).abs() > 4 || (cur_h - ch).abs() > 4 {
-                        applying_snap = true;
-                        last_prog_size = (cw, ch);
-                        let _ = unsafe {
-                            SetWindowPos(
-                                hwnd,
-                                None,
-                                0,
-                                0,
-                                cw,
-                                ch,
-                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                            )
-                        };
-                        NEEDS_REPAINT.store(true, Ordering::Relaxed);
+                    let mut wr = RECT::default();
+                    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                    if unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() && GetWindowRect(hwnd, &mut wr).is_ok() } {
+                        let work = mi.rcWork;
+                        let area = (work.left, work.top, work.right, work.bottom);
+                        let outer = (wr.right - wr.left, wr.bottom - wr.top);
+                        let frame = ((outer.0 - cur_w).max(0), (outer.1 - cur_h).max(0));
+                        let (x, y, w, h) = crate::window_sync::fit_window(
+                            (wr.left, wr.top), (cw, ch), frame, area,
+                        );
+                        let target = ((w - frame.0).max(1), (h - frame.1).max(1));
+                        let fit = (cw, ch, area, target);
+                        let changed = last_fit != Some(fit);
+                        last_fit = Some(fit);
+                        if changed && target != (cw, ch) && !is_child_viewer {
+                            let _ = agent_tx.send(AgentAction::Resize(target.0 as u32, target.1 as u32));
+                        }
+                        if (outer.0 - w).abs() > 4 || (outer.1 - h).abs() > 4
+                            || (changed && (x, y) != (wr.left, wr.top))
+                        {
+                            applying_snap = true;
+                            last_prog_size = target;
+                            let _ = unsafe {
+                                SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+                            };
+                            NEEDS_REPAINT.store(true, Ordering::Relaxed);
+                        }
                     }
                 }
             }

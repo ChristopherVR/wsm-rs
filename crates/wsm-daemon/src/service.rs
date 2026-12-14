@@ -25,6 +25,7 @@ use crate::control::{ControlAuth, DaemonRequest, DaemonResponse, Rejection};
 const CONTROL_MAX_LINE_BYTES: u64 = 1 << 20;
 
 mod airdrop;
+mod health;
 mod usb;
 
 pub use airdrop::airdrop_inbox;
@@ -102,19 +103,6 @@ impl GuestSettingsState {
 /// VNC displays, WebDriver): never forward a macOS listener onto one of them.
 fn is_reserved_host_port(port: u16) -> bool {
     matches!(port, 4444 | 5900..=5999 | 44441..=44539 | 47900..=48899)
-}
-
-/// The last `max` bytes of a log file (lossy UTF-8; empty if unreadable).
-fn read_log_tail(path: &std::path::Path, max: u64) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return String::new();
-    };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let _ = f.seek(SeekFrom::Start(len.saturating_sub(max)));
-    let mut buf = Vec::new();
-    let _ = f.take(max).read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn epoch_secs() -> u64 {
@@ -236,19 +224,25 @@ impl WsmDaemon {
     /// it the power button is all that is left.
     async fn stop_vm(&self, force: bool) -> Result<()> {
         if !force && !self.simulator_mode && self.vm.status().state == VmState::Running {
-            let asked = self
-                .agent_call(|a| {
-                    a.exec_shell(
-                        "sudo -n /sbin/shutdown -h +0 >/dev/null 2>&1 && echo asked",
-                        std::time::Duration::from_secs(10),
-                    )
-                })
-                .await;
-            if matches!(&asked, Ok(r) if r.stdout.contains("asked")) {
-                info!("asked macOS to shut down");
-            }
+            self.request_guest_shutdown().await;
         }
         self.vm.stop(force).await
+    }
+
+    async fn request_guest_shutdown(&self) -> bool {
+        let asked = self
+            .agent_call(|a| {
+                a.exec_shell(
+                    "sudo -n /sbin/shutdown -h +0 >/dev/null 2>&1 && echo asked",
+                    std::time::Duration::from_secs(10),
+                )
+            })
+            .await;
+        if matches!(&asked, Ok(r) if r.stdout.contains("asked")) {
+            info!("asked macOS to shut down");
+            return true;
+        }
+        false
     }
 
     /// Run a blocking `orchard-agent` call off the async runtime.
@@ -901,66 +895,6 @@ impl WsmDaemon {
         }
     }
 
-    /// Look at the QEMU log of the current reims-vgpu launch for a GPU fault and act on it once
-    /// per launch: restart on the GPU after a first device loss, switch to basic graphics after
-    /// a second loss within a day or when the GPU is below reims-vgpu's floor.
-    async fn check_gpu_fault(&self, handled_launch: &mut u64) {
-        use wsm_core::gpu_fallback::{
-            GpuAction, GpuFallbackState, GpuFault, GraphicsChoice, gpu_action, gpu_fault_in_log,
-        };
-        let (graphics, launch) = self.vm.launched_graphics();
-        if graphics != Some(GraphicsChoice::Reims) || launch == *handled_launch {
-            return;
-        }
-        let state = self.vm.status().state;
-        if !matches!(state, VmState::Running | VmState::Error) {
-            return;
-        }
-        let log_path = wsm_core::default_data_dir().join("logs").join("qemu.log");
-        let log = tokio::task::spawn_blocking(move || read_log_tail(&log_path, 256 * 1024))
-            .await
-            .unwrap_or_default();
-        let fault = gpu_fault_in_log(&log);
-        if fault == GpuFault::None {
-            return;
-        }
-        *handled_launch = launch;
-        let path = GpuFallbackState::default_path();
-        let mut st = GpuFallbackState::load(&path);
-        let now = epoch_secs();
-        let losses = if fault == GpuFault::DeviceLost { st.record_loss(now) } else { 0 };
-        let action = gpu_action(fault, losses);
-        warn!(?fault, losses, ?action, "reims-vgpu reported a GPU fault");
-        match action {
-            GpuAction::Nothing => return,
-            GpuAction::TellUser => {
-                let _ = st.save(&path);
-                return;
-            }
-            GpuAction::RestartOnGpu => {}
-            GpuAction::UseBasic => {
-                let reason = if fault == GpuFault::DeviceLost { "device-lost" } else { "below-floor" };
-                st.record_fallback(reason, now);
-                warn!(reason, "switching macOS to basic graphics (vmware-svga); `wsm gpu reset` goes back");
-            }
-        }
-        if let Err(e) = st.save(&path) {
-            warn!(error = %e, "could not save gpu-fallback.json");
-        }
-        // An explicit `[gpu] backend = "reims"` keeps the GPU: restarting would only lose the
-        // device again, so leave the VM to the user after the first restart.
-        if action == GpuAction::UseBasic && self.config.gpu.backend == wsm_core::GpuBackendKind::Reims {
-            warn!("[gpu] backend = \"reims\" keeps the GPU; not restarting macOS again");
-            return;
-        }
-        if state == VmState::Running {
-            let _ = self.stop_vm(false).await;
-        }
-        if let Err(e) = self.vm.start().await {
-            warn!(error = %e, "restart after GPU fault failed");
-        }
-    }
-
     /// Run the TCP control server accepting CLI requests concurrently, plus the idle
     /// auto-pause watchdog (`config.vm.idle_pause_secs > 0`) and localhost forwarding.
     pub async fn serve_control_plane(self: Arc<Self>) -> Result<()> {
@@ -1023,17 +957,8 @@ impl WsmDaemon {
             });
         }
 
-        // reims-vgpu GPU faults: restart once after a device loss, switch to basic graphics after
-        // a second loss within a day or a refusal at start (see wsm_core::gpu_fallback).
         if !self.simulator_mode {
-            let gpu = Arc::clone(&self);
-            tokio::spawn(async move {
-                let mut handled_launch = 0u64;
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                    gpu.check_gpu_fault(&mut handled_launch).await;
-                }
-            });
+            tokio::spawn(Arc::clone(&self).watch_health());
         }
 
         // Host bridge: file drops + the WebDAV share macOS mounts at /Volumes/Host. It lives

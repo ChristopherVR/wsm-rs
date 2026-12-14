@@ -581,7 +581,7 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
 pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
     let caps = detect_host_capabilities();
     let vk = probe_vulkan();
-    let data_dir = default_data_dir();
+    let data_dir = config.data_dir();
     let logs_dir = data_dir.join("logs");
     std::fs::create_dir_all(&logs_dir)?;
 
@@ -918,13 +918,28 @@ pub(crate) fn find_qemu_img(config: &WsmConfig) -> Result<PathBuf> {
 }
 
 fn read_tail(path: &Path, max_bytes: usize) -> String {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let start = bytes.len().saturating_sub(max_bytes);
-            String::from_utf8_lossy(&bytes[start..]).into_owned()
-        }
-        Err(_) => "(missing)\n".to_string(),
-    }
+    std::fs::File::open(path)
+        .and_then(|f| read_suffix(f, max_bytes as u64))
+        .unwrap_or_else(|_| "(missing)\n".to_string())
+}
+
+fn read_suffix(mut file: impl std::io::Read + std::io::Seek, limit: u64) -> std::io::Result<String> {
+    use std::io::{Read, SeekFrom};
+    let len = file.seek(SeekFrom::End(0))?;
+    let size = len.min(limit);
+    file.seek(SeekFrom::Start(len - size))?;
+    let mut bytes = Vec::new();
+    file.take(size).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[test]
+fn diagnostics_read_only_the_requested_suffix() {
+    use std::io::Cursor;
+    let data = b"0123456789";
+    assert_eq!(read_suffix(Cursor::new(data), 4).unwrap(), "6789");
+    assert_eq!(read_suffix(Cursor::new(data), 0).unwrap(), "");
+    assert_eq!(read_suffix(Cursor::new(data), 64).unwrap(), "0123456789");
 }
 
 fn exec_agent_long(

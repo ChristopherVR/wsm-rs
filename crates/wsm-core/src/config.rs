@@ -428,6 +428,11 @@ impl DaemonConfig {
         format!("http://127.0.0.1:{}", self.webdriver_port)
     }
 
+    /// Private WSL run directory, relative to the distribution user's home.
+    pub fn wsl_pid_file(&self) -> String {
+        format!("{WSL_QMP_DIR}/qemu-{}.pid", self.vnc_port())
+    }
+
     /// Where QEMU serves QMP for this instance and where clients reach it.
     ///
     /// QMP has no authentication and its JSON parser skips over garbage, so a TCP monitor on
@@ -876,6 +881,23 @@ pub fn default_config_path() -> PathBuf {
 }
 
 impl WsmConfig {
+    /// The macOS 27 build and recovery files travel with the instance disk.
+    pub fn macos27_dir(&self) -> PathBuf {
+        let image = &self.vm.disk_image;
+        let stem = image.file_stem().and_then(|s| s.to_str()).unwrap_or("macos");
+        image.parent().unwrap_or_else(|| Path::new(".")).join(format!("{stem}-macos27"))
+    }
+
+    /// Also covers builds made before the daemon understood macOS 27.
+    pub fn uses_macos27(&self) -> bool {
+        self.vm.opencore_image.file_stem().and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("OpenCore-macos27"))
+    }
+
+    pub fn gpu_state_path(&self) -> PathBuf {
+        self.data_dir().join("gpu-fallback.json")
+    }
+
     /// This instance's data folder: `vm.data_dir`, else the shared [`default_data_dir`].
     pub fn data_dir(&self) -> PathBuf {
         self.vm.data_dir.clone().unwrap_or_else(default_data_dir)

@@ -226,6 +226,8 @@ To install Sequoia with a 120 GiB virtual disk, use this command instead of the 
 wsm install-os --macos sequoia --disk-gb 120
 ```
 
+To reuse a full installer from another PC, run `wsm install-os --macos tahoe --installer ./InstallAssistant.pkg`. Orchard checks the package against Apple's online catalog for the chosen release and reads it in place. Leave the file available until setup finishes. Recovery and other setup files may still need a network connection.
+
 Use `--manual` for guided installation or `--accept-macos-license` for unattended scripts. To supply your own recovery image, disk or QEMU binary, configure the paths with `wsm setup`.
 
 ```bash
@@ -421,6 +423,7 @@ The first tool call boots or resumes macOS if needed, which can take a few minut
 | Command | What it does |
 | --- | --- |
 | `wsm doctor` | Diagnose WHPX/KVM, Vulkan, reims-vgpu Metal 3, and QEMU readiness |
+| `wsm macos27 status` | Check the [experimental macOS 27 build](docs/install/macos-27.md), selected boot image and running version |
 | `wsm install-os [--macos tahoe\|sequoia\|...]` | First install: download macOS from Apple, create the disk, build OpenCore, boot the installer |
 | `wsm setup [--download] [--download-installer] [--rebuild-opencore]` | Write wsm.toml, download the recovery image or Apple's full installer only, or rebuild the OpenCore image |
 | `wsm wsl install \| status \| move-disk \| uninstall` | Windows: Orchard's own WSL distribution with a current QEMU and a fast Linux disk for macOS |

@@ -192,9 +192,11 @@ impl InstallWatch {
                 match self.dark_since {
                     None => self.dark_since = Some((t, disk_bytes)),
                     Some((since, size)) => {
-                        if t - since >= self.dark_limit
+                        // The installer itself can go dark long before its last write.
+                        if disk_bytes.saturating_sub(size) >= 100 * 1024 * 1024 {
+                            self.dark_since = Some((t, disk_bytes));
+                        } else if t - since >= self.dark_limit
                             && grown >= self.limits.min_growth
-                            && disk_bytes < size + 100 * 1024 * 1024
                         {
                             return InstallAction::Finished(format!(
                                 "screen dark for {} min with macOS written ({:.1} GiB); continuing from Recovery",
@@ -593,6 +595,17 @@ mod tests {
             w.observe(30, true, GIB, Some(&screen(0.6, None, Verdict::Red, 1))),
             InstallAction::Failed(_)
         ));
+    }
+
+    #[test]
+    fn dark_install_waits_from_last_significant_growth() {
+        let mut w = InstallWatch::new(InstallLimits::default());
+        let dark = screen(0.0, None, Verdict::None, 1);
+        for t in (0..=3900).step_by(10) {
+            let size = (20 + (t / 60).min(20)) * GIB + t * 1024;
+            let action = w.observe(t, true, size, Some(&dark));
+            assert_eq!(matches!(action, InstallAction::Finished(_)), t == 3900);
+        }
     }
 
     #[test]

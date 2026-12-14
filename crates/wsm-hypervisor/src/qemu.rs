@@ -762,6 +762,8 @@ mod tests {
         let tmp_rom = dir.join("reims.rom");
         std::fs::write(&tmp_rom, b"ROM").unwrap();
         let mut cfg = WsmConfig::default();
+        // Isolate the test from a completed install in the user's default instance.
+        cfg.vm.data_dir = Some(dir.clone());
         cfg.vm.disk_image = disk.clone();
         cfg.vm.install_media = Some(media.clone());
         cfg.vm.reims_rom = Some(tmp_rom);

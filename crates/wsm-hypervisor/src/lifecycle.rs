@@ -215,7 +215,7 @@ impl VmLifecycleManager {
             self.config.gpu.backend,
             reims_runtime_installed(&self.config, self.caps.hypervisor),
             &self.gpu_floor.read(),
-            &GpuFallbackState::load(&GpuFallbackState::default_path()),
+            &GpuFallbackState::load(&self.config.gpu_state_path()),
         )
     }
 
@@ -334,6 +334,18 @@ impl VmLifecycleManager {
             return Err(e);
         }
         let decision = self.graphics_decision();
+        if self.config.uses_macos27()
+            && (decision.choice != GraphicsChoice::Reims || backend != VmBackendKind::QemuWhpx)
+        {
+            let message = format!(
+                "macOS 27 requires reims-vgpu on WHPX ({}). Check 'wsm doctor' and use 'wsm gpu reset' after resolving GPU faults.",
+                decision.reason
+            );
+            let mut guard = self.inner.write();
+            guard.state = VmState::Stopped;
+            guard.last_exit = Some(message.clone());
+            bail!("{message}");
+        }
         info!(graphics = ?decision.choice, reason = %decision.reason, "guest graphics");
         let spec = build_macos_qemu_command_with_graphics(
             &self.config,
@@ -407,6 +419,8 @@ impl VmLifecycleManager {
                 "GDK_BACKEND=x11".to_string(),
                 "qemu-system-x86_64".to_string(),
             ];
+            // wsmd sees the Windows relay's PID. The memory guard needs QEMU's Linux PID.
+            wsl_args.extend(["-pidfile".to_string(), self.config.daemon.wsl_pid_file()]);
             wsl_args.extend(spec.args.clone());
             // Clients reach QMP through `wsl` in the same distribution (see `qmp_command`).
             if let QmpEndpoint::WslUnix(sock) = self.qmp_endpoint() {
@@ -416,7 +430,7 @@ impl VmLifecycleManager {
             let mut wsl_cmd = wsl_command();
             wsl_cmd.args(&wsl_args).kill_on_drop(true);
             // QEMU's errors go to logs/qemu.log, as on the native backend ("see the QEMU log").
-            let log_dir = wsm_core::default_data_dir().join("logs");
+            let log_dir = self.config.data_dir().join("logs");
             let _ = std::fs::create_dir_all(&log_dir);
             if let Ok(file) = std::fs::File::create(log_dir.join("qemu.log"))
                 && let Ok(err_file) = file.try_clone()
@@ -450,7 +464,7 @@ impl VmLifecycleManager {
                     .clone()
                     .unwrap_or_else(|| spec.binary.clone())
             };
-            let log_dir = wsm_core::default_data_dir().join("logs");
+            let log_dir = self.config.data_dir().join("logs");
             let _ = std::fs::create_dir_all(&log_dir);
             let log_path = log_dir.join("qemu.log");
             let mut cmd = Command::new(&binary);

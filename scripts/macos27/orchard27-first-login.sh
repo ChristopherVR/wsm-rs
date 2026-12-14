@@ -9,7 +9,17 @@
 # Modified by Orchard contributors: the user comes from /Library/Orchard/macos27-user.
 U=$(cat /Library/Orchard/macos27-user 2>/dev/null)
 i=0
-old() { case "$1" in *:*:*|[4-9]:*|[1-9][0-9]:*) return 0 ;; esac; return 1; }   # etime over 4 minutes
+# ps reports [[days-]hours:]minutes:seconds, including leading zeroes.
+old() {
+    printf '%s\n' "$1" | awk -F '[:-]' '
+        /^([0-9]+-)?([0-9]+:)?[0-9]+:[0-9][0-9]$/ {
+            elapsed = $NF + 60 * $(NF-1)
+            if (NF >= 3) elapsed += 3600 * $(NF-2)
+            if (NF == 4) elapsed += 86400 * $1
+        }
+        END { exit !(elapsed >= 240) }
+    '
+}
 while [ $i -lt 360 ]; do
     if pgrep -x Finder >/dev/null 2>&1 && pgrep -x Dock >/dev/null 2>&1 && [ "$(stat -f %Su /dev/console)" = "$U" ]; then break; fi
     for pid in $(pgrep -f SettingsUAUPlugin.bundle/Contents/Resources/IndexSettings) $(pgrep -x UserAccountUpdater); do

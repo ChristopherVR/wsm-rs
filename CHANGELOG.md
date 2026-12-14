@@ -3,6 +3,20 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+- `wsm install-os --installer <InstallAssistant.pkg>` uses a local package in place. Orchard checks its size and SHA-256 chunks against the requested release in Apple's online catalog. Keep the package available until setup finishes.
+- `wsm macos27 boot-image recovery` and `wsm macos27 boot-image system` select the saved OpenCore image for the next start after `wsm --shutdown`. The experimental build can resume a stopped or paused runtime. Status reports the selected image, running macOS version and GPU losses.
+- When QEMU's resident memory exceeds the guest allocation by at least 4 GiB or half that allocation, whichever is greater, and less than 2 GiB remains available for two consecutive checks, wsmd requests a graceful shutdown. On WSL2 it measures QEMU and available memory inside Linux.
+
+### Fixed
+- The installer now waits for a quiet disk from the last 100 MiB of growth during a black first boot. Installation could previously wait four hours even after all writes finished.
+- Windows and Linux confirm that app windows are unobstructed before caching their pixels. Windows follows guest stacking changes within adjacent Orchard windows, fits zoomed apps to the current monitor's work area and respects swapped mouse buttons during drags.
+- QEMU logs and graphics recovery state belong to each instance. GPU monitoring reads new log entries incrementally, including faults buried by later output. macOS 27 requires reims-vgpu, retries up to three device losses in 24 hours and requests shutdown on the next loss. Its boot images are protected from generic OpenCore rebuilds.
+- macOS 27 build steps preserve background failures and correct work directory permissions on resume. The sign-in watchdog now understands zero-padded elapsed times.
+- `wsm diagnostics` reads only the requested tail of each log, keeping memory use bounded for large files.
+
 ## [0.1.12] - 2026-12-14
 
 ### Fixed
