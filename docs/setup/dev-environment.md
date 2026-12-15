@@ -12,7 +12,7 @@ Once macOS is installed (see [Install Orchard](../install/install.md)), a few st
 You create a macOS user account in the setup assistant at the end of the macOS installation. It is a normal macOS administrator account, separate from your Windows or Linux account. Orchard uses it as follows:
 
 - `wsm`, `wsm shell` and `wsm <program>` run as this user.
-- `wsm login` types the password at the macOS login screen for you (it asks with hidden input, or reads one line from standard input with `--password-stdin`).
+- `wsm login` unlocks the active macOS account using its saved password and checks the desktop is ready. If there is no matching saved account, enter the password at the hidden prompt or pass one line with `--password-stdin`.
 - `wsm autologin --user <name>` sets up automatic login so macOS starts straight to the desktop. Without `--user` it assumes a user named `orchard`, and without `--password` it asks for the password. `wsm autologin --disable` turns it off.
 - `wsm -u root <command>` (or `wsm exec --user root`) runs a command as another user through `sudo -n`. Because `-n` never prompts, this only works when `sudo` does not need a password at that moment. Use `sudo` inside `wsm shell` when it does.
 

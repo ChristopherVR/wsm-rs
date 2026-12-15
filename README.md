@@ -438,6 +438,7 @@ Run `wsm help` to browse commands or `wsm help macos27 startup` for a specific c
 | `wsm unregister <i> [--yes] \| set-default <i>` | Delete an instance / make it the default (`--unregister`, `-s`) |
 | `wsm agent install \| status \| bootstrap` | Install, inspect or first-time bootstrap orchard-agent (`wsm --update`) |
 | `wsm view` | Show the macOS desktop for setup or troubleshooting |
+| `wsm login [--password-stdin]` | Unlock a running Mac with its saved account or supply a password for this sign-in |
 | `wsm autologin --user <u> --password <p>` | Configure hands-free macOS automatic login (kcpassword) |
 
 ### Development and diagnostics

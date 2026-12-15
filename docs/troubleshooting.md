@@ -176,7 +176,7 @@ You can also pause and resume by hand with `wsm pause` and `wsm resume`.
 
 Most commands need `orchard-agent`, the helper inside macOS. Symptoms: `wsm status` shows `orchard-agent: not answering yet (macOS booting or signed out)`, or a command fails with `orchard-agent is not reachable at ...` or `macOS is not ready`.
 
-1. **macOS is still booting or at the login screen.** Wait, or sign in from the terminal with `wsm login`. To skip the login screen in future, set up automatic login with `wsm autologin --user <user> --password <password>`.
+1. **macOS is still booting or at the login screen.** Wait for startup, then run `wsm login`. The agent can answer while the screen is locked. Orchard uses the saved password only for the matching active account on a registered instance with a private keyboard connection. A custom configuration, `--qmp-addr` or a TCP monitor requires you to supply the password. If the screen cannot be verified or sign-in times out, check `wsm view`. Orchard never retries a password automatically.
 2. **The agent was never installed.** Run `wsm agent bootstrap` and paste the printed command into Terminal in macOS (open the desktop with `wsm view`). The Command Line Tools must be installed first (`xcode-select --install`).
 3. **The agent is out of date or stopped.** Run `wsm agent install` (same as `wsm update`). It compiles the agent that matches your `wsm` version inside macOS and restarts it. If the agent does not come back within 60 seconds, read `/tmp/orchard-agent.log` in macOS.
 4. **Token mismatch.** The host and the agent share a token. If they disagree, commands fail with:

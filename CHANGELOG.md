@@ -6,6 +6,7 @@ into its GitHub release notes.
 ## [Unreleased]
 
 ### Fixed
+- `wsm login` detects a locked Mac even while orchard-agent is online. It resumes a paused instance, uses its saved password for the matching account and verifies the desktop unlocked.
 - The Chocolatey package includes only the install and upgrade hooks. It verifies the Windows download against its release checksum.
 
 ## [0.1.17] - 2026-12-15

@@ -78,16 +78,19 @@ pub struct AccountFile {
     pub password: String,
 }
 
+/// Read the account created at setup. Signing in must never generate a new password.
+pub fn load_account(data_dir: &Path) -> Option<AccountFile> {
+    let text = std::fs::read(setup_state::account_file_path(data_dir)).ok()?;
+    let acc: AccountFile = serde_json::from_slice(&text).ok()?;
+    (payload::is_valid_user_name(&acc.user) && !acc.password.is_empty()).then_some(acc)
+}
+
 /// Read the stored account, or create one with a fresh random password.
 pub fn load_or_create_account(data_dir: &Path) -> Result<AccountFile> {
-    let path = setup_state::account_file_path(data_dir);
-    if let Ok(text) = std::fs::read_to_string(&path)
-        && let Ok(acc) = serde_json::from_str::<AccountFile>(&text)
-        && payload::is_valid_user_name(&acc.user)
-        && !acc.password.is_empty()
-    {
+    if let Some(acc) = load_account(data_dir) {
         return Ok(acc);
     }
+    let path = setup_state::account_file_path(data_dir);
     let acc = AccountFile {
         user: SETUP_USER.into(),
         password: payload::random_password(20)?,
@@ -1541,6 +1544,21 @@ mod tests {
         st.enter(SetupStage::FirstSignIn, 1);
         let mut p = Provisioner::new(&mut fake, st, opts(&dir, false));
         assert!(!p.stage_first_sign_in("orchard").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_lookup_never_provisions_or_replaces_an_account() {
+        let dir = tmp("read-account");
+        let path = setup_state::account_file_path(&dir);
+        assert!(load_account(&dir).is_none());
+        assert!(!path.exists());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for bad in ["{", r#"{"user":"orchard","password":""}"#, r#"{"user":"-","password":"test"}"#] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(load_account(&dir).is_none());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

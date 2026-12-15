@@ -88,7 +88,7 @@ Opens the inline macOS zsh shell (the same as plain `wsm`). `--gui` opens the ma
 | `wsm airdrop setup\|status\|devices\|send\|doctor` | AirDrop through a supported Wi-Fi card on the host. See [AirDrop and Apple Account](airdrop.md). |
 | `wsm setup --recovery-dmg <PATH> --disk-image <PATH> --qemu <PATH> --opencore <PATH> --ovmf-code <PATH>` | Power-user overrides: your own recovery or installer image, disk image, QEMU binary, bootloader image or UEFI firmware. Any subset can be given. |
 | `wsm init [--write-opencore]` | Writes `wsm.toml` and prints the QEMU command the configuration produces. `--write-opencore` also writes the generated OpenCore `config.plist` to `opencore-config.plist` next to `wsm.toml`. |
-| `wsm login [--password-stdin] [--wait-secs <N>]` | Signs in at the macOS login screen by typing the password into the VM (asked with hidden input if `--password` is not given), then waits up to 30 seconds (default) for the agent. |
+| `wsm login [--password-stdin] [--wait-secs <N>]` | Resumes a paused Mac and checks its console. If locked, uses the matching saved account or prompts with hidden input. `--password-stdin` reads one line instead. Waits up to 30 seconds by default for the desktop to unlock. An unlocked desktop receives no keystrokes. |
 | `wsm autologin [--user <USER>] [--password <PW>] [--disable]` | Turns macOS automatic login on (default user `orchard`) or off. |
 | `wsm agent bootstrap` | First install of `orchard-agent`: stages it on the host bridge and prints a line to paste into macOS Terminal. |
 | `wsm agent install` | Uploads, compiles and restarts the `orchard-agent` that matches this `wsm`. |

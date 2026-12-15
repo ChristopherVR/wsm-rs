@@ -175,7 +175,7 @@ It prints the stage, percent and elapsed time as it goes, for example `[Installi
 
 If a stage fails, `wsm install-os` stops with the reason, saves the screen as `logs/failure-screen.png` and keeps its progress in `runtime/setup-state.json`. Run `wsm install-os` again to continue from that stage (it does not erase an installed disk again).
 
-The account's password is in `runtime/macos-account.json` (readable only by you). `wsm login`, `wsm autologin` and `wsm trim` can use it.
+Orchard saves the account in the instance's private `runtime/macos-account.json`. Run `wsm login` to unlock the matching account. The command checks the active macOS session and the password field before typing. It leaves the saved file unchanged.
 
 ### The full installer cache
 
@@ -276,7 +276,9 @@ wsm run safari
 
 `wsm start` starts `wsmd` if needed and boots macOS in the background. `wsm run` opens one app as its own window on your desktop, without the macOS desktop around it. Plain `wsm` opens a macOS shell in your terminal.
 
-If macOS stops at the login screen, sign in from the terminal with `wsm login`, or turn on automatic login:
+If the desktop locks, run `wsm login`. For the first sign-in after boot, orchard-agent may be offline. Use `wsm view` to select the account and focus the password field before supplying a password. `wsm login` prompts with hidden input when it cannot use a saved account. Scripts can supply one line with `--password-stdin`.
+
+To sign in automatically at startup, run the following command.
 
 ```text
 wsm autologin --user <your-macos-user>

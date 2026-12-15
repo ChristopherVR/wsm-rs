@@ -28,6 +28,7 @@ class Guest:
 
     def __init__(self):
         self.calls = []
+        self.sessions = []
 
     def control(self, request):
         if b"ResumeVm" in request:
@@ -50,6 +51,12 @@ class Guest:
             version = "26.3" if self.mode == "old" else "27.2"
             return dict(ok=True, macos=f"Version {version} (Build 26C123)", display_awake=True)
         if cmd == "exec":
+            if message["command"] == "/usr/bin/osascript" and self.sessions:
+                assert not message["shell"] and message["args"][:3] == ["-l", "JavaScript", "-e"]
+                session = self.sessions.pop(0) if len(self.sessions) > 1 else self.sessions[0]
+                if session is None:  # agent not running at the first login screen
+                    return None
+                return dict(ok=True, exit_code=0, stdout=json.dumps(session))
             if message["command"] == "sw_vers -productVersion":
                 self.calls.append("version")
                 return dict(ok=True, exit_code=0, stdout="27.2\n")
@@ -80,7 +87,9 @@ def endpoint(respond):
         def handle(self):
             request = self.rfile.readline()
             if request:
-                self.wfile.write(json.dumps(respond(request)).encode() + b"\n")
+                reply = respond(request)
+                if reply is not None:
+                    self.wfile.write(json.dumps(reply).encode() + b"\n")
 
     return listen(Handler)
 
@@ -227,6 +236,57 @@ def check_startup(cli, guest):
     print("Help, status, startup and app restoration checks passed in 12 languages")
 
 
+def check_login(cli, guest):
+    """A responding agent can be locked before, during and after sign-in."""
+    keys = []
+
+    class Keyboard(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.wfile.write(b'{"QMP":{}}\n')
+            for line in self.rfile:
+                message = json.loads(line)
+                if message["execute"] == "input-send-event":
+                    for event in message["arguments"]["events"]:
+                        if event["data"]["down"]:
+                            keys.append(event["data"]["key"]["data"])
+                self.wfile.write(b'{"return":{}}\n')
+
+    endpoint = "tcp:" + listen(Keyboard)
+    locked = dict(active=True, user="orchard", audit=1, locked=True, login_window=True, secure=True)
+    desktop = dict(locked, locked=False, login_window=False, secure=False)
+
+    def login(*sessions, password="x6q", wait=3):
+        guest.sessions = list(sessions)
+        guest.calls.clear()
+        keys.clear()
+        result = subprocess.run([*cli, "login", "--password-stdin", "--qmp-addr", endpoint,
+                                 "--wait-secs", str(wait)], input=password + "\n",
+                                capture_output=True, encoding="utf-8", timeout=12)
+        assert password not in result.stdout + result.stderr
+        return result
+
+    guest.state = "Paused"
+    result = login(desktop)
+    assert result.returncode == 0 and "already unlocked" in result.stdout and not keys, result
+    assert guest.calls == ["status", "resume", "exec"], guest.calls
+    for session in ({}, dict(locked, active=False), dict(desktop, login_window=True)):
+        assert login(session).returncode != 0 and not keys
+    assert login(locked, password="x\tq").returncode != 0 and not keys
+    assert login(locked, dict(locked, audit=2)).returncode != 0 and keys == ["shift"]
+    assert login(locked, desktop).returncode == 0 and keys == ["shift"]
+    for initial in (locked, None):
+        result = login(initial, initial, locked, desktop)
+        assert result.returncode == 0 and "desktop unlocked" in result.stdout, result
+        assert keys == ["shift", "meta_l", "a", "backspace", "x", "6", "q", "ret"], keys
+        assert guest.calls[-1] == "setup_host", guest.calls
+    for final in (locked, dict(desktop, user="other")):
+        result = login(locked, locked, final, wait=1)
+        assert result.returncode != 0 and "Timed out" in result.stderr, result
+        assert keys.count("ret") == 1 and "setup_host" not in guest.calls
+    guest.sessions.clear()
+    print("Login, resume, session change and unlock verification checks passed")
+
+
 def run(binary, root):
     os.chdir(root)
     guest = Guest()
@@ -235,6 +295,7 @@ def run(binary, root):
     subprocess.run([*cli, "init"], stdout=subprocess.DEVNULL, check=True, timeout=10)
     text = config.read_text(encoding="utf-8")
     for key, value in {
+        "name": "Fixture",
         "control_addr": endpoint(guest.control),
         "guest_agent_addr": endpoint(guest.agent),
         "vnc_addr": listen(Display),
@@ -244,6 +305,7 @@ def run(binary, root):
         assert n == 1, key
     config.write_text(text.replace("clipboard_sync = true", "clipboard_sync = false"), encoding="utf-8")
     check_startup(cli, guest)
+    check_login(cli, guest)
     if sys.platform == "linux":
         check_viewer(cli, guest)
         print("Detached window, menu movement and focus checks passed")

@@ -6,6 +6,7 @@ mod airdrop;
 mod apple_id;
 mod wsl_store;
 mod ios;
+mod login;
 mod macos27;
 #[cfg(target_os = "windows")]
 mod dcomp;
@@ -276,22 +277,8 @@ enum Commands {
     },
     /// List live macOS application windows reported by orchard-agent.
     Windows,
-    /// Sign in to the macOS login screen from the terminal (sends masked password via QEMU QMP and waits for orchard-agent).
-    Login {
-        /// Optional password (omit to type interactively with hidden echo).
-        #[arg(long)]
-        password: Option<String>,
-        /// Read password from stdin (one line, for scripts/pipelines).
-        #[arg(long, default_value_t = false)]
-        password_stdin: bool,
-        /// QEMU QMP endpoint for sending login keystrokes (default: `daemon.qmp_addr` from config;
-        /// `unix:<path>` for a socket path).
-        #[arg(long)]
-        qmp_addr: Option<String>,
-        /// Maximum seconds to wait for macOS desktop unlock (orchard-agent online).
-        #[arg(long, default_value_t = 30)]
-        wait_secs: u64,
-    },
+    /// Unlock macOS with the saved account or sign in with a supplied password.
+    Login(login::Login),
     /// Mount all Windows host drives (/Volumes/Host/C, D, ...) and sync WSL-style network config inside macOS.
     MountHost,
     /// AirDrop with iPhones, iPads and Macs through the host's Wi-Fi radio (Owly).
@@ -864,7 +851,6 @@ fn may_start_vm(cmd: &Commands) -> bool {
             | Commands::InstallOs { .. }
             | Commands::Macos27 { action: macos27::Macos27Command::Build { .. } | macos27::Macos27Command::Startup { .. } }
             | Commands::Repair
-            | Commands::Login { .. }
             | Commands::MountHost
             | Commands::Trim { .. }
             | Commands::SimTune
@@ -886,6 +872,15 @@ fn instance_qmp_alive(daemon: &wsm_core::DaemonConfig) -> bool {
     endpoints.iter().any(|ep| wsm_hypervisor::BlockingQmp::connect(ep).is_ok())
 }
 
+/// Check the selected instance without starting a daemon or changing its ports.
+async fn current_vm_status(config: &WsmConfig) -> Option<VmStatusReport> {
+    let request = send_daemon_request(&config.daemon.control_addr, &DaemonRequest::Status);
+    match tokio::time::timeout(std::time::Duration::from_secs(2), request).await {
+        Ok(Ok(DaemonResponse::Status(st))) => Some(st),
+        _ => None,
+    }
+}
+
 /// Port preflight (like WSM's SSH port move, PR #118): every loopback port this instance uses
 /// (wsmd control, orchard-agent, QMP, VNC, WebDriver, host bridge) must be free and outside the
 /// ranges Windows reserved for Hyper-V / WSL2 / WinNAT. A taken default moves to a free port
@@ -899,19 +894,14 @@ async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<Opti
 
     // A running wsmd of this instance already holds its own ports; with the VM up, QEMU holds
     // the rest. Nothing to check then.
-    let status = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        send_daemon_request(&config.daemon.control_addr, &DaemonRequest::Status),
-    )
-    .await;
-    let daemon_up = match status {
-        Ok(Ok(DaemonResponse::Status(st))) => {
+    let daemon_up = match current_vm_status(config).await {
+        Some(st) => {
             if !matches!(st.state, wsm_hypervisor::VmState::Stopped | wsm_hypervisor::VmState::Error) {
                 return Ok(Some(st));
             }
             true
         }
-        _ => {
+        None => {
             // A VM left running without its wsmd (or started by another tool) answers here.
             let addr = config.daemon.guest_agent_addr.clone();
             if tokio::task::spawn_blocking(move || agent_client::AgentClient::new(&addr).ping())
@@ -1081,6 +1071,7 @@ async fn run(cli: Cli) -> Result<()> {
             | Commands::View { .. }
             | Commands::Start { gui: true, .. }
             | Commands::Autologin { .. }
+            | Commands::Login(_)
             | Commands::Compact
             | Commands::Macos27 { action: macos27::Macos27Command::Build { .. } | macos27::Macos27Command::Startup { .. } }
     )
@@ -1494,14 +1485,10 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Login {
-            password,
-            password_stdin,
-            qmp_addr,
-            wait_secs,
-        } => {
-            let qmp_addr = qmp_addr.unwrap_or_else(|| config.daemon.qmp_addr.clone());
-            cmd_login(&config, password, password_stdin, &qmp_addr, wait_secs)
+        Commands::Login(login) => {
+            let instance = INSTANCE_NAME.get().map(String::as_str).unwrap_or(wsl::DEFAULT_INSTANCE);
+            let registered = cfg_path == wsl::instance_config_path(instance);
+            login.run(config, registered).await
         }
         Commands::MountHost => {
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
@@ -3235,126 +3222,6 @@ fn parse_usb_id_arg(spec: &str) -> Result<wsm_hypervisor::usb::UsbId> {
     wsm_hypervisor::usb::UsbId::parse(spec).ok_or_else(|| {
         anyhow::anyhow!("{}", tr!("'{}' is not a USB ID: use vid:pid with four hex digits each, for example 05ac:12a8 (`wsm devices list` shows them)", spec))
     })
-}
-
-/// Sign in to the macOS login screen from the CLI via QEMU QMP `send-key` and wait for orchard-agent.
-fn cmd_login(
-    config: &WsmConfig,
-    password: Option<String>,
-    password_stdin: bool,
-    qmp_addr: &str,
-    wait_secs: u64,
-) -> Result<()> {
-    use std::io::Write;
-    use std::time::{Duration, Instant};
-
-    let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
-    if agent.ping() {
-        println!("{}", tr!("Already signed in to macOS (orchard-agent is online)."));
-        return Ok(());
-    }
-
-    let pw = if let Some(p) = password {
-        p
-    } else if password_stdin {
-        let mut buf = String::new();
-        std::io::stdin().read_line(&mut buf)?;
-        buf.trim_end_matches(['\r', '\n']).to_string()
-    } else {
-        read_password_masked(tr!("macOS password: "))?
-    };
-
-    if pw.is_empty() {
-        anyhow::bail!("{}", tr!("empty password provided; aborting login"));
-    }
-
-    // QMP is a private AF_UNIX socket. On Windows QEMU runs either natively (socket in the
-    // local app data folder) or inside WSL 2 (socket in the WSL home, reached through a relay):
-    // try both, the native one first. Neither is reachable by other users.
-    let mut daemon_cfg = config.daemon.clone();
-    daemon_cfg.qmp_addr = qmp_addr.to_string();
-    let mut endpoints = vec![daemon_cfg.qmp_endpoint(false)];
-    if cfg!(windows) && !matches!(endpoints[0], wsm_core::QmpEndpoint::Tcp(_)) {
-        endpoints.push(daemon_cfg.qmp_endpoint(true));
-    }
-    let mut qmp = None;
-    let mut last_err = None;
-    for ep in &endpoints {
-        match wsm_hypervisor::BlockingQmp::connect(ep) {
-            Ok(c) => {
-                qmp = Some(c);
-                break;
-            }
-            Err(e) => last_err = Some(format!("{ep:?}: {e}")),
-        }
-    }
-    let Some(mut qmp) = qmp else {
-        anyhow::bail!(
-            "{}", tr!("cannot connect to the QEMU control socket ({}). Is the macOS VM running? Try `wsm start`", last_err.unwrap_or_default()));
-    };
-    let mut qmp_cmd = |payload: &serde_json::Value| -> Result<()> {
-        let command = payload["execute"].as_str().unwrap_or_default();
-        qmp.execute(command, payload.get("arguments").cloned())
-            .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("{}", tr!("QMP error: {}", e)))
-    };
-
-    let send_qcodes = |qmp: &mut dyn FnMut(&serde_json::Value) -> Result<()>,
-                       keys: &[&str],
-                       hold_ms: u64|
-     -> Result<()> {
-        let arr: Vec<serde_json::Value> = keys
-            .iter()
-            .map(|k| serde_json::json!({ "type": "qcode", "data": k }))
-            .collect();
-        qmp(&serde_json::json!({
-            "execute": "send-key",
-            "arguments": { "keys": arr, "hold-time": hold_ms }
-        }))
-    };
-
-    println!("{}", tr!("Sending sign-in credentials to macOS login screen..."));
-    // Wake screen if dimmed, then clear any stray characters in the password box (Cmd+A, Backspace)
-    send_qcodes(&mut qmp_cmd, &["shift"], 25)?;
-    std::thread::sleep(Duration::from_millis(180));
-    send_qcodes(&mut qmp_cmd, &["meta_l", "a"], 25)?;
-    std::thread::sleep(Duration::from_millis(40));
-    send_qcodes(&mut qmp_cmd, &["backspace"], 25)?;
-    std::thread::sleep(Duration::from_millis(120));
-
-    for ch in pw.chars() {
-        let Some((shift, qcode)) = char_to_qmp_keys(ch) else {
-            anyhow::bail!("{}", tr!("unsupported password character for QMP keyboard mapping"));
-        };
-        if shift {
-            send_qcodes(&mut qmp_cmd, &["shift", qcode], 25)?;
-        } else {
-            send_qcodes(&mut qmp_cmd, &[qcode], 25)?;
-        }
-        std::thread::sleep(Duration::from_millis(35));
-    }
-
-    send_qcodes(&mut qmp_cmd, &["ret"], 35)?;
-
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(wait_secs.max(1));
-    print!("{}", tr!("Waiting for macOS desktop unlock"));
-    let _ = std::io::stdout().flush();
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(500));
-        if agent.ping() {
-            println!();
-            let _ = agent.setup_host_integration(config.daemon.bridge_webdav_port);
-            println!(
-                "{}", tr!("Signed in to macOS! orchard-agent is online ({}s).", format_args!("{:.1}", start.elapsed().as_secs_f64())));
-            return Ok(());
-        }
-        print!(".");
-        let _ = std::io::stdout().flush();
-    }
-    println!();
-    anyhow::bail!(
-        "{}", tr!("Timed out after {}s waiting for macOS sign-in. Check your password or run `wsm view` to inspect the login screen.", wait_secs))
 }
 
 fn read_password_masked(prompt: &str) -> Result<String> {

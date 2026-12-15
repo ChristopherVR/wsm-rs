@@ -174,6 +174,11 @@ impl AgentClient {
         &self.addr
     }
 
+    /// Whether requests include the host's agent token.
+    pub fn has_token(&self) -> bool {
+        self.token.as_ref().is_some_and(|token| !token.is_empty())
+    }
+
     pub fn request(&self, payload: Value) -> Result<Value> {
         self.request_with_timeout(payload, Duration::from_secs(5))
     }
@@ -202,7 +207,9 @@ impl AgentClient {
         let mut resp = String::new();
         reader.read_line(&mut resp)?;
         if resp.trim().is_empty() {
-            bail!("empty response from orchard-agent");
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof, "empty response from orchard-agent",
+            ).into());
         }
         let val: Value = serde_json::from_str(resp.trim())?;
         if val.get("error").and_then(Value::as_str) == Some("unauthorized") {
