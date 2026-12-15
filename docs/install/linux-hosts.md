@@ -48,12 +48,14 @@ The Linux release does not include QEMU or OVMF. A QEMU binary copied from anoth
 
 | Distribution | Command |
 |---|---|
-| Ubuntu, Debian | `sudo apt install qemu-system-x86 qemu-utils ovmf` |
-| Fedora | `sudo dnf install qemu-system-x86 qemu-img edk2-ovmf` |
-| Arch | `sudo pacman -S qemu-desktop edk2-ovmf` |
+| Ubuntu, Debian | `sudo apt install qemu-system-x86 qemu-utils ovmf libxkbcommon-x11-0` |
+| Fedora | `sudo dnf install qemu-system-x86 qemu-img edk2-ovmf libxkbcommon-x11` |
+| Arch | `sudo pacman -S qemu-desktop edk2-ovmf libxkbcommon-x11` |
 | openSUSE | `sudo zypper install qemu-x86 qemu-tools qemu-ovmf-x86_64` |
 
 On other distributions, install the packages that provide `qemu-system-x86_64`, `qemu-img` and the x86_64 OVMF firmware.
+
+X11 windows also need `libxkbcommon-x11.so.0`. Run `wsm doctor` in your desktop session to check the keyboard libraries. The commands above include the X11 package for Debian, Ubuntu, Fedora and Arch. You can omit it on Wayland-only and headless systems.
 
 `wsm` looks for QEMU on your `PATH`, then in `/usr/bin` and `/usr/local/bin`. It looks for the OVMF code and variable files in these pairs, in order, and uses the first pair where both files exist:
 

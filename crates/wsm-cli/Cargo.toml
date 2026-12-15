@@ -52,3 +52,5 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32", features = ["client"] }
 # X11 compositing-manager probe (alpha corners need one)
 x11rb = "0.13"
+# Check the same dynamically loaded keyboard libraries as winit before opening a window.
+xkbcommon-dl = { version = "0.4.2", features = ["x11"] }

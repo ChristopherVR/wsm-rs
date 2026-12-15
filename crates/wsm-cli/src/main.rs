@@ -999,7 +999,17 @@ async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<Opti
     }
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match run_cli() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            cli_help::print_runtime_error(&error);
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli() -> Result<()> {
     // QEMU starts this for each connection macOS makes to the host bridge on the WSL2 backend.
     if let Some(port) = wsm_core::wsl::relay_port(std::env::args()) {
         return Ok(wsm_core::wsl::run_tcp_relay(port)?);
@@ -1823,6 +1833,10 @@ fn cmd_doctor(config: &WsmConfig) -> Result<()> {
     let qemu_spec = build_macos_qemu_command(config, caps.os, caps.hypervisor);
 
     println!("{}", tr!("=== WSM-RS Host Diagnostics ==="));
+    #[cfg(target_os = "linux")]
+    if let Err(e) = viewer_linux::check_desktop() {
+        println!("{}", tr!("warning: {}", e));
+    }
     println!("{}", tr!("  Host OS:            {} ({})", format_args!("{:?}", caps.os), caps.os_version));
     println!("{}", tr!("  Architecture:       {}", caps.arch));
     println!("{}", tr!("  Logical CPUs:       {} (recommended VM vCPUs: {})", caps.logical_cpus, caps.recommended_vcpus));

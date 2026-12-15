@@ -140,9 +140,9 @@ The Linux release does not bundle QEMU or OVMF. Install them from your distribut
 
 | Distribution | Command |
 |---|---|
-| Ubuntu, Debian | `sudo apt install qemu-system-x86 qemu-utils ovmf` |
-| Fedora | `sudo dnf install qemu-system-x86 qemu-img edk2-ovmf` |
-| Arch | `sudo pacman -S qemu-desktop edk2-ovmf` |
+| Ubuntu, Debian | `sudo apt install qemu-system-x86 qemu-utils ovmf libxkbcommon-x11-0` |
+| Fedora | `sudo dnf install qemu-system-x86 qemu-img edk2-ovmf libxkbcommon-x11` |
+| Arch | `sudo pacman -S qemu-desktop edk2-ovmf libxkbcommon-x11` |
 | openSUSE | `sudo zypper install qemu-x86 qemu-tools qemu-ovmf-x86_64` |
 
 `wsm` finds the distribution's OVMF files automatically and keeps its own writable copy of the UEFI variable store. See [Install on Linux hosts](linux-hosts.md) for the exact paths it checks.

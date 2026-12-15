@@ -8,6 +8,20 @@ use clap::{Command, CommandFactory, Error, FromArgMatches};
 
 use crate::{Cli, i18n};
 
+/// Keep Rust's debug report for English and explicit backtrace requests. In
+/// translated output, include each cause without adding English headings.
+pub(crate) fn print_runtime_error(error: &anyhow::Error) {
+    let mut stderr = io::stderr().lock();
+    match Words::for_language(i18n::language()) {
+        Some(words) if error.backtrace().status() != std::backtrace::BacktraceStatus::Captured => {
+            let _ = writeln!(stderr, "{}: {error:#}", words.word("Error"));
+        }
+        _ => {
+            let _ = writeln!(stderr, "Error: {error:?}");
+        }
+    }
+}
+
 pub(crate) fn parse_from(args: Vec<OsString>) -> Cli {
     // Reuse the parser's command tree for WSL aliases and command detection.
     let mut cmd = Cli::command();

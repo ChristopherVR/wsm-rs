@@ -30,6 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libx11-6 \
     libx11-xcb1 \
     libxkbcommon0 \
+    libxkbcommon-x11-0 \
     libxcursor1 \
     libxrandr2 \
     libxi6 \

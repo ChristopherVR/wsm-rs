@@ -281,11 +281,11 @@ fn check_linux_packages() {
     let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let like = |id: &str| os.lines().any(|l| (l.starts_with("ID=") || l.starts_with("ID_LIKE=")) && l.contains(id));
     let cmd = if like("debian") || like("ubuntu") {
-        "sudo apt install qemu-system-x86 qemu-utils ovmf"
+        "sudo apt install qemu-system-x86 qemu-utils ovmf libxkbcommon-x11-0"
     } else if like("fedora") || like("rhel") {
-        "sudo dnf install qemu-system-x86 qemu-img edk2-ovmf"
+        "sudo dnf install qemu-system-x86 qemu-img edk2-ovmf libxkbcommon-x11"
     } else if like("arch") {
-        "sudo pacman -S qemu-full edk2-ovmf"
+        "sudo pacman -S qemu-full edk2-ovmf libxkbcommon-x11"
     } else if like("suse") {
         "sudo zypper install qemu-x86 qemu-tools qemu-ovmf-x86_64"
     } else {

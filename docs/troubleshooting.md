@@ -139,9 +139,9 @@ Linux releases use your distribution's QEMU and OVMF packages:
 
 | Distribution | Command |
 |---|---|
-| Ubuntu, Debian | `sudo apt install qemu-system-x86 qemu-utils ovmf` |
-| Fedora | `sudo dnf install qemu-system-x86 qemu-img edk2-ovmf` |
-| Arch | `sudo pacman -S qemu-desktop edk2-ovmf` |
+| Ubuntu, Debian | `sudo apt install qemu-system-x86 qemu-utils ovmf libxkbcommon-x11-0` |
+| Fedora | `sudo dnf install qemu-system-x86 qemu-img edk2-ovmf libxkbcommon-x11` |
+| Arch | `sudo pacman -S qemu-desktop edk2-ovmf libxkbcommon-x11` |
 | openSUSE | `sudo zypper install qemu-x86 qemu-tools qemu-ovmf-x86_64` |
 
 Orchard looks for a matching firmware code and variable store pair in these locations, in order:

@@ -312,6 +312,44 @@ macro_rules! vdebug {
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayServer {
+    Wayland,
+    X11,
+}
+
+fn display_server(set: impl Fn(&str) -> bool) -> Option<DisplayServer> {
+    if set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET") {
+        Some(DisplayServer::Wayland)
+    } else if set("DISPLAY") {
+        Some(DisplayServer::X11)
+    } else {
+        None
+    }
+}
+
+fn current_display() -> Option<DisplayServer> {
+    display_server(|name| std::env::var(name).is_ok_and(|s| !s.is_empty()))
+}
+
+/// winit expects these libraries to be available and panics if the loader fails.
+/// Query its shared loader so the result is cached when the event loop opens.
+fn check_keyboard(server: DisplayServer) -> Result<()> {
+    if xkbcommon_dl::xkbcommon_option().is_none() || xkbcommon_dl::xkbcommon_compose_option().is_none() {
+        bail!("{}", tr!("The Linux viewer needs {}. Install the package that provides it ({}).",
+            "libxkbcommon.so.0", "libxkbcommon0 / libxkbcommon"));
+    }
+    if server == DisplayServer::X11 && xkbcommon_dl::x11::xkbcommon_x11_option().is_none() {
+        bail!("{}", tr!("The Linux viewer needs {}. Install the package that provides it ({}).",
+            "libxkbcommon-x11.so.0", "libxkbcommon-x11-0 / libxkbcommon-x11"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_desktop() -> Result<()> {
+    current_display().map_or(Ok(()), check_keyboard)
+}
+
 /// Entry point used by `crate::viewer::run_viewer_with_options` on Linux.
 pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
     if let Ok(v) = std::env::var("WSM_VNC_ADDR") {
@@ -320,12 +358,10 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
     if let Ok(a) = std::env::var("WSM_AGENT_ADDR") {
         opts.agent_addr = Some(a);
     }
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
-        bail!(
-            "no graphical session found (neither WAYLAND_DISPLAY nor DISPLAY is set). Connect any VNC client to {} instead.",
-            opts.vnc_addr
-        );
-    }
+    let server = current_display().with_context(|| tr!(
+        "No graphical session found. Set WAYLAND_DISPLAY or DISPLAY, or connect a VNC client to {}.", opts.vnc_addr
+    ))?;
+    check_keyboard(server)?;
     let cfg = ViewerConfig::load();
     let agent = opts.agent_addr.as_deref().map(AgentClient::new);
     let is_seamless = opts.seamless_app.is_some();
@@ -383,8 +419,8 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
         std::thread::sleep(Duration::from_millis(250));
     }
     let session = session.with_context(|| {
-        format!(
-            "could not connect to QEMU display at {} ({}). Ensure the VM is running.",
+        tr!(
+            "could not connect to the QEMU display at {} ({}). Check `wsm status`.",
             opts.vnc_addr,
             last_err.map(|e| format!("{e:#}")).unwrap_or_default()
         )
@@ -1800,8 +1836,8 @@ impl App {
                     return;
                 }
             }
-            let _ = proxy.send_event(UserEvent::Fatal(format!(
-                "lost the macOS display at {addr} ({reason}) and could not reconnect"
+            let _ = proxy.send_event(UserEvent::Fatal(tr!(
+                "lost the macOS display at {} ({}) and could not reconnect", addr, reason
             )));
         });
     }
@@ -1906,6 +1942,11 @@ impl ApplicationHandler<UserEvent> for App {
                     self.popups_stale = true;
                     self.apply_crop(g.crop);
                     self.geometry = Some(g);
+                } else if !self.is_wayland && !self.popup_surfaces.is_empty() {
+                    // Without a window manager X11 can move the parent without
+                    // a winit Moved event. Recheck its screen origin on this
+                    // existing poll. Unchanged popup pixels need no new upload.
+                    self.popups_stale = true;
                 }
                 if repaint {
                     self.mark_full();
@@ -2610,6 +2651,15 @@ fn hid_tile(w: &RfbWriter, moves: &[wsm_integration::agent::HidTileMove], fw: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wayland_does_not_require_the_x11_keyboard_library() {
+        let select = |vars: &[&str]| display_server(|key| vars.contains(&key));
+        assert_eq!(select(&[]), None);
+        assert_eq!(select(&["DISPLAY"]), Some(DisplayServer::X11));
+        assert_eq!(select(&["DISPLAY", "WAYLAND_DISPLAY"]), Some(DisplayServer::Wayland));
+        assert_eq!(select(&["WAYLAND_SOCKET"]), Some(DisplayServer::Wayland));
+    }
 
     #[test]
     fn x11_popup_tracks_parent_across_monitors_without_guest_damage() {

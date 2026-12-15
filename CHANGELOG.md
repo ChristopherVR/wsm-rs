@@ -18,6 +18,7 @@ This download includes the changes listed under 0.1.15 and 0.1.16. The earlier t
 - `wsm status` and `wsm macos27 status` skip the guest connection when macOS is paused.
 - `wsm ios setup` reports failed checks and download errors. It only starts a download when Xcode returns a recognizable list with no usable iOS runtime. Unrecognized output leaves the installation unchanged.
 - Detached app windows, including Web Inspector, keep the selected instance. With orchard-agent 2.1.4, Windows and Linux show the menu bar only for the active macOS app. X11 popups follow their parent when it moves.
+- On Linux, the viewer and `wsm doctor` identify missing keyboard libraries before window creation. The container includes the X11 keyboard library.
 - Release inventories include the unique serial number required for GitHub to sign them.
 
 ## [0.1.16] - 2026-12-14

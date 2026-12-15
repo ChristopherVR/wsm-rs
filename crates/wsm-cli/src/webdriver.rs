@@ -606,10 +606,10 @@ fi
                 return Ok(());
             }
         }
-        bail!(
-            "safaridriver did not become ready at {}. Verify Remote Automation is enabled (`sudo safaridriver --enable`) inside macOS.",
+        bail!("{}", tr!(
+            "safaridriver did not become ready at {}. Check Remote Automation in macOS (`sudo safaridriver --enable`).",
             self.base_url
-        )
+        ))
     }
 
     pub async fn ensure_session(&mut self) -> Result<String> {
@@ -689,7 +689,7 @@ fi
             let msg = val
                 .pointer("/value/message")
                 .and_then(Value::as_str)
-                .unwrap_or("WebDriver request failed");
+                .unwrap_or(tr!("WebDriver request failed"));
             if err_code == "invalid session id" {
                 self.session_id = None;
             }

@@ -381,8 +381,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(250));
     }
     let mut stream = stream.with_context(|| {
-        format!(
-            "could not connect to QEMU display at {}. Ensure the VM is running.",
+        tr!(
+            "could not connect to the QEMU display at {}. Check `wsm status`.",
             opts.vnc_addr
         )
     })?;
@@ -4592,10 +4592,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
-    println!(
-        "Connect any VNC/RFB client to {} (native Win32 viewer is Windows-only).",
-        opts.vnc_addr
-    );
+    println!("{}", tr!("Connect a VNC client to {} to view macOS on this platform.", opts.vnc_addr));
     Ok(())
 }
 

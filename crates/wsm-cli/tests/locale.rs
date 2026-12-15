@@ -47,6 +47,21 @@ fn locale_fallback_preserves_input_and_program_output() {
 }
 
 #[test]
+fn runtime_errors_use_the_same_heading_as_parse_errors() {
+    for (lang, heading) in [("en", "Error"), ("de", "Fehler"), ("fr", "Erreur"), ("ja", "エラー")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_wsm"))
+            .args(["--instance", "INVALID*", "path", "example"])
+            .env("WSM_LANG", lang)
+            .env("RUST_LIB_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.starts_with(heading) && text.contains("INVALID*"), "{lang}: {text}");
+    }
+}
+
+#[test]
 fn unavailable_daemon_still_returns_machine_readable_status() {
     let path = std::env::temp_dir().join(format!(
         "orchard-cli-{}.toml", wsm_integration::random_token_hex(8).unwrap()

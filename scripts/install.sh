@@ -123,16 +123,20 @@ if ! command -v qemu-system-x86_64 >/dev/null 2>&1 || [ "$have_ovmf" -eq 0 ]; th
   echo ""
   echo "Orchard needs QEMU and the OVMF UEFI firmware from your distribution. Install them with:"
   if command -v apt-get >/dev/null 2>&1; then
-    echo "  sudo apt install qemu-system-x86 qemu-utils ovmf"
+    echo "  sudo apt install qemu-system-x86 qemu-utils ovmf libxkbcommon-x11-0"
   elif command -v dnf >/dev/null 2>&1; then
-    echo "  sudo dnf install qemu-system-x86 qemu-img edk2-ovmf"
+    echo "  sudo dnf install qemu-system-x86 qemu-img edk2-ovmf libxkbcommon-x11"
   elif command -v pacman >/dev/null 2>&1; then
-    echo "  sudo pacman -S qemu-desktop edk2-ovmf"
+    echo "  sudo pacman -S qemu-desktop edk2-ovmf libxkbcommon-x11"
   elif command -v zypper >/dev/null 2>&1; then
     echo "  sudo zypper install qemu-x86 qemu-tools qemu-ovmf-x86_64"
   else
     echo "  your distribution's QEMU (qemu-system-x86_64, qemu-img) and OVMF packages"
   fi
+elif [ -n "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-}" ] &&
+    command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p | grep -F 'libxkbcommon-x11.so.0' >/dev/null; then
+  echo ""
+  echo "For X11 windows, install libxkbcommon-x11-0 (Debian/Ubuntu) or libxkbcommon-x11 (Fedora/Arch)."
 fi
 
 echo ""

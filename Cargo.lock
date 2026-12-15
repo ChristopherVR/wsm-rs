@@ -3980,6 +3980,7 @@ dependencies = [
  "wsm-integration",
  "wsm-proto",
  "x11rb",
+ "xkbcommon-dl",
 ]
 
 [[package]]

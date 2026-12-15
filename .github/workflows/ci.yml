@@ -88,7 +88,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb1-dev
+          sudo apt-get install -y pkg-config libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb1-dev xvfb xauth xdotool
 
       - name: Run workspace tests
         run: cargo test --workspace
@@ -100,6 +100,10 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --workspace --release
+
+      - name: Test startup, detached windows and menus on a private X11 display
+        if: runner.os == 'Linux'
+        run: python3 scripts/test-linux-viewer.py target/release/wsm
 
       - name: Run host doctor & GPU/compositor benchmarks
         shell: bash
