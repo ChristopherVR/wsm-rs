@@ -25,12 +25,17 @@ class Guest:
     mode = "normal"
     menu = False
     frontmost = True
+    helper = None
+    behind = False
 
     def __init__(self):
         self.calls = []
         self.sessions = []
 
     def control(self, request):
+        if b"SignInBrowser" in request:
+            self.calls.append("browser_ready")
+            return {"SignInBrowser": {"ready": self.mode != "old-daemon"}}
         if b"ResumeVm" in request:
             self.calls.append("resume")
             self.state = "Running"
@@ -49,8 +54,15 @@ class Guest:
             if self.mode == "legacy":
                 return dict(ok=True)
             version = "26.3" if self.mode == "old" else "27.2"
-            return dict(ok=True, macos=f"Version {version} (Build 26C123)", display_awake=True)
+            return dict(ok=True, macos=f"Version {version} (Build 26C123)", display_awake=True,
+                        sign_in_browser=self.mode != "old-agent")
         if cmd == "exec":
+            if message["command"] == "/bin/sh" and message["args"][2:3] == ["orchard-browser"]:
+                args = message["args"]
+                assert not message["shell"] and args[0] == "-c" and len(args) == 5
+                assert "setDefaultApplication" in args[1] and "on open location" in args[4]
+                self.calls.append("configure-" + args[3])
+                return dict(ok=True, exit_code=int(self.mode == "decline"))
             if message["command"] == "/usr/bin/osascript" and self.sessions:
                 assert not message["shell"] and message["args"][:3] == ["-l", "JavaScript", "-e"]
                 session = self.sessions.pop(0) if len(self.sessions) > 1 else self.sessions[0]
@@ -69,7 +81,14 @@ class Guest:
             return dict(ok=True, exit_code=1, stderr="unexpected command")
         if cmd == "get_window_by_id" and message["id"] == WINDOW["id"]:
             return dict(ok=True, window=WINDOW)
+        if cmd == "get_window_by_id" and self.helper and not self.helper["layer"]:
+            if message["id"] == self.helper["id"]:
+                return dict(ok=True, window=self.helper)
         if cmd == "list_all_windows":
+            if self.helper:
+                if self.behind:
+                    return dict(ok=True, windows=[WINDOW, self.helper], frontmost_windows=[self.helper["id"]])
+                return dict(ok=True, windows=[self.helper, WINDOW], frontmost_windows=[self.helper["id"]])
             return dict(ok=True, windows=[MENU, WINDOW] if self.menu else [WINDOW],
                         frontmost_windows=[WINDOW["id"]] if self.frontmost else [])
         return dict(ok=True)
@@ -170,6 +189,19 @@ def check_viewer(cli, guest):
         counts = Counter(guest.calls)
         assert counts["window_ping"] == counts["get_window_by_id"] == 1, counts
         assert not counts["launch"] and not counts["exec"], counts
+        guest.menu, guest.frontmost = False, True
+        # A separate app appeared after a click. Attach by ID, including a
+        # floating helper an older agent omits from get_window_by_id.
+        for wid, layer, behind in ((57, 0, False), (58, 3, False), (59, 0, True)):
+            xdotool("windowfocus", window)
+            xdotool("mousemove", "--window", window, "230", "175")
+            xdotool("click", "1")
+            guest.behind = behind
+            guest.helper = dict(WINDOW, id=wid, owner="OrchardTestHelper", layer=layer, h=115)
+            wait_for(viewer, lambda: len(visible()) == 2, "cross-app window")
+            guest.helper = None
+            wait_for(viewer, lambda: visible() == {window}, "cross-app window dismissed")
+        assert guest.calls.count("get_window_by_id") == 4 and "launch" not in guest.calls, guest.calls
     finally:
         if viewer.poll() is None:
             viewer.terminate()
@@ -199,6 +231,16 @@ def check_startup(cli, guest):
         about = translated("Time startup to orchard-agent readiness and optionally configure app restoration")
         assert result.returncode == 0 and "--reopen-apps" in result.stdout, result
         assert " ".join(about.split()) in " ".join(result.stdout.split()), result
+        assert not guest.calls, (lang, guest.calls)
+
+        guest.state = "Paused"
+        result = invoke("browser", "--help")
+        about = translated("Show or change the browser for ChatGPT and Codex sign-in")
+        assert result.returncode == 0 and " ".join(about.split()) in " ".join(result.stdout.split()), result
+        assert all(word in result.stdout for word in ("macos", "copy", "windows")), result
+        assert not guest.calls, (lang, guest.calls)
+        result = invoke("browser")
+        assert result.returncode == 0 and translated("Sign-in browser is set to {}.").format("macos") in result.stdout, result
         assert not guest.calls, (lang, guest.calls)
 
         # Both status commands must leave a paused guest alone, even if TCP is reachable.
@@ -233,7 +275,7 @@ def check_startup(cli, guest):
                 error = "could not update session preferences: {}"
                 assert translated(error).format("fixture preference error") in result.stderr, result
     guest.mode = "normal"
-    print("Help, status, startup and app restoration checks passed in 12 languages")
+    print("Help, browser selection, status, startup and app restoration checks passed in 12 languages")
 
 
 def check_login(cli, guest):
@@ -287,6 +329,37 @@ def check_login(cli, guest):
     print("Login, resume, session change and unlock verification checks passed")
 
 
+def check_browser(cli, guest, root, config, text):
+    def select(mode):
+        guest.calls.clear()
+        return subprocess.run([*cli, "browser", mode], capture_output=True, encoding="utf-8", timeout=15)
+
+    pref = root / "data" / "runtime" / "sign-in-browser"
+    result = select("copy")
+    assert result.returncode != 0 and not pref.exists() and not guest.calls, result
+    if sys.platform != "win32":
+        assert select("windows").returncode != 0 and not pref.exists() and not guest.calls
+        return
+
+    # All paths belong to this test's private home. No live Mac or system browser is used.
+    for data in (root / ".wsm-data", root / "wsm-rs" / "wsm" / "data"):
+        data.mkdir(exist_ok=True, parents=True)
+        (data / "agent-token").write_text("fixture", encoding="utf-8")
+    config.write_text(text, encoding="utf-8")
+    for mode in ("old-agent", "old-daemon"):
+        guest.mode = mode
+        result = select("windows")
+        assert result.returncode != 0 and "exec" not in guest.calls and not pref.exists(), result
+    guest.mode = "decline"
+    result = select("windows")
+    assert result.returncode != 0 and "configure-windows" in guest.calls and not pref.exists(), (result, guest.calls)
+    guest.mode = "normal"
+    for mode in ("copy", "windows", "copy", "windows", "macos"):
+        result = select(mode)
+        assert result.returncode == 0 and pref.read_text() == mode and "configure-" + mode in guest.calls, result
+    print("Windows sign-in mode, compatibility and cancelled approval checks passed")
+
+
 def run(binary, root):
     os.chdir(root)
     guest = Guest()
@@ -303,12 +376,14 @@ def run(binary, root):
     }.items():
         text, n = re.subn(f"^{key} = .*", lambda _: f"{key} = {json.dumps(value)}", text, flags=re.M)
         assert n == 1, key
+    text = text.replace("[vm]\n", f"[vm]\ndata_dir = {json.dumps(str(root / 'data'))}\n", 1)
     config.write_text(text.replace("clipboard_sync = true", "clipboard_sync = false"), encoding="utf-8")
     check_startup(cli, guest)
     check_login(cli, guest)
+    check_browser(cli, guest, root, config, text)
     if sys.platform == "linux":
         check_viewer(cli, guest)
-        print("Detached window, menu movement and focus checks passed")
+        print("Detached window, menu movement, focus and cross-app handoff checks passed")
 
 
 if __name__ == "__main__":

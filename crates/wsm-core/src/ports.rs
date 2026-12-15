@@ -280,10 +280,13 @@ pub fn plan_port_moves(
 /// as access denied, which also counts as not free.
 pub fn host_port_free(port: u16) -> bool {
     use std::io::ErrorKind;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
-    // Each probe is its own call so its listener is closed before the next bind.
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    // Binding is enough to check availability. Never start a wildcard listener
+    // just to probe a port, which can prompt for network access on Windows.
     fn probe(addr: SocketAddr) -> std::io::Result<()> {
-        TcpListener::bind(addr).map(drop)
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        socket.bind(&addr.into())
     }
     if probe((Ipv4Addr::LOCALHOST, port).into()).is_err() {
         return false;
@@ -445,6 +448,18 @@ mod tests {
         assert_eq!(tcp_port_of("127.0.0.1:47902"), Some(47902));
         assert_eq!(tcp_port_of("[::1]:47902"), Some(47902));
         assert_eq!(with_port("localhost:1", 2), "localhost:2");
+    }
+
+    #[test]
+    fn a_bound_wildcard_is_busy_even_before_listen() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        let addr = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
+        socket.bind(&addr.into()).unwrap();
+        let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+        assert!(!host_port_free(port));
+        drop(socket);
+        assert!(host_port_free(port));
     }
 
     #[test]

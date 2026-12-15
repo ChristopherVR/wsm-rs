@@ -3,6 +3,17 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+- `wsm browser` shows the sign-in browser for this Mac. On Windows, choose `copy` for copied ChatGPT or Codex sign-in links, or `windows` for automatic handoff with macOS approval. The default is `macos`.
+
+### Fixed
+- Browsers, Skydive setup and System Settings opened from a Mac app can now appear in their own host windows. Orchard reuses the existing Mac window and checks which window is in front before sending a close click.
+- `wsm agent install` can update a Mac without developer tools using the matching release binary. Orchard checks the download and the uploaded file before installing it.
+- Windows viewers respect the clipboard sync setting for background updates and keyboard shortcuts.
+- Localhost forwarding checks port availability without opening a temporary network listener.
+
 ## [0.1.18] - 2026-12-15
 
 ### Fixed

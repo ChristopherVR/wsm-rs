@@ -29,6 +29,33 @@ pub(super) async fn handle(
         return r;
     }
 
+    if rest == "interop/sign-in" {
+        if method != Method::POST {
+            return status(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if !state.interop || req.headers().contains_key(hyper::header::ORIGIN) {
+            return status(StatusCode::FORBIDDEN);
+        }
+        let Some(daemon) = state.sign_in.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return status(StatusCode::FORBIDDEN);
+        };
+        let body = match super::read_body_capped(req.into_body(), 8192).await {
+            Ok(body) => body,
+            Err(code) => return status(code),
+        };
+        let Some(link) = std::str::from_utf8(&body).ok()
+            .and_then(wsm_integration::sign_in_browser::SignInLink::parse) else {
+            return status(StatusCode::BAD_REQUEST);
+        };
+        return if daemon.prepare_sign_in(link.port, false).await
+            && tokio::task::spawn_blocking(move || link.open()).await.unwrap_or(false)
+        {
+            status(StatusCode::NO_CONTENT)
+        } else {
+            status(StatusCode::FORBIDDEN)
+        };
+    }
+
     if rest == "interop/exec" {
         if method != Method::POST {
             return status(StatusCode::METHOD_NOT_ALLOWED);

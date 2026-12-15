@@ -439,6 +439,7 @@ Run `wsm help` to browse commands or `wsm help macos27 startup` for a specific c
 | `wsm agent install \| status \| bootstrap` | Install, inspect or first-time bootstrap orchard-agent (`wsm --update`) |
 | `wsm view` | Show the macOS desktop for setup or troubleshooting |
 | `wsm login [--password-stdin]` | Unlock a running Mac with its saved account or supply a password for this sign-in |
+| `wsm browser [macos\|copy\|windows]` | Show or change how [ChatGPT and Codex sign-in links](docs/interop.md#chatgpt-and-codex-sign-in) open |
 | `wsm autologin --user <u> --password <p>` | Configure hands-free macOS automatic login (kcpassword) |
 
 ### Development and diagnostics

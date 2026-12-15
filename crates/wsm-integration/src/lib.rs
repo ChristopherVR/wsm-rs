@@ -23,6 +23,7 @@ pub mod opencore;
 pub mod path_bridge;
 pub mod provision;
 pub mod shortcuts;
+pub mod sign_in_browser;
 #[cfg(target_os = "windows")]
 pub mod win_shell;
 pub mod wsl_distro;

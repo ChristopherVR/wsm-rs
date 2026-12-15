@@ -25,7 +25,7 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--pty-exec" 
 // `ORCHARD_AGENT_PORT` overrides the listen port (used for side-by-side testing) and
 // `ORCHARD_AGENT_NO_PORT_MIRROR=1` disables host localhost port mirroring.
 
-let agentVersion = "2.1.4"
+let agentVersion = "2.1.5"
 let agentProtocol = 2
 let defaultAgentPort: UInt16 = 47901
 /// When this agent process started (Unix seconds). Reported by `ping` and `version` so the
@@ -1044,7 +1044,7 @@ func setNoDelay(_ fd: Int32) {
 
 /// Relay an accepted macOS-loopback client to host port `port` by handing the socket to
 /// `/usr/bin/nc` as its stdin/stdout. The agent does not copy any bytes itself.
-func relayClientViaNetcat(_ clientFd: Int32, port: UInt16) {
+func relayClientViaNetcat(_ clientFd: Int32, port: UInt16, destination: String = "10.0.2.2") {
     var fa: posix_spawn_file_actions_t? = nil
     posix_spawn_file_actions_init(&fa)
     defer { posix_spawn_file_actions_destroy(&fa) }
@@ -1057,7 +1057,7 @@ func relayClientViaNetcat(_ clientFd: Int32, port: UInt16) {
     posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF))
     var sigDefault: sigset_t = sigset_t(1) << sigset_t(SIGPIPE - 1)
     posix_spawnattr_setsigdefault(&attr, &sigDefault)
-    let argv = ["/usr/bin/nc", "10.0.2.2", String(port)]
+    let argv = ["/usr/bin/nc", destination, String(port)]
     var cargs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) } + [nil]
     defer { for p in cargs { free(p) } }
     var pid: pid_t = 0
@@ -1076,7 +1076,7 @@ func handleForwardedClient(_ clientFd: Int32, port: UInt16) {
     relayClientViaNetcat(clientFd, port: port)
 }
 
-func bindLoopbackV4(_ port: UInt16) -> Int32 {
+func bindIPv4(_ port: UInt16, address: String) -> Int32 {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { return -1 }
     var one: Int32 = 1
@@ -1085,7 +1085,7 @@ func bindLoopbackV4(_ port: UInt16) -> Int32 {
     sa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     sa.sin_family = sa_family_t(AF_INET)
     sa.sin_port = port.bigEndian
-    sa.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    sa.sin_addr = in_addr(s_addr: inet_addr(address))
     let rc = withUnsafePointer(to: &sa) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
             bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -1157,7 +1157,7 @@ func ensureLocalhostForward(port: UInt16, pinned: Bool = false) -> Bool {
     }
     forwardLock.unlock()
 
-    let fd4 = bindLoopbackV4(port)
+    let fd4 = bindIPv4(port, address: "127.0.0.1")
     let fd6 = bindLoopbackV6(port)
     if fd4 < 0 && fd6 < 0 {
         return false
@@ -1883,6 +1883,73 @@ func handleActivity() -> [String: Any] {
     ]
 }
 
+// MARK: - Optional Windows browser sign-in
+
+// QEMU forwards guest TCP ports to the virtual NIC. The app normally binds
+// only to loopback. Only its own signed process may request a callback port.
+private let signInLock = NSLock()
+private var signInListeners: [UInt16: Int32] = [:]
+
+private func signInOwner(_ port: UInt16) -> Int32? {
+    let (rc, out) = runProc("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpn"], timeout: 2)
+    guard rc == 0 else { return nil }
+    var pid: Int32?
+    for line in out.split(separator: "\n") {
+        if line.first == "p" { pid = Int32(line.dropFirst()) }
+        if line == "n127.0.0.1:\(port)" { return pid }
+    }
+    return nil
+}
+
+private func isSignInApp(_ pid: Int32) -> Bool {
+    let (rc, output) = runProc("/bin/ps", ["-p", String(pid), "-o", "comm="], timeout: 2)
+    let exe = output.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard rc == 0, exe.hasPrefix("/"), ["ChatGPT", "Codex", "codex"].contains(URL(fileURLWithPath: exe).lastPathComponent)
+    else { return false }
+    let requirement = #"=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2" and (identifier "com.openai.codex" or identifier "codex")"#
+    return runProc("/usr/bin/codesign", ["--verify", "-R", requirement, exe], timeout: 3).0 == 0
+}
+
+private func prepareSignIn(_ port: UInt16) -> Bool {
+    guard currentAgentToken() != nil, let pid = signInOwner(port), isSignInApp(pid) else { return false }
+    signInLock.lock()
+    defer { signInLock.unlock() }
+    if let existing = signInListeners[port] { return existing == pid }
+    let fd = bindIPv4(port, address: "10.0.2.15")
+    guard fd >= 0 else { return false }
+    signInListeners[port] = pid
+    DispatchQueue.global(qos: .utility).async {
+        defer {
+            signInLock.lock()
+            close(fd)
+            signInListeners.removeValue(forKey: port)
+            signInLock.unlock()
+        }
+        // Pass the byte stream directly to the existing app listener. Never
+        // inspect, log or rewrite browser responses. Stop on owner change.
+        let deadline = ProcessInfo.processInfo.systemUptime + 300
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&event, 1, 5000)
+            guard ready >= 0, signInOwner(port) == pid else { break }
+            if ready == 0 { continue }
+            guard event.revents & Int16(POLLIN) != 0 else { break }
+            var client = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let incoming = withUnsafeMutablePointer(to: &client) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(fd, $0, &length) }
+            }
+            guard incoming >= 0 else { break }
+            guard client.sin_addr.s_addr == inet_addr(bootstrapPeer) else {
+                close(incoming)
+                continue
+            }
+            relayClientViaNetcat(incoming, port: port, destination: "127.0.0.1")
+        }
+    }
+    return true
+}
+
 func handleListeningPorts() -> [String: Any] {
     let (_, out) = runProc("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], timeout: 5.0)
     let me = getpid()
@@ -2060,6 +2127,7 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
     switch cmd {
     case "ping":
         resp["agent"] = "orchard-agent-swift"
+        resp["sign_in_browser"] = true
         resp["version"] = agentVersion
         resp["protocol"] = agentProtocol
         resp["started"] = agentStartedAt
@@ -2184,6 +2252,9 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
         resp = try handleExec(json)
     case "activity":
         resp = handleActivity()
+    case "prepare_sign_in":
+        let port = try optInt(json, "port", 0, 1024, 65535)
+        resp["ready"] = port >= 1024 && prepareSignIn(UInt16(port))
     case "listening_ports":
         resp = handleListeningPorts()
     default:

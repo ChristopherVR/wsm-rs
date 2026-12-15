@@ -11,6 +11,12 @@
 //! - Input hardening (held key/button flush on WM_KILLFOCUS, auto-repeat & AltGr filters)
 //! - Two-way drag & drop (Windows Explorer -> macOS via WM_DROPFILES, macOS -> Windows via CF_HDROP)
 
+#[derive(Clone, Copy, Debug)]
+pub struct BoundWindow {
+    pub id: u32,
+    pub handoff: bool,
+}
+
 // Only `vnc_addr` is read by the non-Windows fallback viewer.
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone)]
@@ -25,6 +31,7 @@ pub struct ViewerOptions {
     /// When set, binds strictly to this specific macOS CGWindowID (used for popped-out child windows
     /// such as Safari Web Inspector, Settings, or secondary windows).
     pub window_id: Option<u32>,
+    pub handoff: bool,
 }
 
 pub fn run_native_vnc_viewer(
@@ -43,6 +50,7 @@ pub fn run_native_vnc_viewer(
         seamless_app: None,
         seamless_url: None,
         window_id: None,
+        handoff: false,
     })
 }
 
@@ -52,7 +60,7 @@ pub fn run_seamless_app_viewer(
     app_name: &str,
     url: Option<&str>,
     windows_frame: bool,
-    window_id: Option<u32>,
+    window: Option<BoundWindow>,
 ) -> anyhow::Result<()> {
     run_viewer_with_options(ViewerOptions {
         vnc_addr: vnc_addr.to_string(),
@@ -61,7 +69,8 @@ pub fn run_seamless_app_viewer(
         windows_frame,
         seamless_app: Some(app_name.to_string()),
         seamless_url: url.map(|s| s.to_string()),
-        window_id,
+        window_id: window.map(|w| w.id),
+        handoff: window.is_some_and(|w| w.handoff),
     })
 }
 
@@ -103,14 +112,17 @@ pub(crate) fn detached_command(
     exe: &std::path::Path,
     config: Option<&std::path::Path>,
     app: &str,
-    window_id: u32,
+    window: BoundWindow,
     windows_frame: bool,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new(exe);
     if let Some(path) = config {
         cmd.arg("--config").arg(path);
     }
-    cmd.args(["run", "--gui", "--window-id"]).arg(window_id.to_string());
+    cmd.args(["run", "--gui", "--window-id"]).arg(window.id.to_string());
+    if window.handoff {
+        cmd.arg("--handoff");
+    }
     if windows_frame {
         cmd.arg("--win-frame");
     }
@@ -329,7 +341,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     let initial_crop: Option<(i32, i32, u32, u32)> =
         if let (Some(app_name), Some(ag)) = (&opts.seamless_app, &agent) {
             if let Some(wid) = opts.window_id {
-                match ag.get_window_by_id(wid) {
+                match crate::handoff::attached_window(ag, wid) {
                     Ok(Some(win)) => {
                         tracked_owner = Some(win.owner.clone());
                         Some((win.x.max(0), win.y.max(0), win.w.max(200), win.h.max(120)))
@@ -503,6 +515,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         input_tx: Sender<InputEv>,
         held_keys: Mutex<HashSet<u32>>,
         held_buttons: AtomicU8,
+        handoff_input: crate::handoff::Activation,
+        copy_click: crate::browser::RecentClick,
         last_ptr_xy: Mutex<(u16, u16)>,
         // Visible guest source rectangle and menu-bar flag for each overlay HWND.
         overlay_origins: Mutex<HashMap<isize, (CropRect, bool)>>,
@@ -517,6 +531,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
     impl ViewerShared {
         fn send_key(&self, down: bool, keysym: u32) {
+            if down && matches!(keysym, 0xff0d | 0xff8d | 0x20) {
+                self.handoff_input.record();
+            }
             if let Ok(mut hk) = self.held_keys.lock() {
                 if down {
                     hk.insert(keysym);
@@ -528,7 +545,13 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         }
 
         fn send_ptr(&self, mask: u8, x: u16, y: u16) {
-            self.held_buttons.store(mask & 0x07, Ordering::Relaxed);
+            let was = self.held_buttons.swap(mask & 0x07, Ordering::Relaxed);
+            if was & 1 != 0 && mask & 1 == 0 {
+                self.copy_click.record();
+            }
+            if mask & !was & 0x07 != 0 {
+                self.handoff_input.record();
+            }
             if let Ok(mut lp) = self.last_ptr_xy.lock() {
                 *lp = (x, y);
             }
@@ -847,6 +870,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         input_tx: input_tx.clone(),
         held_keys: Mutex::new(HashSet::new()),
         held_buttons: AtomicU8::new(0),
+        handoff_input: crate::handoff::Activation::default(),
+        copy_click: crate::browser::RecentClick::default(),
         last_ptr_xy: Mutex::new((0, 0)),
         overlay_origins: Mutex::new(HashMap::new()),
         menubar_click_at: Mutex::new(None),
@@ -1276,8 +1301,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         let mut current_wid = tracked_win_id;
         let init_owner = tracked_owner.clone();
         let win_frame_flag = opts.windows_frame;
+        let secondary = is_child_viewer && !opts.handoff;
+        let instance_addr = opts.vnc_addr.clone();
         std::thread::spawn(move || {
             let mut missing_streak = 0u32;
+            let mut handoffs = crate::handoff::Handoffs::default();
             let mut spawned_children: HashSet<u32> = HashSet::new();
             let mut last_stack_sig = String::new();
             let mut last_order = Vec::new();
@@ -1311,7 +1339,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 let all_wins = &stack.windows;
 
                 // Separate layer-0 app windows from layer >= 20 menu/popup windows
-                let normal_wins: Vec<_> = all_wins.iter().filter(|w| w.layer == 0).collect();
+                if let Some(id) = current_wid {
+                    handoffs.poll(&stack, id, &app_lower, &shared_track.handoff_input, win_frame_flag, &instance_addr);
+                }
+                let normal_wins: Vec<_> = all_wins.iter()
+                    .filter(|w| crate::handoff::track_window(w, current_wid)).collect();
 
                 let my_pos = if let Some(wid) = current_wid {
                     normal_wins.iter().position(|w| w.id == wid).or_else(|| {
@@ -1381,7 +1413,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     let clicked_recently = shared_track.menubar_click_at.lock().ok()
                         .and_then(|t| *t)
                         .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-                    let popups = app_popups(all_wins, win, is_child_viewer, mb_h as i32, clicked_recently);
+                    let popups = app_popups(all_wins, win, secondary, mb_h as i32, clicked_recently);
 
                     let mut g = fb_track.lock().unwrap_or_else(|e| e.into_inner());
                     g.menu_focus.observe(poll_started, stack.owns_menu(win));
@@ -1502,7 +1534,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 if let Ok(exe) = std::env::current_exe() {
                                     let mut cmd = detached_command(
                                         &exe, crate::CONFIG_PATH.get().map(|p| p.as_path()),
-                                        &app_name, child.id, win_frame_flag,
+                                        &app_name, BoundWindow { id: child.id, handoff: false }, win_frame_flag,
                                     );
                                     if let Ok(proc_handle) = cmd.spawn() {
                                         child_procs_track
@@ -2236,6 +2268,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             }
             WM_KILLFOCUS => {
                 if let Some(s) = &shared_opt {
+                    s.handoff_input.cancel();
+                    s.copy_click.take();
                     s.flush_held_inputs();
                 }
                 FOCUS_LOST.store(true, Ordering::SeqCst);
@@ -3136,9 +3170,14 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     let clip_sync: Arc<Mutex<(u32, i64, String)>> = Arc::new(Mutex::new((0, -1, String::new())));
 
     // Background two-way Windows <-> macOS clipboard sync (text every 350ms + exported files every 3s)
-    if !is_child_viewer && let Some(ag_exp) = agent.clone() {
+    let clipboard_config = viewer_config();
+    let clipboard_enabled = clipboard_config.compositor.clipboard_sync;
+    if clipboard_enabled && !is_child_viewer && let Some(ag_exp) = agent.clone() {
         let fb_exp = Arc::clone(&fb);
         let clip_bg = Arc::clone(&clip_sync);
+        let copy_source = tracked_owner.as_deref()
+            .filter(|owner| matches!(*owner, "ChatGPT" | "Codex"))
+            .map(|_| (hwnd.0 as isize, Arc::clone(&shared), clipboard_config));
         std::thread::spawn(move || {
             // Initial handshake: seed macOS clipboard if Windows has text, otherwise record baseline
             let init_win_seq = windows_clipboard_seq();
@@ -3186,6 +3225,14 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 if let Ok((mc, mtxt)) = ag_exp.get_clipboard_text()
                     && mc != prev_mac_cnt
                 {
+                    if let Some((handle, state, cfg)) = &copy_source
+                        && state.copy_click.take()
+                        && prev_mac_cnt >= 0 && mc > prev_mac_cnt
+                        && unsafe { GetForegroundWindow() }.0 as isize == *handle
+                        && cfg.interop.enabled
+                    {
+                        crate::browser::open_copied_link(cfg, &mtxt);
+                    }
                     if !mtxt.is_empty() && mtxt != prev_txt {
                         if write_windows_clipboard_text(&mtxt) {
                             let new_seq = windows_clipboard_seq();
@@ -3925,7 +3972,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                     let lower = (vk as u8).to_ascii_lowercase() as u32;
                                     // Instant pre-paste sync on Ctrl+V so Windows clipboard is ALWAYS
                                     // inside macOS NSPasteboard BEFORE Cmd+V arrives!
-                                    if lower == b'v' as u32
+                                    if clipboard_enabled && lower == b'v' as u32
                                         && let Some(ag) = &agent
                                     {
                                         let seq = windows_clipboard_seq();
@@ -3952,7 +3999,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
                                     // Instant post-copy sync on Ctrl+C / Ctrl+X so macOS clipboard
                                     // lands in Windows clipboard within ~90ms!
-                                    if (lower == b'c' as u32 || lower == b'x' as u32)
+                                    if clipboard_enabled && (lower == b'c' as u32 || lower == b'x' as u32)
                                         && let Some(ag_c) = agent.clone()
                                     {
                                         let clip_c = Arc::clone(&clip_sync);
@@ -4391,12 +4438,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     }
 
     if is_child_viewer {
-        let crop_opt = fb.lock().unwrap_or_else(|e| e.into_inner()).crop;
-        if let Some(c) = crop_opt {
-            // Click this specific child window's macOS red close button (x+14, y+14) so closing
-            // one Web Inspector never closes an unrelated Safari tab or another Inspector!
-            let close_x = (c.x + 14) as u16;
-            let close_y = (c.y + 14) as u16;
+        if CLOSED_FLAG.load(Ordering::SeqCst)
+            && let (Some(ag), Some(id)) = (&agent, opts.window_id)
+            && let Some((close_x, close_y)) = crate::handoff::close_point(ag, id)
+        {
             let _ = input_tx.send(InputEv::Pointer {
                 mask: 0,
                 x: close_x,
@@ -5414,11 +5459,12 @@ mod tests {
         use clap::Parser;
         use std::path::Path;
         let config = Path::new("Other VM/wsm.toml");
-        let cmd = super::detached_command(Path::new("wsm"), Some(config), "Terminal", 71, true);
+        let cmd = super::detached_command(Path::new("wsm"), Some(config), "Terminal",
+            super::BoundWindow { id: 71, handoff: false }, true);
         let cli = crate::Cli::try_parse_from(std::iter::once(cmd.get_program()).chain(cmd.get_args())).unwrap();
         assert_eq!(cli.config.as_deref(), Some(config));
         assert!(matches!(cli.command, crate::Commands::Run {
-            gui: true, win_frame: true, window_id: Some(71), target, args,
+            gui: true, win_frame: true, window_id: Some(71), handoff: false, target, args,
         } if target == "Terminal" && args.is_empty()));
     }
 

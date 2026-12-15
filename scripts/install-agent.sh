@@ -1,9 +1,9 @@
 #!/bin/zsh
 # Install or update orchard-agent inside macOS.
 #
-# usage: install-agent.sh <orchard-agent.swift> [token-file] [bridge-port] [wsmhost.py]
+# usage: install-agent.sh <orchard-agent.swift> [token-file] [bridge-port] [wsmhost.py] [binary-sha256]
 #
-# Compiles the agent with the Xcode Command Line Tools (`swiftc`), installs it to
+# Compiles the agent with the Xcode Command Line Tools (`swiftc`) or verifies a release binary, installs it to
 # ~/.orchard/orchard-agent, stores the host's agent token (if given) in
 # ~/Library/Application Support/Orchard/agent-token (mode 600), and (re)starts the
 # dev.orchard.agent LaunchAgent. `wsm agent install` runs this for you; for the very first
@@ -14,18 +14,40 @@ src="${1:?usage: install-agent.sh <orchard-agent.swift> [token-file]}"
 token_file="${2:-}"
 bridge_port="${3:-}"
 wsmhost_src="${4:-}"
+binary_sha="${5:-}"
 dir="$HOME/.orchard"
 support="$HOME/Library/Application Support/Orchard"
 plist="$HOME/Library/LaunchAgents/dev.orchard.agent.plist"
 label="dev.orchard.agent"
 
-if ! xcrun --find swiftc >/dev/null 2>&1; then
+if [[ -z "$binary_sha" ]] && ! xcrun --find swiftc >/dev/null 2>&1; then
   echo "ERROR: swiftc not found. Install the Command Line Tools first: xcode-select --install" >&2
   exit 2
 fi
 
 mkdir -p "$dir" "$support" "$HOME/Library/LaunchAgents"
 chmod 700 "$support"
+
+if [[ -n "$binary_sha" ]]; then
+  # Check the uploaded bytes before signing locally or changing any settings.
+  cp "${src:h}/orchard-agent-macos-x86_64" "$dir/orchard-agent.new"
+  if [[ "$(/usr/bin/shasum -a 256 "$dir/orchard-agent.new" | /usr/bin/awk '{print $1}')" != "$binary_sha" ]]; then
+    rm -f "$dir/orchard-agent.new"
+    echo "ERROR: orchard-agent SHA-256 mismatch" >&2
+    exit 1
+  fi
+  chmod 755 "$dir/orchard-agent.new"
+else
+  echo "Compiling orchard-agent (this takes about a minute)..."
+  build_log=$(mktemp /tmp/orchard-agent-build.XXXXXX)
+  if ! xcrun swiftc -O -o "$dir/orchard-agent.new" "$src" >"$build_log" 2>&1; then
+    cat "$build_log" >&2
+    rm -f "$build_log" "$dir/orchard-agent.new"
+    echo "ERROR: orchard-agent failed to compile" >&2
+    exit 1
+  fi
+  rm -f "$build_log"
+fi
 
 if [[ -n "$token_file" ]]; then
   umask 077
@@ -65,16 +87,6 @@ command_not_found_handler() {
 ZEOF
   fi
 fi
-
-echo "Compiling orchard-agent (this takes about a minute)..."
-build_log=$(mktemp /tmp/orchard-agent-build.XXXXXX)
-if ! xcrun swiftc -O -o "$dir/orchard-agent.new" "$src" >"$build_log" 2>&1; then
-  cat "$build_log" >&2
-  rm -f "$build_log" "$dir/orchard-agent.new"
-  echo "ERROR: orchard-agent failed to compile" >&2
-  exit 1
-fi
-rm -f "$build_log"
 
 # Sign with a stable, machine-local identity. An ad-hoc signature changes with every build, so
 # macOS would forget the agent's privacy permissions (network volumes, Downloads, ...) and its

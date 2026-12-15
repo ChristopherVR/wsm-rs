@@ -107,6 +107,8 @@ pub struct HostBridgeConfig {
     pub drops_dir: PathBuf,
     /// Allow macOS to run host programs through `POST /<token>/interop/exec` (WSL interop).
     pub interop: bool,
+    /// Only the daemon owning this instance can verify a browser callback.
+    pub sign_in: Option<std::sync::Weak<crate::WsmDaemon>>,
     /// AirDrop through the host radio: `GET /<token>/airdrop/devices` and
     /// `POST /<token>/airdrop/send` (`None` = off, both answer 403).
     pub airdrop: Option<wsm_core::AirDropConfig>,
@@ -127,6 +129,7 @@ impl HostBridgeConfig {
             roots_provider: None,
             drops_dir,
             interop: false,
+            sign_in: None,
             airdrop: None,
             excluded_ports: Vec::new(),
         }
@@ -248,6 +251,7 @@ pub async fn start_host_bridge(cfg: HostBridgeConfig) -> Result<HostBridgeHandle
         roots: RootSet::new(cfg.roots, cfg.roots_provider),
         drops_dir: cfg.drops_dir,
         interop: cfg.interop,
+        sign_in: cfg.sign_in,
         airdrop: cfg.airdrop.clone(),
         excluded_ports: excluded,
         litter: litter::LitterStore::default(),
@@ -353,6 +357,7 @@ pub(crate) struct BridgeState {
     roots: RootSet,
     drops_dir: PathBuf,
     interop: bool,
+    sign_in: Option<std::sync::Weak<crate::WsmDaemon>>,
     airdrop: Option<wsm_core::AirDropConfig>,
     excluded_ports: Vec<u16>,
     litter: litter::LitterStore,

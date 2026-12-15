@@ -149,6 +149,7 @@ struct Shared {
     closed: AtomicBool,
     focused: AtomicBool,
     held_buttons: AtomicU8,
+    handoff_input: crate::handoff::Activation,
     user_resizing: AtomicBool,
     menubar_h: AtomicU32,
     menubar_active: AtomicBool,
@@ -374,7 +375,7 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
     if let (Some(app_name), Some(ag)) = (&opts.seamless_app, &agent) {
         let as_crop = |w: &GuestWindowInfo| (w.x.max(0), w.y.max(0), w.w.max(200), w.h.max(120));
         if let Some(wid) = opts.window_id {
-            match ag.get_window_by_id(wid) {
+            match crate::handoff::attached_window(ag, wid) {
                 Ok(Some(win)) => {
                     tracked_owner = Some(win.owner.clone());
                     initial_crop = Some(as_crop(&win));
@@ -440,6 +441,7 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
         closed: AtomicBool::new(false),
         focused: AtomicBool::new(false),
         held_buttons: AtomicU8::new(0),
+        handoff_input: crate::handoff::Activation::default(),
         user_resizing: AtomicBool::new(false),
         menubar_h: AtomicU32::new(25),
         menubar_active: AtomicBool::new(false),
@@ -531,7 +533,9 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
                 current_wid: tracked_win_id,
                 owner: tracked_owner.clone(),
                 is_child,
+                handoff: app.opts.handoff,
                 windows_frame: app.opts.windows_frame,
+                instance_addr: app.opts.vnc_addr.clone(),
                 fb: Arc::clone(&app.fb),
                 children: Arc::clone(&app.children),
             });
@@ -1553,6 +1557,9 @@ impl App {
         if cmd && (ks == b'v' as u32 || ks == b'V' as u32) {
             self.push_host_clipboard_now();
         }
+        if matches!(ks, 0xff0d | 0xff8d | 0x20) {
+            self.shared.handoff_input.record();
+        }
         self.held.insert(ev.physical_key, ks);
         self.send_key(true, ks);
         if cmd && matches!(ks, 0x63 | 0x43 | 0x78 | 0x58)
@@ -1645,6 +1652,9 @@ impl App {
             _ => return,
         };
         let pressed = state == ElementState::Pressed;
+        if pressed {
+            self.shared.handoff_input.record();
+        }
         if button == MouseButton::Left {
             // Each left press / release starts a new drag-out gesture.
             self.drag_out = DragOut::Idle;
@@ -1858,10 +1868,9 @@ impl App {
             }
         if self.fatal.is_none() {
             if self.is_child {
-                // Click this child window's own close button so closing one Web Inspector
-                // never closes an unrelated window of the same app.
-                if let Some(c) = self.crop {
-                    let (x, y) = ((c.x + 14) as u16, (c.y + 14) as u16);
+                if let (Some(ag), Some(id)) = (&self.agent, self.opts.window_id)
+                    && let Some((x, y)) = crate::handoff::close_point(ag, id)
+                {
                     let w = self.writer();
                     let _ = w.pointer_event(0, x, y);
                     std::thread::sleep(Duration::from_millis(35));
@@ -2013,6 +2022,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(f) => {
                 self.shared.focused.store(f, Ordering::Relaxed);
+                if !f {
+                    self.shared.handoff_input.cancel();
+                }
                 self.menu_focus.set_focus(f);
                 if f {
                     if let Some(tx) = &self.agent_tx {
@@ -2428,7 +2440,9 @@ struct TrackerCtx {
     current_wid: Option<u32>,
     owner: Option<String>,
     is_child: bool,
+    handoff: bool,
     windows_frame: bool,
+    instance_addr: String,
     fb: Arc<Mutex<Framebuffer>>,
     children: Arc<Mutex<Vec<std::process::Child>>>,
 }
@@ -2445,11 +2459,14 @@ fn spawn_tracker(ctx: TrackerCtx) {
             mut current_wid,
             owner,
             is_child,
+            handoff,
             windows_frame,
+            instance_addr,
             fb,
             children,
         } = ctx;
         let mut missing = 0u32;
+        let mut handoffs = crate::handoff::Handoffs::default();
         let mut spawned: HashSet<u32> = HashSet::new();
         let mut last_geom: Option<Geometry> = None;
         let mut last_fs_escape = Instant::now() - Duration::from_secs(10);
@@ -2469,7 +2486,11 @@ fn spawn_tracker(ctx: TrackerCtx) {
                 continue;
             };
             let all = &stack.windows;
-            let normal: Vec<&GuestWindowInfo> = all.iter().filter(|w| w.layer == 0).collect();
+            if let Some(id) = current_wid {
+                handoffs.poll(&stack, id, &app_lower, &shared.handoff_input, windows_frame, &instance_addr);
+            }
+            let normal: Vec<&GuestWindowInfo> = all.iter()
+                .filter(|w| crate::handoff::track_window(w, current_wid)).collect();
             let my_pos = match current_wid {
                 Some(wid) => normal.iter().position(|w| w.id == wid).or_else(|| {
                     if is_child { None } else { select_primary_window_index(&normal, &app_lower) }
@@ -2519,7 +2540,7 @@ fn spawn_tracker(ctx: TrackerCtx) {
 
             let mb_h = shared.menubar_h.load(Ordering::Relaxed) as i32;
             let menu_open = shared.menubar_active.load(Ordering::Relaxed);
-            let popups = app_popups(all, win, is_child, mb_h, menu_open);
+            let popups = app_popups(all, win, is_child && !handoff, mb_h, menu_open);
             if !popups.is_empty() {
                 menu_recent_until = Instant::now() + Duration::from_secs(3);
             }
@@ -2574,7 +2595,7 @@ fn spawn_tracker(ctx: TrackerCtx) {
                     if let Ok(exe) = std::env::current_exe() {
                         let mut cmd = crate::viewer::detached_command(
                             &exe, crate::CONFIG_PATH.get().map(|p| p.as_path()),
-                            &app_name, child.id, windows_frame,
+                            &app_name, crate::viewer::BoundWindow { id: child.id, handoff: false }, windows_frame,
                         );
                         if let Ok(p) = cmd.spawn() {
                             children.lock().unwrap_or_else(|e| e.into_inner()).push(p);

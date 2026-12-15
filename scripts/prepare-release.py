@@ -34,6 +34,8 @@ RELEASE_PATHS = [
     "rust-toolchain*",
     # Embedded in wsm with include_str!, or run inside macOS.
     "scripts/orchard-agent.swift",
+    "scripts/configure-browser.sh",
+    "scripts/orchard-browser.applescript",
     "scripts/install-agent.sh",
     "scripts/wsmhost.py",
     "scripts/provision/*",

@@ -13,6 +13,7 @@ pub(crate) enum Probe {
 pub(crate) struct ReadyGuest {
     pub agent: AgentClient,
     pub macos: Option<String>,
+    pub sign_in_browser: bool,
     display_awake: bool,
 }
 
@@ -28,6 +29,7 @@ impl ReadyGuest {
             (reply["ok"] == true).then(|| Self {
                 agent,
                 macos: reply["macos"].as_str().map(str::to_owned),
+                sign_in_browser: reply["sign_in_browser"] == true,
                 display_awake: reply["display_awake"] == true,
             })
         })

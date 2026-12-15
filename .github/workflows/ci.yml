@@ -65,6 +65,8 @@ jobs:
         run: |
           xcrun swiftc -O -target x86_64-apple-macos12 -o orchard-agent scripts/orchard-agent.swift
           lipo -archs orchard-agent | grep -qx x86_64
+      - name: Check browser helper and sign-in URL filtering
+        run: sh scripts/test-macos-browser.sh
 
   build-and-test:
     name: Build, Test & Benchmark (${{ matrix.os }})

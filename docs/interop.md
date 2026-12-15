@@ -89,6 +89,20 @@ wsm shell --gui           # open Terminal.app as a seamless window instead
 
 Every command above starts or resumes the VM if needed and waits for `orchard-agent` to answer. While a command or shell is running, `wsm` sends a heartbeat to `wsmd` every 15 seconds so idle auto-pause never freezes it. If macOS is waiting at the login screen, sign in with `wsm login`.
 
+## ChatGPT and Codex sign-in
+
+Open ChatGPT with `wsm run ChatGPT --gui`. By default, choosing **Continue** opens the Mac browser in a separate host window. To see the current preference without waking the Mac, run `wsm browser`. Use `wsm --instance <name> browser` to select a particular Mac.
+
+| Command | What happens |
+| --- | --- |
+| `wsm browser macos` | Uses the Mac browser. Restores the previous browser if Orchard is still the default. |
+| `wsm browser copy` | Click **Copy sign-in link** in the active ChatGPT or Codex window to open a supported link in your Windows browser. **Continue** still uses the Mac browser. Requires clipboard sync. |
+| `wsm browser windows` | Installs **Orchard Sign-In** in the Mac user's Applications folder. Approve the default browser change in macOS. **Continue** can then open a supported sign-in in your Windows browser. Copied links also work with clipboard sync. |
+
+Both Windows options require a current `wsm` and `wsmd`, orchard-agent 2.1.5 or later, host interop and localhost forwarding. Update an existing Mac using `wsm agent install`. Reopen the app with the updated viewer. If macOS asks you to confirm a default browser change, use `wsm view` to reach the prompt. Choosing `copy` after `windows` restores the previous browser.
+
+The helper handles the initial OpenAI authorization request with a local return address. Orchard checks that the guest app owns the Mac listener and that this instance forwarded its port before opening the Windows browser. Finish sign-in in that browser and leave the Mac app open. The helper sends ordinary links and failed handoffs to the previous Mac browser, or Safari if that browser is unavailable. In copy mode, an unsupported link stays on the clipboard.
+
 ## Run host programs from macOS
 
 [![Run macOS commands from Windows and Windows programs from macOS](media/interop.gif)](media/interop.mp4)

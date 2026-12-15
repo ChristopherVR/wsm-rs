@@ -15,6 +15,11 @@ use wsm_proto::MacAppInfo;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DaemonRequest {
     Status,
+    /// Check support or prepare the return port for a freshly copied sign-in.
+    /// The viewer keeps the URL out of the control protocol.
+    SignInBrowser {
+        copied_port: Option<u16>,
+    },
     StartVm {
         #[serde(default)]
         gui: bool,
@@ -86,6 +91,7 @@ pub enum DaemonResponse {
         message: String,
     },
     Status(VmStatusReport),
+    SignInBrowser { ready: bool },
     Apps(Vec<MacAppInfo>),
     Windows(Vec<WindowSummary>),
     Launched {

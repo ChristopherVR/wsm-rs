@@ -2,6 +2,7 @@
 # must keep LF line endings even in Windows checkouts.
 *.sh     text eol=lf
 *.swift  text eol=lf
+*.applescript text eol=lf
 *.py     text eol=lf
 Dockerfile text eol=lf
 # PowerShell stays CRLF for Windows PowerShell 5.

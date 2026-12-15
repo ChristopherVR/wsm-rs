@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
@@ -57,6 +57,7 @@ pub struct WsmDaemon {
     agent_token: Option<String>,
     /// Host ports currently forwarded to guest listeners (localhost forwarding).
     forwarded_ports: parking_lot::Mutex<LocalhostForwards>,
+    sign_in_bridge: AtomicBool,
     /// Host drives are mounted in the current macOS session (automount).
     host_mounted: std::sync::atomic::AtomicBool,
     /// Consecutive automount checks the agent did not answer.
@@ -209,6 +210,7 @@ impl WsmDaemon {
             agent,
             agent_token,
             forwarded_ports: parking_lot::Mutex::new(LocalhostForwards::default()),
+            sign_in_bridge: AtomicBool::new(false),
             host_mounted: std::sync::atomic::AtomicBool::new(false),
             automount_misses: AtomicU64::new(0),
             guest_settings: parking_lot::Mutex::new(GuestSettingsState::default()),
@@ -426,6 +428,13 @@ impl WsmDaemon {
         }
         match req {
             DaemonRequest::Status => DaemonResponse::Status(self.vm.status()),
+            DaemonRequest::SignInBrowser { copied_port } => {
+                let ready = match copied_port {
+                    None => self.supports_sign_in(),
+                    Some(port) => self.prepare_sign_in(port, true).await,
+                };
+                DaemonResponse::SignInBrowser { ready }
+            }
             DaemonRequest::StartVm { gui } => match self.vm.start_with_display(gui).await {
                 Ok(()) => {
                     if self.guest_tx.read().is_none() {
@@ -849,6 +858,55 @@ impl WsmDaemon {
         }
     }
 
+    fn supports_sign_in(&self) -> bool {
+        cfg!(windows)
+            && self.config.interop.enabled
+            && self.config.vm.localhost_forwarding
+            && self.config.vm.network_mode != wsm_core::config::NetworkMode::Bridged
+            && self.sign_in_bridge.load(Ordering::Acquire)
+            && self.agent.has_token()
+    }
+
+    /// Check the forward both before and after the guest confirms its listener.
+    /// The guest app owns the entire sign-in exchange.
+    pub(crate) async fn prepare_sign_in(&self, port: u16, copied: bool) -> bool {
+        use wsm_integration::sign_in_browser::Mode;
+        if !self.supports_sign_in() || port < 1024 || is_reserved_host_port(port) {
+            return false;
+        }
+        let Some(pid) = self.vm.status().pid else { return false };
+        let owns_port = || {
+            let vm = self.vm.status();
+            let fwd = self.forwarded_ports.lock();
+            vm.state == VmState::Running && vm.pid == Some(pid)
+                && fwd.qemu_pid == Some(pid) && fwd.ports.contains(&port)
+        };
+        let dir = self.config.data_dir();
+        let allowed = move || Mode::load(&dir).allows(copied);
+        let check = allowed.clone();
+        if !tokio::task::spawn_blocking(check).await.unwrap_or(false) {
+            return false;
+        }
+        // The regular five-second forwarding poll may still be catching up.
+        for _ in 0..32 {
+            let vm = self.vm.status();
+            if vm.state != VmState::Running || vm.pid != Some(pid) {
+                return false;
+            }
+            if owns_port() {
+                let ok = self.agent_call(move |a| a.request_with_timeout(
+                    serde_json::json!({"cmd": "prepare_sign_in", "port": port}),
+                    std::time::Duration::from_secs(8),
+                )).await;
+                return matches!(ok, Ok(r) if r["ok"] == true && r["ready"] == true)
+                    && tokio::task::spawn_blocking(allowed).await.unwrap_or(false)
+                    && owns_port();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        false
+    }
+
     /// Mirror guest TCP listeners onto host localhost (WSL-style `localhostForwarding`).
     /// `qemu_pid` is the QEMU process the tracked forwards belong to (see
     /// [`LocalhostForwards::observe`]).
@@ -977,6 +1035,7 @@ impl WsmDaemon {
                     cfg.drops_port = self.config.daemon.bridge_drops_port;
                     cfg.webdav_port = self.config.daemon.bridge_webdav_port;
                     cfg.interop = self.config.interop.enabled;
+                    cfg.sign_in = Some(Arc::downgrade(&self));
                     cfg.airdrop = self
                         .config
                         .airdrop
@@ -985,6 +1044,7 @@ impl WsmDaemon {
                     cfg.exclude_daemon_ports(&self.config.daemon);
                     match crate::host_bridge::start_host_bridge(cfg).await {
                         Ok(h) => {
+                            self.sign_in_bridge.store(true, Ordering::Release);
                             info!(drops = %h.drops_addr(), webdav = %h.webdav_addr(), "host bridge listening");
                             let mut changes = h.host_changes();
                             let inv = Arc::clone(&self);

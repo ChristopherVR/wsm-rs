@@ -89,9 +89,10 @@ Opens the inline macOS zsh shell (the same as plain `wsm`). `--gui` opens the ma
 | `wsm setup --recovery-dmg <PATH> --disk-image <PATH> --qemu <PATH> --opencore <PATH> --ovmf-code <PATH>` | Power-user overrides: your own recovery or installer image, disk image, QEMU binary, bootloader image or UEFI firmware. Any subset can be given. |
 | `wsm init [--write-opencore]` | Writes `wsm.toml` and prints the QEMU command the configuration produces. `--write-opencore` also writes the generated OpenCore `config.plist` to `opencore-config.plist` next to `wsm.toml`. |
 | `wsm login [--password-stdin] [--wait-secs <N>]` | Resumes a paused Mac and checks its console. If locked, uses the matching saved account or prompts with hidden input. `--password-stdin` reads one line instead. Waits up to 30 seconds by default for the desktop to unlock. An unlocked desktop receives no keystrokes. |
+| `wsm browser [macos\|copy\|windows]` | Shows the [ChatGPT and Codex sign-in preference](interop.md#chatgpt-and-codex-sign-in) without waking macOS. Choose the Mac browser, copied links on Windows or automatic handoff to Windows. |
 | `wsm autologin [--user <USER>] [--password <PW>] [--disable]` | Turns macOS automatic login on (default user `orchard`) or off. |
 | `wsm agent bootstrap` | First install of `orchard-agent`: stages it on the host bridge and prints a line to paste into macOS Terminal. |
-| `wsm agent install` | Uploads, compiles and restarts the `orchard-agent` that matches this `wsm`. |
+| `wsm agent install` | Updates and restarts the running agent. Compiles locally when Swift is available. Otherwise verifies and installs the Intel agent from the matching release. |
 | `wsm update` | Same as `wsm agent install`. WSL form: `wsm --update`. |
 | `wsm agent status` | Shows the agent's version and what is keeping macOS busy. |
 | `wsm upgrade-macos [--version <VERSION>] [--fetch] [--list]` | Upgrades macOS in place to the newest macOS 26 Tahoe (downloads Apple's full installer, about 17.5 GB, and starts it). `--list` only lists installers, `--fetch` only downloads. macOS 27 and later are refused. |

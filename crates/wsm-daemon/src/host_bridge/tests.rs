@@ -49,6 +49,7 @@ impl Fixture {
             roots_provider: None,
             drops_dir: dir.join("drops"),
             interop: true,
+            sign_in: None,
             airdrop: None,
             excluded_ports: Vec::new(),
         };
@@ -121,6 +122,15 @@ async fn raw(addr: SocketAddr, method: &str, path: &str, host: &str, extra: &str
 
 fn assert_absent(p: &Path) {
     assert!(!p.exists(), "{} must not exist on disk", p.display());
+}
+
+#[tokio::test]
+async fn browser_handoff_requires_a_live_instance_and_an_authorized_post() {
+    let t = Fixture::new().await;
+    let url = t.drops("/interop/sign-in");
+    assert_eq!(t.send("GET", url.clone()).await.0, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(t.send("POST", url).await.0, StatusCode::FORBIDDEN);
+    t.finish().await;
 }
 
 #[tokio::test]

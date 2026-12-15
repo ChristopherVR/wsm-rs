@@ -4,7 +4,10 @@ mod cli_help;
 mod agent_client;
 mod airdrop;
 mod apple_id;
+mod browser;
 mod wsl_store;
+#[cfg(any(windows, target_os = "linux"))]
+mod handoff;
 mod ios;
 mod login;
 mod macos27;
@@ -89,7 +92,7 @@ enum SelfCommands {
 
 #[derive(Subcommand, Debug)]
 enum AgentCommands {
-    /// Compile and (re)start the orchard-agent bundled with this `wsm` inside macOS.
+    /// Install and restart the macOS agent for this version of `wsm`.
     Install,
     /// Show the agent's version and what is keeping macOS busy.
     Status,
@@ -251,6 +254,9 @@ enum Commands {
         /// Attach strictly to a specific macOS CGWindowID (auto-used for popped-out child windows).
         #[arg(long)]
         window_id: Option<u32>,
+        // A different application owns this window and any sheets it opens.
+        #[arg(long, hide = true, requires = "window_id")]
+        handoff: bool,
         #[arg(trailing_var_arg = true)]
         args: Vec<String>,
     },
@@ -279,6 +285,12 @@ enum Commands {
     Windows,
     /// Unlock macOS with the saved account or sign in with a supplied password.
     Login(login::Login),
+    /// Show or change the browser for ChatGPT and Codex sign-in.
+    Browser {
+        /// Use `macos` for the Mac browser, `copy` for copied sign-in links or `windows` for automatic handoff.
+        #[arg(value_enum)]
+        mode: Option<browser::Choice>,
+    },
     /// Mount all Windows host drives (/Volumes/Host/C, D, ...) and sync WSL-style network config inside macOS.
     MountHost,
     /// AirDrop with iPhones, iPads and Macs through the host's Wi-Fi radio (Owly).
@@ -1072,6 +1084,7 @@ async fn run(cli: Cli) -> Result<()> {
             | Commands::Start { gui: true, .. }
             | Commands::Autologin { .. }
             | Commands::Login(_)
+            | Commands::Browser { mode: Some(_) }
             | Commands::Compact
             | Commands::Macos27 { action: macos27::Macos27Command::Build { .. } | macos27::Macos27Command::Startup { .. } }
     )
@@ -1356,6 +1369,7 @@ async fn run(cli: Cli) -> Result<()> {
             gui,
             win_frame,
             window_id,
+            handoff,
             args,
         } => {
             // Terminal / zsh / bash replaces the current PowerShell view inline by default (WSL-style),
@@ -1379,7 +1393,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
 
-            let launch_target = if candidate.exists() && matches!(ext.as_str(), "dmg" | "pkg" | "app") {
+            let launch_target = if window_id.is_none() && candidate.exists() && matches!(ext.as_str(), "dmg" | "pkg" | "app") {
                 let abs = std::fs::canonicalize(&candidate).unwrap_or(candidate);
                 let inspection = inspect_apple_package(&abs)?;
                 println!(
@@ -1416,7 +1430,7 @@ async fn run(cli: Cli) -> Result<()> {
                 {
                     let _ = agent.forward_localhost_port(port);
                 }
-                if parity::is_xcode_target(&launch_target) {
+                if window_id.is_none() && parity::is_xcode_target(&launch_target) {
                     parity::prepare_xcode_launch(&config);
                 }
                 println!(
@@ -1427,7 +1441,7 @@ async fn run(cli: Cli) -> Result<()> {
                     &launch_target,
                     first_arg,
                     win_frame,
-                    window_id,
+                    window_id.map(|id| viewer::BoundWindow { id, handoff }),
                 )?;
                 return Ok(());
             }
@@ -1485,6 +1499,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Commands::Browser { mode } => browser::configure(&config, mode).await,
         Commands::Login(login) => {
             let instance = INSTANCE_NAME.get().map(String::as_str).unwrap_or(wsl::DEFAULT_INSTANCE);
             let registered = cfg_path == wsl::instance_config_path(instance);
@@ -1678,7 +1693,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Unregister { name, yes } => wsl::cmd_unregister(&name, yes).await,
         Commands::SetDefault { name } => wsl::cmd_set_default(&name),
         Commands::Agent { action } => match action {
-            AgentCommands::Install => parity::cmd_agent_install(&config),
+            AgentCommands::Install => parity::cmd_agent_install(&config).await,
             AgentCommands::Status => {
                 let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
                 let v = agent.version()?;
@@ -1700,7 +1715,7 @@ async fn run(cli: Cli) -> Result<()> {
             if ensure_guest_reply(&config, initial_status).await.is_none() {
                 anyhow::bail!("{}", tr!("macOS is not ready. Check `wsm status` and sign in with `wsm login`."));
             }
-            parity::cmd_agent_install(&config)
+            parity::cmd_agent_install(&config).await
         }
         Commands::Path { input, to_host } => {
             let caps = detect_host_capabilities();

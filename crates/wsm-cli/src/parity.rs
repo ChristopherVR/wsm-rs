@@ -1271,21 +1271,45 @@ pub(crate) fn push_guest_file(agent: &AgentClient, data: &[u8], guest_path: &str
     Ok(())
 }
 
-/// `wsm agent install` / `wsm --update`: push the embedded orchard-agent source plus the host's
-/// agent token into macOS through the running agent, compile it there, and restart it.
-pub fn cmd_agent_install(config: &WsmConfig) -> Result<()> {
+/// Keep local builds on developer Macs. A fresh Mac can update without installing
+/// a compiler, using the same verified release asset as the initial installation.
+pub async fn cmd_agent_install(config: &WsmConfig) -> Result<()> {
+    let addr = config.daemon.guest_agent_addr.clone();
+    let compile = tokio::task::spawn_blocking(move || {
+        let agent = AgentClient::new(&addr);
+        if !agent.ping() {
+            bail!(
+                "{}", tr!("orchard-agent is not reachable at {}. For a first install, run `wsm agent bootstrap` (see https://christophervr.github.io/wsm-rs/install/install/).", addr));
+        }
+        let r = agent.exec_shell(
+            "/usr/bin/xcode-select -p >/dev/null 2>&1 && /usr/bin/xcrun --find swiftc >/dev/null 2>&1",
+            Duration::from_secs(15),
+        )?;
+        Ok(r.exit_code == 0 && !r.timed_out)
+    }).await??;
+    let binary = if compile {
+        None
+    } else {
+        Some(crate::prebuilt_agent(&config.data_dir()).await.map_err(|e| {
+            anyhow::anyhow!("{}", tr!("Could not download orchard-agent ({}). Check the connection or install the Command Line Tools in macOS.", e))
+        })?)
+    };
+    let config = config.clone();
+    tokio::task::spawn_blocking(move || install_agent(&config, binary)).await?
+}
+
+fn install_agent(
+    config: &WsmConfig,
+    binary: Option<wsm_integration::provision::agent_asset::AgentBinary>,
+) -> Result<()> {
     let addr = &config.daemon.guest_agent_addr;
     let token = wsm_integration::agent::load_or_create_agent_token()?;
     // An agent that predates tokens ignores the field; a current one must already know it.
     let agent = AgentClient::new(addr);
-    if !agent.ping() {
-        bail!(
-            "{}", tr!("orchard-agent is not reachable at {}. For a first install, run `wsm agent bootstrap` (see https://christophervr.github.io/wsm-rs/install/install/).", addr));
-    }
     let before = agent.version().ok();
     println!("{}", tr!("Uploading orchard-agent to macOS..."));
     let work = agent.exec_shell(
-        "d=$HOME/.orchard/install; rm -rf \"$d\"; mkdir -p \"$d\" && chmod 700 \"$d\" && printf '%s' \"$d\"",
+        "mkdir -p \"$HOME/.orchard\" && mktemp -d \"$HOME/.orchard/install.XXXXXXXX\"",
         Duration::from_secs(30),
     )?;
     let dir = work.stdout.trim().to_string();
@@ -1294,15 +1318,21 @@ pub fn cmd_agent_install(config: &WsmConfig) -> Result<()> {
     }
     push_guest_file(&agent, AGENT_SOURCE.as_bytes(), &format!("{dir}/orchard-agent.swift"))?;
     push_guest_file(&agent, AGENT_INSTALLER.as_bytes(), &format!("{dir}/install-agent.sh"))?;
-    push_guest_file(&agent, token.as_bytes(), &format!("{dir}/agent-token"))?;
     push_guest_file(&agent, WSMHOST_SHIM.as_bytes(), &format!("{dir}/wsmhost.py"))?;
 
-    println!("{}", tr!("Compiling orchard-agent inside macOS (about a minute)..."));
+    let checksum = if let Some(binary) = binary {
+        push_guest_file(&agent, &binary.bytes, &format!("{dir}/orchard-agent-macos-x86_64"))?;
+        binary.sha256
+    } else {
+        println!("{}", tr!("Compiling orchard-agent inside macOS (about a minute)..."));
+        String::new()
+    };
+    push_guest_file(&agent, token.as_bytes(), &format!("{dir}/agent-token"))?;
     let q = crate::mcp::sh_quote(&dir);
     let port = config.daemon.bridge_drops_port;
     let r = agent.exec_shell(
         &format!(
-            "cd {q} && zsh ./install-agent.sh ./orchard-agent.swift ./agent-token {port} ./wsmhost.py >/dev/null 2>./install.err; rc=$?; cat ./install.err >&2; cd /; rm -rf {q}; exit $rc"
+            "cd {q} && zsh ./install-agent.sh ./orchard-agent.swift ./agent-token {port} ./wsmhost.py {checksum} >/dev/null 2>./install.err; rc=$?; cat ./install.err >&2; cd /; rm -rf {q}; exit $rc"
         ),
         Duration::from_secs(900),
     )?;
@@ -1317,6 +1347,7 @@ pub fn cmd_agent_install(config: &WsmConfig) -> Result<()> {
     loop {
         if let Ok(v) = fresh.version()
             && v.get("protocol").and_then(serde_json::Value::as_u64).unwrap_or(0) >= 2
+            && before.as_ref().and_then(|old| old.get("started")).is_none_or(|t| v.get("started") != Some(t))
         {
             println!(
                 "{}", tr!("orchard-agent {} is running (was {}).", v.get("version").and_then(serde_json::Value::as_str).unwrap_or("?"), before
