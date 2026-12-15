@@ -3947,7 +3947,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "wsm-cli"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3985,7 +3985,7 @@ dependencies = [
 
 [[package]]
 name = "wsm-compositor"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -4001,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "wsm-core"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "directories",
@@ -4018,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "wsm-daemon"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4054,7 +4054,7 @@ dependencies = [
 
 [[package]]
 name = "wsm-gpu"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -4071,7 +4071,7 @@ dependencies = [
 
 [[package]]
 name = "wsm-guest-agent"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -4089,7 +4089,7 @@ dependencies = [
 
 [[package]]
 name = "wsm-hypervisor"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -4104,7 +4104,7 @@ dependencies = [
 
 [[package]]
 name = "wsm-integration"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -4132,7 +4132,7 @@ dependencies = [
 
 [[package]]
 name = "wsm-proto"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "bincode",
  "bytes",

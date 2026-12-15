@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.18] - 2026-12-15
 
 ### Fixed
 - `wsm login` detects a locked Mac even while orchard-agent is online. It resumes a paused instance, uses its saved password for the matching account and verifies the desktop unlocked.
