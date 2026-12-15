@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the installed Linux CLI on Xvfb with a one-frame guest fixture."""
+"""Check the installed CLI against a simulated guest. Linux also opens real X11 windows."""
 
 from collections import Counter
 import json
@@ -15,12 +15,14 @@ import threading
 import time
 
 
+LOCALES = Path(__file__).resolve().parents[1] / "crates/wsm-cli/locales"
 WINDOW = dict(id=42, owner="OrchardTest", title="Fixture", x=80, y=110, w=600, h=390, layer=0)
 MENU = dict(id=43, owner=WINDOW["owner"], title="Menu", x=35, y=23, w=180, h=143, layer=101)
 
 
 class Guest:
     state = "Running"
+    mode = "normal"
     menu = False
     frontmost = True
 
@@ -43,7 +45,21 @@ class Guest:
         cmd = message["cmd"]
         self.calls.append("window_ping" if cmd == "ping" and message.get("check_display") else cmd)
         if cmd == "ping":
-            return dict(ok=True, macos="Version 27.2 (Build 26C123)", display_awake=True)
+            if self.mode == "legacy":
+                return dict(ok=True)
+            version = "26.3" if self.mode == "old" else "27.2"
+            return dict(ok=True, macos=f"Version {version} (Build 26C123)", display_awake=True)
+        if cmd == "exec":
+            if message["command"] == "sw_vers -productVersion":
+                self.calls.append("version")
+                return dict(ok=True, exit_code=0, stdout="27.2\n")
+            args = message["args"]
+            if message["command"] == "/bin/bash" and args[-2:-1] == ["orchard27-session"]:
+                self.calls.append(args[-1])
+                if self.mode == "error":
+                    return dict(ok=True, exit_code=2, stderr="fixture preference error")
+                return dict(ok=True, exit_code=0, stdout="fixture " + args[-1])
+            return dict(ok=True, exit_code=1, stderr="unexpected command")
         if cmd == "get_window_by_id" and message["id"] == WINDOW["id"]:
             return dict(ok=True, window=WINDOW)
         if cmd == "list_all_windows":
@@ -157,13 +173,58 @@ def check_viewer(cli, guest):
 
 
 def check_startup(cli, guest):
-    for state in ("Running", "Paused"):
-        guest.state = state
-        guest.calls.clear()
-        result = subprocess.run([*cli, "macos27", "startup"], capture_output=True, text=True, timeout=10)
-        assert result.returncode == 0 and "27.2" in result.stdout, result
-        expected = ["status", "resume", "ping"] if state == "Paused" else ["status", "ping"]
-        assert guest.calls == expected, guest.calls
+    for lang in ("en", "de", "fr", "hr", "pl", "es", "pt-BR", "it", "zh-CN", "ja", "ko", "ru"):
+        catalog = LOCALES / (lang.split("-")[0] + ".json")
+        words = {} if lang == "en" else json.loads(catalog.read_text(encoding="utf-8"))
+
+        def translated(text):
+            return text if lang == "en" else words[text]
+
+        def invoke(*args):
+            guest.calls.clear()
+            return subprocess.run([*cli, *args], capture_output=True, encoding="utf-8",
+                                  env=dict(os.environ, WSM_LANG=lang), timeout=15)
+
+        # Help must work locally. Its translated text must preserve the actual option.
+        result = invoke("help", "macos27", "startup")
+        about = translated("Time startup to orchard-agent readiness and optionally configure app restoration")
+        assert result.returncode == 0 and "--reopen-apps" in result.stdout, result
+        assert " ".join(about.split()) in " ".join(result.stdout.split()), result
+        assert not guest.calls, (lang, guest.calls)
+
+        # Both status commands must leave a paused guest alone, even if TCP is reachable.
+        guest.state = "Paused"
+        for args in (("status",), ("macos27", "status")):
+            result = invoke(*args)
+            assert result.returncode == 0 and translated("Paused") in result.stdout, result
+            assert guest.calls == ["status"], (lang, args, guest.calls)
+
+        for state, mode, setting in (
+            ("Running", "normal", None), ("Paused", "normal", None), ("Running", "legacy", None),
+            ("Running", "normal", "on"), ("Paused", "normal", "off"),
+            ("Running", "old", "on"), ("Running", "error", "off"),
+        ):
+            guest.state, guest.mode = state, mode
+            extra = ["--reopen-apps", setting] if setting else []
+            result = invoke("macos27", "startup", *extra)
+            expected = ["status", "resume", "ping"] if state == "Paused" else ["status", "ping"]
+            if mode == "legacy":
+                expected += ["exec", "version"]
+            if setting and mode != "old":
+                expected += ["exec", setting]
+            assert guest.calls == expected, (lang, state, mode, guest.calls, result)
+            assert (result.returncode == 0) == (mode not in ("old", "error")), result
+            if mode == "old":
+                error = "Could not confirm a running macOS 27 guest."
+                assert translated(error) in result.stderr, result
+                continue
+            label = "resume" if state == "Paused" else "already running"
+            assert "27.2" in result.stdout and translated(label) in result.stdout, result
+            if mode == "error":
+                error = "could not update session preferences: {}"
+                assert translated(error).format("fixture preference error") in result.stderr, result
+    guest.mode = "normal"
+    print("Help, status, startup and app restoration checks passed in 12 languages")
 
 
 def run(binary, root):
@@ -172,32 +233,35 @@ def run(binary, root):
     config = root / "fixture.toml"
     cli = [binary, "--config", config]
     subprocess.run([*cli, "init"], stdout=subprocess.DEVNULL, check=True, timeout=10)
-    text = config.read_text()
+    text = config.read_text(encoding="utf-8")
     for key, value in {
         "control_addr": endpoint(guest.control),
         "guest_agent_addr": endpoint(guest.agent),
         "vnc_addr": listen(Display),
         "opencore_image": str(root / "OpenCore-macos27.qcow2"),
     }.items():
-        text, n = re.subn(f"^{key} = .*", f"{key} = {json.dumps(value)}", text, flags=re.M)
+        text, n = re.subn(f"^{key} = .*", lambda _: f"{key} = {json.dumps(value)}", text, flags=re.M)
         assert n == 1, key
-    config.write_text(text.replace("clipboard_sync = true", "clipboard_sync = false"))
+    config.write_text(text.replace("clipboard_sync = true", "clipboard_sync = false"), encoding="utf-8")
     check_startup(cli, guest)
-    check_viewer(cli, guest)
-    print("Startup, detached window, menu movement and focus checks passed")
+    if sys.platform == "linux":
+        check_viewer(cli, guest)
+        print("Detached window, menu movement and focus checks passed")
 
 
 if __name__ == "__main__":
     # Keep the desktop, files and instance selection private to this run.
-    binary = Path(sys.argv[1]).resolve()
     if len(sys.argv) == 2:
+        binary = Path(sys.argv[1]).resolve()
         with tempfile.TemporaryDirectory(prefix="orchard-display-") as home:
-            env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH") if k in os.environ}
-            env.update(HOME=home, XDG_RUNTIME_DIR=home, WSM_LANG="en")
-            subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1440x900x24 -nolisten tcp",
-                            sys.executable, str(Path(__file__).resolve()), binary, "--worker"],
-                           env=env, check=True, timeout=90)
+            env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "SystemRoot", "WINDIR") if k in os.environ}
+            env.update(HOME=home, USERPROFILE=home, APPDATA=home, LOCALAPPDATA=home, TMP=home, TEMP=home,
+                       XDG_RUNTIME_DIR=home, WSM_LANG="en")
+            command = [sys.executable, str(Path(__file__).resolve()), binary, "--worker"]
+            if sys.platform == "linux":
+                command = ["xvfb-run", "-a", "-s", "-screen 0 1440x900x24 -nolisten tcp", *command]
+            subprocess.run(command, env=env, check=True, timeout=180)
     elif sys.argv[2:] == ["--worker"] and Path.home().name.startswith("orchard-display-"):
-        run(binary, Path.home())
+        run(Path(sys.argv[1]).resolve(), Path.home())
     else:
-        raise SystemExit("usage: python3 scripts/test-linux-viewer.py target/release/wsm")
+        raise SystemExit("usage: python scripts/test-cli.py <path to wsm or wsm.exe>")

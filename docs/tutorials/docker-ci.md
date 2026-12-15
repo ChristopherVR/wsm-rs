@@ -119,6 +119,10 @@ volumes:
 
 The project's [CI workflow](https://github.com/ChristopherVR/wsm-rs/blob/main/.github/workflows/ci.yml) runs on every push and pull request, on `windows-latest` and `ubuntu-latest`. It runs style checks, `cargo test --workspace`, `cargo clippy`, release builds, `wsm doctor` and `wsm gpu bench`. These hosted runners do not boot macOS.
 
+Both hosts run the release CLI against a simulated guest in all 12 languages. The tests check that help stays local, status leaves a paused guest alone, and startup resumes it before contacting the agent. They also cover older agents and app restoration errors. Linux opens a detached app window on a private X11 display and checks that its menu follows the window even when no new pixels arrive.
+
+After building the workspace in release mode, run `python scripts/test-cli.py target/release/wsm.exe` on Windows or `python3 scripts/test-cli.py target/release/wsm` on Linux. The Linux test needs the viewer libraries, Xvfb, xauth and xdotool.
+
 ## Using Orchard in your CI
 
 What a pipeline can do depends on the runner:
