@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.19] - 2026-12-15
 
 ### Added
 - `wsm browser` shows the sign-in browser for this Mac. On Windows, choose `copy` for copied ChatGPT or Codex sign-in links, or `windows` for automatic handoff with macOS approval. The default is `macos`.
