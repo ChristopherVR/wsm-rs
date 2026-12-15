@@ -3,6 +3,11 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Fixed
+- On Windows, apps opened from shortcuts can now show sign-in browsers, Skydive and secondary app windows even after Orchard closes its launch console.
+
 ## [0.1.19] - 2026-12-15
 
 ### Added

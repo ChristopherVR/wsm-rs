@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the installed CLI against a simulated guest. Linux also opens real X11 windows."""
+"""Check the installed CLI and native viewers against a simulated guest."""
 
 from collections import Counter
 import json
@@ -79,12 +79,17 @@ class Guest:
                     return dict(ok=True, exit_code=2, stderr="fixture preference error")
                 return dict(ok=True, exit_code=0, stdout="fixture " + args[-1])
             return dict(ok=True, exit_code=1, stderr="unexpected command")
+        if cmd == "launch" and message["app"] == WINDOW["owner"]:
+            return dict(ok=True, window=WINDOW)
         if cmd == "get_window_by_id" and message["id"] == WINDOW["id"]:
             return dict(ok=True, window=WINDOW)
         if cmd == "get_window_by_id" and self.helper and not self.helper["layer"]:
             if message["id"] == self.helper["id"]:
+                self.calls.append("attached-helper")
                 return dict(ok=True, window=self.helper)
         if cmd == "list_all_windows":
+            if self.mode == "dismissed":
+                return dict(ok=True, windows=[], frontmost_windows=[])
             if self.helper:
                 if self.behind:
                     return dict(ok=True, windows=[WINDOW, self.helper], frontmost_windows=[self.helper["id"]])
@@ -134,8 +139,11 @@ class Display(socketserver.StreamRequestHandler):
         assert read(10)[0] == 3  # FramebufferUpdateRequest
         send(struct.pack(">BBHHHHHi", 0, 0, 1, 0, 0, width, height, 0))
         send(b"\x40\xa0\x20\x00" * width * 24 + b"\x80\x40\xbe\x00" * width * (height - 24))
-        while self.rfile.read(1024):
-            pass
+        try:
+            while self.rfile.read(1024):
+                pass
+        except ConnectionResetError:
+            pass  # Windows closes outstanding display reads when the viewer exits.
 
 
 def xdotool(*args):
@@ -162,7 +170,31 @@ def wait_for(process, condition, description):
         if condition():
             return
         time.sleep(0.05)
-    raise AssertionError(f"{description} failed. Exit {process.poll()}, windows {visible()}")
+    windows = f", windows {visible()}" if sys.platform == "linux" else ""
+    raise AssertionError(f"{description} failed. Exit {process.poll()}{windows}")
+
+
+def check_windows_viewer(cli, guest):
+    # Like a shortcut, this viewer releases its private console before it
+    # has to start a second viewer. The latter must attach without relaunching.
+    guest.calls.clear()
+    guest.mode, guest.helper = "normal", None
+    viewer = subprocess.Popen([*cli, "run", "--gui", WINDOW["owner"]],
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        wait_for(viewer, lambda: guest.calls.count("list_all_windows") >= 2, "Windows primary viewer")
+        guest.helper = dict(WINDOW, id=57, title="Web Inspector", x=610, w=240)
+        wait_for(viewer, lambda: "attached-helper" in guest.calls, "Windows child viewer attachment")
+    finally:
+        guest.mode = "dismissed"
+        try:
+            viewer.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            viewer.kill()
+            viewer.wait()
+            raise
+    assert viewer.returncode == 0, viewer.returncode
+    assert guest.calls.count("launch") == guest.calls.count("attached-helper") == 1, guest.calls
 
 
 def check_viewer(cli, guest):
@@ -377,13 +409,20 @@ def run(binary, root):
         text, n = re.subn(f"^{key} = .*", lambda _: f"{key} = {json.dumps(value)}", text, flags=re.M)
         assert n == 1, key
     text = text.replace("[vm]\n", f"[vm]\ndata_dir = {json.dumps(str(root / 'data'))}\n", 1)
-    config.write_text(text.replace("clipboard_sync = true", "clipboard_sync = false"), encoding="utf-8")
+    isolated = text.replace("clipboard_sync = true", "clipboard_sync = false")
+    config.write_text(isolated, encoding="utf-8")
     check_startup(cli, guest)
     check_login(cli, guest)
     check_browser(cli, guest, root, config, text)
+    config.write_text(isolated, encoding="utf-8")
     if sys.platform == "linux":
         check_viewer(cli, guest)
         print("Detached window, menu movement, focus and cross-app handoff checks passed")
+    elif sys.platform == "win32":
+        # A released console handle can be reused. Exercise fresh viewers.
+        for _ in range(3):
+            check_windows_viewer(cli, guest)
+        print("Windows child viewer attachment after console release passed")
 
 
 if __name__ == "__main__":

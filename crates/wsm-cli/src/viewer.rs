@@ -116,6 +116,19 @@ pub(crate) fn detached_command(
     windows_frame: bool,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        // A shortcut's viewer has released its console. Inheriting those stale
+        // handles can fail with ERROR_NOT_SUPPORTED before the child starts.
+        cmd.creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    }
     if let Some(path) = config {
         cmd.arg("--config").arg(path);
     }

@@ -107,7 +107,7 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release
 
-      - name: Test localized startup on both hosts and seamless X11 windows on Linux
+      - name: Test localized startup and native viewers on Windows and Linux
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
