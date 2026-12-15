@@ -505,7 +505,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         held_buttons: AtomicU8,
         last_ptr_xy: Mutex<(u16, u16)>,
         // Visible guest source rectangle and menu-bar flag for each overlay HWND.
-        overlay_origins: Mutex<HashMap<isize, (i32, i32, u32, u32, bool)>>,
+        overlay_origins: Mutex<HashMap<isize, (CropRect, bool)>>,
         menubar_click_at: Mutex<Option<Instant>>,
         is_seamless: bool,
         borderless: bool,
@@ -2120,7 +2120,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             .lock()
                             .ok()
                             .and_then(|m| m.get(&(hwnd.0 as isize)).copied());
-                        if let Some((ox, oy, width, height, is_menubar)) = origin {
+                        if let Some((source, is_menubar)) = origin {
                             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
                             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                             let mut bounds = RECT::default();
@@ -2129,7 +2129,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             }
                             let Some((cx, cy)) = map_client_to_source(
                                 PresentLayout::Stretch, cx, cy, bounds.right, bounds.bottom,
-                                width, height, true,
+                                source.w, source.h, true,
                             ) else {
                                 return LRESULT(0);
                             };
@@ -2142,8 +2142,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             else {
                                 return LRESULT(0);
                             };
-                            let gx = (ox + cx).clamp(0, fw - 1) as u16;
-                            let gy = (oy + cy).clamp(0, fh - 1) as u16;
+                            let gx = (source.x as i32 + cx).clamp(0, fw - 1) as u16;
+                            let gy = (source.y as i32 + cy).clamp(0, fh - 1) as u16;
                             let mut mask = s.held_buttons.load(Ordering::Relaxed);
                             if msg == WM_LBUTTONDOWN {
                                 mask |= 1;
@@ -4231,15 +4231,16 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             }
                         }
                     }
+                    let source = CropRect::new(mb_x0, 0, bar_w as u32, bar_h as u32);
                     if let Ok(mut map) = shared.overlay_origins.lock() {
-                        map.insert(ov.hwnd.0 as isize, (mb_x0 as i32, 0, bar_w as u32, bar_h as u32, true));
+                        map.insert(ov.hwnd.0 as isize, (source, true));
                     }
                     if let Ok(p) = main_presenter.lock() {
                         present_overlay_crop(
                             ov,
                             p.dev.as_ref(),
                             &fb,
-                            CropRect::new(mb_x0, 0, bar_w as u32, bar_h as u32),
+                            source,
                             damage,
                             &mut overlay_scratch,
                         );
@@ -4329,15 +4330,16 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             }
                         }
                     }
+                    let source = CropRect::new(pop.x as u32, pop.y as u32, pop.w, pop.h);
                     if let Ok(mut map) = shared.overlay_origins.lock() {
-                        map.insert(entry.hwnd.0 as isize, (pop.x, pop.y, pop.w, pop.h, false));
+                        map.insert(entry.hwnd.0 as isize, (source, false));
                     }
                     if let Ok(p) = main_presenter.lock() {
                         present_overlay_crop(
                             entry,
                             p.dev.as_ref(),
                             &fb,
-                            CropRect::new(pop.x as u32, pop.y as u32, pop.w, pop.h),
+                            source,
                             damage,
                             &mut overlay_scratch,
                         );

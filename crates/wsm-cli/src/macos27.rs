@@ -1608,7 +1608,7 @@ mod tests {
     async fn window_launch_only_skips_wake_for_a_confirmed_active_display() {
         let query = json!({"cmd": "ping", "check_display": true});
         let awake = json!({"ok": true, "display_awake": true});
-        assert_eq!(readiness_requests(Probe::Window, awake).await, [query.clone()]);
+        assert_eq!(readiness_requests(Probe::Window, awake).await, std::slice::from_ref(&query));
         for reply in [
             json!({"ok": true}),
             json!({"ok": true, "display_awake": false}),

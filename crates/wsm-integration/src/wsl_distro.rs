@@ -209,12 +209,10 @@ pub fn copy_into_store(src: &Path, rel: &str) -> Result<PathBuf> {
 pub fn copy_into_store_with(src: &Path, rel: &str, msg: FormatMessage) -> Result<PathBuf> {
     ensure!(!rel.contains("..") && !rel.starts_with('/'), "{}", msg("invalid storage path: {}", &[&rel]));
     let dest = format!("{STORE_LINUX}/{rel}");
-    let script = format!(
-        "set -e; mkdir -p \"$(dirname \"$2\")\"; cp --sparse=always \"$1\" \"$2.part\" 2>/dev/null || cp \"$1\" \"$2.part\"; mv \"$2.part\" \"$2\""
-    );
+    let script = "set -e; mkdir -p \"$(dirname \"$2\")\"; cp --sparse=always \"$1\" \"$2.part\" 2>/dev/null || cp \"$1\" \"$2.part\"; mv \"$2.part\" \"$2\"";
     run(
         Command::new("wsl.exe")
-            .args(["-d", DISTRO, "-u", "root", "-e", "sh", "-c", &script, "orchard-copy"])
+            .args(["-d", DISTRO, "-u", "root", "-e", "sh", "-c", script, "orchard-copy"])
             .arg(wsl::linux_path(src))
             .arg(&dest),
         &msg("could not copy the file to the WSL distribution", &[]),

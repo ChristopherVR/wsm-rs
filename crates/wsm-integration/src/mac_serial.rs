@@ -58,7 +58,7 @@ fn serial_from(year: u32, week: u32, line: u32) -> String {
     let base = if year >= 2020 { 2020 } else { 2010 };
     let year_ch = YEAR_REVERSE[((year - base) * 2 + u32::from(week >= 27)) as usize];
     let week_ch = WEEK_REVERSE[week as usize];
-    let rmin = if line > LINE_REPR_MAX { (line - LINE_REPR_MAX + 67) / 68 } else { 0 };
+    let rmin = line.saturating_sub(LINE_REPR_MAX).div_ceil(68);
     let rest = line - rmin * 68;
     let line_chars = [
         BASE34[rmin as usize],
@@ -113,7 +113,7 @@ pub fn mlb_checksum_ok(mlb: &str) -> bool {
         };
         sum += (if (i & 1) == (len & 1) { 3 } else { 1 }) * j;
     }
-    sum % 34 == 0
+    sum.is_multiple_of(34)
 }
 
 /// Whether `serial` and `mlb` look like a usable pair (not the Sample.plist placeholders).

@@ -603,6 +603,7 @@ os.unlink(p)
         std::thread::sleep(Duration::from_secs(1));
         assert_eq!(count(), 0, "the relay is gone");
         let _ = srv.kill();
+        srv.wait().unwrap();
     }
 
     /// Needs WSL 2 with python3: `cargo test -p wsm-hypervisor -- --ignored wsl_relay`.

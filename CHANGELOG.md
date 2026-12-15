@@ -16,7 +16,7 @@ This download includes the changes listed under 0.1.15 and 0.1.16. The earlier t
 - `wsm help <command>` now opens local help. Use `wsm -- help` to pass the word to macOS. CLI errors also explain invalid numbers and suggest where to put misplaced options.
 - `wsm --terminate` rejects missing or conflicting instance names. `wsm exec` forwards flags after the program name, including `--help` and `--timeout`, to that program.
 - `wsm status` and `wsm macos27 status` skip the guest connection when macOS is paused.
-- `wsm ios setup` reports failed runtime checks and download errors. It only starts the runtime download when Xcode reports no usable iOS runtime.
+- `wsm ios setup` reports failed checks and download errors. It only starts a download when Xcode returns a recognizable list with no usable iOS runtime. Unrecognized output leaves the installation unchanged.
 - Detached app windows, including Web Inspector, keep the selected instance. With orchard-agent 2.1.4, Windows and Linux show the menu bar only for the active macOS app. X11 popups follow their parent when it moves.
 - Release inventories include the unique serial number required for GitHub to sign them.
 

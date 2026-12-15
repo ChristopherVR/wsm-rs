@@ -619,6 +619,13 @@ impl VmLifecycleManager {
     }
 }
 
+/// `wsl` with Orchard's WSL distribution selected when it is installed (see `wsm_core::wsl`).
+fn wsl_command() -> Command {
+    let mut c = Command::new("wsl");
+    c.args(wsm_core::wsl::select_args());
+    c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,11 +711,4 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-}
-
-/// `wsl` with Orchard's WSL distribution selected when it is installed (see `wsm_core::wsl`).
-fn wsl_command() -> Command {
-    let mut c = Command::new("wsl");
-    c.args(wsm_core::wsl::select_args());
-    c
 }

@@ -634,7 +634,7 @@ fn icon_cache_name(addr: &str, app: &str, size: u32) -> String {
 pub(crate) fn visible_icon(size: u32, bgra: &[u8]) -> bool {
     (1..=1024).contains(&size)
         && bgra.len() == (size * size * 4) as usize
-        && bgra.chunks_exact(4).any(|pixel| pixel[3] != 0)
+        && bgra.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0)
 }
 
 fn cached_icon(file: &Path, size: u32, fetch: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {

@@ -17,11 +17,14 @@ use crate::mcp::sh_quote;
 const NO_XCODE: i32 = 3;
 const NO_RUNTIME: i32 = 4;
 
-/// Checks that the Simulator tooling and at least one iOS runtime are installed.
+/// Only a recognized runtime list can authorize a download. A tool warning
+/// on stdout, even with a successful exit code, is not an empty runtime list.
 const PREFLIGHT: &str = "xcrun --find simctl >/dev/null 2>&1 || exit 3; \
      runtimes=$(xcrun simctl list runtimes) || exit 1; \
-     [ -n \"$runtimes\" ] || exit 1; \
-     printf '%s\\n' \"$runtimes\" | awk '/^iOS / && !/unavailable/ {found=1} END {if (!found) exit 4}' || exit $?";
+     printf '%s\\n' \"$runtimes\" | awk '\
+         /^== Runtimes ==/ {listed=1} \
+         /^iOS [0-9]/ {listed=1; if (!/unavailable/) found=1} \
+         END {if (!listed) exit 1; if (!found) exit 4}' || exit $?";
 
 // The agent runs /bin/zsh. Preserve xcodebuild's exit code while keeping the output bounded.
 const DOWNLOAD: &str = "set -o pipefail; xcodebuild -downloadPlatform iOS 2>&1 | tail -5";
@@ -279,6 +282,7 @@ mod tests {
         for (mock, expected) in [
             ("return 1", 1),
             ("return 0", 1),
+            ("echo 'CoreSimulator service unavailable'", 1),
             ("echo '== Runtimes =='", NO_RUNTIME),
             ("echo 'iOS 26 (unavailable, runtime profile not found)'", NO_RUNTIME),
             ("echo 'iOS 26.0 (26.0 - 23A)'; echo 'tvOS 26.0'", 0),

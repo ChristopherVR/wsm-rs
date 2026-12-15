@@ -285,7 +285,7 @@ pub fn cached(dir: &Path, release: MacOsRelease) -> Vec<(PathBuf, CachedInstalle
             (meta.release == release && len == meta.installer.size).then_some((p, meta))
         })
         .collect();
-    out.sort_by(|a, b| version_key(&b.1.installer.version).cmp(&version_key(&a.1.installer.version)));
+    out.sort_by_cached_key(|(_, meta)| std::cmp::Reverse(version_key(&meta.installer.version)));
     out
 }
 
