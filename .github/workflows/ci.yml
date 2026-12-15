@@ -84,6 +84,10 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
+      - name: Check Chocolatey package contents and download checksums
+        if: runner.os == 'Windows'
+        run: python scripts/test_chocolatey_package.py
+
       - name: Install Linux viewer build dependencies
         if: runner.os == 'Linux'
         run: |

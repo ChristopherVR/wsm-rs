@@ -3,6 +3,11 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Fixed
+- The Chocolatey package includes only the install and upgrade hooks. It verifies the Windows download against its release checksum.
+
 ## [0.1.17] - 2026-12-15
 
 This download includes the changes listed under 0.1.15 and 0.1.16. The earlier tags did not publish release downloads.

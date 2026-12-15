@@ -28,6 +28,8 @@ Orchard is dual licensed under MIT OR Apache-2.0. Upgrading or uninstalling runs
     </dependencies>
   </metadata>
   <files>
-    <file src="tools\**" target="tools" />
+    <!-- This package downloads the release at install time. Only ship the two hooks. -->
+    <file src="tools\chocolateyinstall.ps1" target="tools" />
+    <file src="tools\chocolateybeforemodify.ps1" target="tools" />
   </files>
 </package>

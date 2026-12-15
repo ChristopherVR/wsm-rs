@@ -5,7 +5,8 @@
 #
 # Copies the package source in packaging\chocolatey\orchard to <OutDir>\orchard and fills in
 # the version, download URL and SHA-256 of the release's orchard-windows-x64.zip. The SHA-256
-# comes from -ZipPath, else from -SumsPath, else from the published SHA256SUMS.txt. With -Pack
+# comes from -ZipPath, else from -SumsPath, else from the published SHA256SUMS.txt.
+# Supply both paths to check the downloaded archive against the release manifest. With -Pack
 # it also runs `choco pack`, leaving orchard.<version>.nupkg in <OutDir>.
 # Publish with: choco push <OutDir>\orchard.<version>.nupkg --source https://push.chocolatey.org/
 param(
@@ -17,6 +18,9 @@ param(
     [switch]$Pack
 )
 $ErrorActionPreference = "Stop"
+if ($Version -cnotmatch '^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?\z') {
+    throw "Expected a release version such as v0.1.5 or v0.2.0-rc.1"
+}
 $Version = $Version.TrimStart("v")
 $tag = "v$Version"
 $asset = "orchard-windows-x64.zip"
@@ -32,36 +36,39 @@ if ($Version -match '^(\d+\.\d+\.\d+)-(.+)$') {
 
 function Get-ReleaseSha256([string]$Name) {
     if ($SumsPath) {
-        $sums = Get-Content -Raw -Path $SumsPath
+        $sums = Get-Content -Raw -LiteralPath $SumsPath
     } else {
         $sums = (Invoke-WebRequest -UseBasicParsing "$base/$tag/SHA256SUMS.txt").Content
         if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
     }
-    $line = ($sums -split "`n") | Where-Object { $_ -match "\s\*?$([regex]::Escape($Name))\s*$" } | Select-Object -First 1
-    if (-not $line) { throw "SHA256SUMS.txt for $tag has no $Name entry" }
-    return ($line.Trim() -split "\s+")[0].ToLowerInvariant()
+    $entries = @(($sums -split "`n") | Where-Object { $_ -cmatch "\s\*?$([regex]::Escape($Name))\s*$" })
+    if ($entries.Count -ne 1 -or $entries[0] -notmatch '^([a-f0-9]{64})\s+\*?\S+\s*$') {
+        throw "Expected one SHA-256 checksum for $Name in SHA256SUMS.txt for $tag"
+    }
+    return $Matches[1].ToLowerInvariant()
 }
 
 if ($ZipPath) {
-    $sha = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
+    $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash.ToLowerInvariant()
+    if ($SumsPath -and $sha -ne (Get-ReleaseSha256 $asset)) {
+        throw "The downloaded $asset does not match SHA256SUMS.txt for $tag"
+    }
 } else {
     $sha = Get-ReleaseSha256 $asset
 }
 
 $src = Join-Path $PSScriptRoot "..\packaging\chocolatey\orchard"
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $pkg = Join-Path $OutDir "orchard"
-if (Test-Path $pkg) { Remove-Item -Recurse -Force $pkg }
-Copy-Item -Recurse $src $pkg
+New-Item -ItemType Directory -Force -Path (Join-Path $pkg "tools") | Out-Null
+$pkg = (Resolve-Path -LiteralPath $pkg).Path
 
 $values = @{ "{{VERSION}}" = $chocoVersion; "{{TAG}}" = $tag; "{{URL}}" = $url; "{{SHA256}}" = $sha }
 $utf8 = New-Object Text.UTF8Encoding($false)
-foreach ($file in Get-ChildItem -Recurse -File $pkg) {
-    $text = [IO.File]::ReadAllText($file.FullName)
-    if ($text -notmatch '\{\{') { continue }
+foreach ($file in 'orchard.nuspec', 'tools\chocolateyinstall.ps1', 'tools\chocolateybeforemodify.ps1') {
+    $text = [IO.File]::ReadAllText((Join-Path $src $file))
     foreach ($k in $values.Keys) { $text = $text.Replace($k, $values[$k]) }
-    if ($text -match '\{\{[A-Z0-9_]+\}\}') { throw "$($file.Name) still has a placeholder: $($Matches[0])" }
-    [IO.File]::WriteAllText($file.FullName, $text, $utf8)
+    if ($text -match '\{\{[A-Z0-9_]+\}\}') { throw "$file still has a placeholder: $($Matches[0])" }
+    [IO.File]::WriteAllText((Join-Path $pkg $file), $text, $utf8)
 }
 Write-Host "Wrote Chocolatey package source for orchard $chocoVersion to $pkg"
 

@@ -321,45 +321,18 @@ jobs:
           publish scoop-orchard packaging-out/scoop/bucket/orchard.json bucket/orchard.json
           publish homebrew-orchard packaging-out/homebrew/Formula/orchard.rb Formula/orchard.rb
 
-  # Chocolatey (package orchard): the .nupkg is built with choco pack and kept as a workflow
-  # artifact. With a CHOCO_API_KEY secret (from community.chocolatey.org, account page), a
-  # stable release is also pushed; it then waits in Chocolatey's moderation queue.
+  # Keep moderation retries independent of the GitHub release and other registries.
   chocolatey:
-    name: Chocolatey package
     needs: [publish-release]
-    runs-on: windows-latest
-    timeout-minutes: 20
-    env:
-      TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build package
-        shell: pwsh
-        run: .\scripts\new-chocolatey-package.ps1 -Version $env:TAG -OutDir choco-out -Pack
-      - uses: actions/upload-artifact@v4
-        with:
-          name: chocolatey-package
-          if-no-files-found: error
-          path: choco-out/*.nupkg
-      - name: Push to community.chocolatey.org
-        shell: pwsh
-        env:
-          CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
-        run: |
-          if (-not $env:CHOCO_API_KEY) { Write-Host "No CHOCO_API_KEY secret: skipping the push. The package is in the chocolatey-package artifact."; exit 0 }
-          if ($env:TAG -like "*-*") { Write-Host "$env:TAG is a prerelease: not pushed to Chocolatey."; exit 0 }
-          $nupkg = (Get-ChildItem choco-out\*.nupkg | Select-Object -First 1).FullName
-          $out = choco push $nupkg --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY 2>&1 | Out-String
-          $code = $LASTEXITCODE
-          Write-Host $out
-          if ($code -ne 0 -and $out -match '403') {
-            # Chocolatey refuses new versions while an earlier version of the package is still in
-            # moderation. The package is kept as the chocolatey-package artifact; re-run this job
-            # once the earlier version is approved.
-            Write-Host "::warning title=Chocolatey push refused (403)::An earlier orchard version is probably still in moderation (https://community.chocolatey.org/packages/orchard). Re-run the Chocolatey job after it is approved."
-            exit 0
-          }
-          if ($code -ne 0) { exit $code }
+    permissions:
+      contents: read
+    uses: ./.github/workflows/chocolatey.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+      publish: true
+      allow_pending: true
+    secrets:
+      CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
 
   docker-image:
     name: Build & Push Linux KVM Docker Image

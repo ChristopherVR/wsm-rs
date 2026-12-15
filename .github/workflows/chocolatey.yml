@@ -1,0 +1,87 @@
+name: Chocolatey package
+
+# A moderator may request a corrected package for an older, still pending version.
+# Dispatch this workflow on main with the original tag. Preview the artifact before publishing.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Orchard tag (e.g. v0.1.5)
+        required: true
+        type: string
+      publish:
+        description: Submit this package to Chocolatey
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      publish:
+        required: true
+        type: boolean
+      allow_pending:
+        type: boolean
+        default: false
+    secrets:
+      CHOCO_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: orchard-chocolatey-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the original Windows archive and build the package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?\z') {
+            throw 'Specify a release tag such as v0.1.5'
+          }
+          gh release download $env:TAG --pattern orchard-windows-x64.zip --pattern SHA256SUMS.txt --dir original
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the release for $env:TAG" }
+          ./scripts/new-chocolatey-package.ps1 -Version $env:TAG -OutDir choco-out -Pack `
+            -ZipPath original/orchard-windows-x64.zip -SumsPath original/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chocolatey-package
+          if-no-files-found: error
+          path: choco-out/*.nupkg
+      - name: Submit stable package to Chocolatey
+        if: inputs.publish && !contains(inputs.tag, '-')
+        shell: pwsh
+        env:
+          CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
+          ALLOW_PENDING: ${{ inputs.allow_pending }}
+        run: |
+          if (-not $env:CHOCO_API_KEY) {
+            if ($env:ALLOW_PENDING -ne 'true') { throw 'Set CHOCO_API_KEY before submitting a package.' }
+            Write-Host 'No CHOCO_API_KEY configured. The package is in the chocolatey-package artifact.'
+            exit 0
+          }
+          $nupkg = Get-Item -LiteralPath "choco-out/orchard.$($env:TAG.Substring(1)).nupkg"
+          $out = choco push $nupkg.FullName --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Host $out
+          if ($code -ne 0 -and $out -match '\b403\b' -and $env:ALLOW_PENDING -eq 'true') {
+            $message = "Chocolatey refused $env:TAG (403). Check https://community.chocolatey.org/packages/orchard for pending review requests and verify publishing access. Retry just the Chocolatey package workflow on main."
+            Write-Host "::warning title=Chocolatey upload refused::$message"
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $message
+            exit 0
+          }
+          exit $code
