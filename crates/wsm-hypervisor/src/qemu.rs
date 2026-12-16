@@ -376,7 +376,8 @@ pub fn build_macos_qemu_command_with_graphics(
         let exe = std::env::current_exe().unwrap_or_else(|_| "wsm.exe".into());
         wsm_core::wsl::guest_forwards(
             &exe,
-            &[config.daemon.bridge_drops_port, config.daemon.bridge_webdav_port],
+            // The host-desktop port only gets a relay when macOS connects (`wsm host-desktop`).
+            &[config.daemon.bridge_drops_port, config.daemon.bridge_webdav_port, config.daemon.host_desktop_port()],
         )
     } else {
         String::new()
@@ -437,8 +438,11 @@ pub fn build_macos_qemu_command_with_graphics(
     let audio_enabled = config.audio.enabled && (config.devices.audio_output || config.devices.audio_input);
     if audio_enabled {
         let audiodev = if is_wsl_kvm {
-            // WSLg bridges /mnt/wslg/PulseServer directly to Windows 11 speakers & microphone
-            "pa,id=audio0,server=unix:/mnt/wslg/PulseServer"
+            // macOS has no driver for these sound cards, so they never carry sound: Orchard Audio
+            // relays it through orchard-agent and wsmd instead. Connecting them to WSLg's
+            // PulseAudio only made QEMU fail to start whenever PulseAudio was not up yet (right
+            // after WSL starts).
+            "none,id=audio0"
         } else if host_os == HostOs::Windows {
             "dsound,id=audio0"
         } else {
@@ -697,10 +701,11 @@ mod tests {
         cfg.devices.usb_passthrough.push("05ac:12a8".into());
         let spec = build_macos_qemu_command(&cfg, HostOs::Windows, HypervisorKind::WslKvm);
         let cmd = spec.to_command_line();
-        assert!(cmd.contains("pa,id=audio0,server=unix:/mnt/wslg/PulseServer"));
+        assert!(cmd.contains("none,id=audio0"), "{cmd}");
         // macOS reaches the host bridge on Windows' loopback through a relay, not WSL's.
         assert!(cmd.contains("guestfwd=tcp:10.0.2.2:47905-cmd:"), "{cmd}");
         assert!(cmd.contains("__orchard-tcp-relay 47906"), "{cmd}");
+        assert!(cmd.contains("__orchard-tcp-relay 47907"), "{cmd}");
         assert!(cmd.contains("hda-duplex,audiodev=audio0"));
         assert!(cmd.contains("usb-host,id=usb-8087-0033,bus=xhci.0,vendorid=0x8087,productid=0x0033"));
         assert!(cmd.contains("usb-host,id=usb-046d-085e,bus=xhci.0,vendorid=0x046d,productid=0x085e"));

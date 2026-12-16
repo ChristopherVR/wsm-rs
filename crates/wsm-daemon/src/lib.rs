@@ -9,8 +9,10 @@
 //! - Control-plane JSON-line RPC server for `wsm` CLI
 
 pub mod airdrop;
+pub mod audio_bridge;
 pub mod control;
 pub mod host_bridge;
+pub mod host_desktop;
 pub mod service;
 
 pub use control::{

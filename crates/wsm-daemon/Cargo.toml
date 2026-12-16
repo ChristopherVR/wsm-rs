@@ -17,6 +17,8 @@ base64.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+des = "0.8"
+getrandom.workspace = true
 clap.workspace = true
 dashmap.workspace = true
 notify = "8"
@@ -43,6 +45,7 @@ wsm-integration.workspace = true
 wsm-proto.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+cpal = "0.16"
 windows = { workspace = true, features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",

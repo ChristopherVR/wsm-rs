@@ -25,7 +25,7 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--pty-exec" 
 // `ORCHARD_AGENT_PORT` overrides the listen port (used for side-by-side testing) and
 // `ORCHARD_AGENT_NO_PORT_MIRROR=1` disables host localhost port mirroring.
 
-let agentVersion = "2.1.5"
+let agentVersion = "2.2.0"
 let agentProtocol = 2
 let defaultAgentPort: UInt16 = 47901
 /// When this agent process started (Unix seconds). Reported by `ping` and `version` so the
@@ -2128,6 +2128,8 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
     case "ping":
         resp["agent"] = "orchard-agent-swift"
         resp["sign_in_browser"] = true
+        resp["audio_relay"] = true
+        resp["audio_device_connected"] = AudioRelay.shared.deviceConnected
         resp["version"] = agentVersion
         resp["protocol"] = agentProtocol
         resp["started"] = agentStartedAt
@@ -2452,6 +2454,71 @@ func runInteractivePtyShell(clientFd: Int32, cols: UInt16, rows: UInt16, initial
     _ = doneSem.wait(timeout: .now() + 1.0)
 }
 
+// MARK: - Audio relay
+
+/// Pairs the Orchard Audio plug-in (`audio_device`, inside coreaudiod) with wsmd on the host
+/// (`audio_host`) and forwards whole frames between them: an 8-byte header {type, 0, 0, 0,
+/// u32 LE length} and the payload. Frames reaching a side that is not connected are dropped.
+/// A new connection for a role replaces the old one.
+final class AudioRelay {
+    static let shared = AudioRelay()
+    static let maxFrame = 1 << 20
+    private let lock = NSLock()
+    private var device: Int32 = -1
+    private var host: Int32 = -1
+    private let deviceWrite = NSLock()
+    private let hostWrite = NSLock()
+
+    var deviceConnected: Bool { lock.lock(); defer { lock.unlock() }; return device >= 0 }
+    var hostConnected: Bool { lock.lock(); defer { lock.unlock() }; return host >= 0 }
+
+    func serve(_ fd: Int32, isDevice: Bool, leftover: [UInt8]) {
+        setNoDelay(fd)
+        setSocketTimeout(fd, SO_SNDTIMEO, seconds: 2)
+        guard writeAll(fd, Array("{\"ok\":true}\n".utf8)) else { return }
+        lock.lock()
+        let old = isDevice ? device : host
+        if isDevice { device = fd } else { host = fd }
+        lock.unlock()
+        if old >= 0 { shutdown(old, SHUT_RDWR) }
+        defer {
+            lock.lock()
+            if isDevice, device == fd { device = -1 }
+            if !isDevice, host == fd { host = -1 }
+            lock.unlock()
+        }
+
+        var buf = leftover
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        while true {
+            var off = 0
+            while buf.count - off >= 8 {
+                let len = Int(buf[off + 4]) | Int(buf[off + 5]) << 8 | Int(buf[off + 6]) << 16 | Int(buf[off + 7]) << 24
+                if len > AudioRelay.maxFrame { return }
+                if buf.count - off < 8 + len { break }
+                forward(Array(buf[off..<(off + 8 + len)]), toDevice: !isDevice)
+                off += 8 + len
+            }
+            if off > 0 { buf.removeFirst(off) }
+            let n = read(fd, &chunk, chunk.count)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { return }
+            buf.append(contentsOf: chunk[0..<n])
+        }
+    }
+
+    private func forward(_ frame: [UInt8], toDevice: Bool) {
+        lock.lock()
+        let target = toDevice ? device : host
+        lock.unlock()
+        guard target >= 0 else { return }
+        let writer = toDevice ? deviceWrite : hostWrite
+        writer.lock()
+        defer { writer.unlock() }
+        if !writeAll(target, frame) { shutdown(target, SHUT_RDWR) }
+    }
+}
+
 // MARK: - Connection handling
 
 let maxRequestLineBytes = 16 << 20
@@ -2518,6 +2585,12 @@ func serveConnection(_ client: Int32, peer: String) {
         }
         setSocketTimeout(client, SO_RCVTIMEO, seconds: 0)
         runInteractivePtyShell(clientFd: client, cols: UInt16(cols), rows: UInt16(rows), initialInput: leftover)
+        return
+    }
+
+    if cmd == "audio_device" || cmd == "audio_host" {
+        setSocketTimeout(client, SO_RCVTIMEO, seconds: 0)
+        AudioRelay.shared.serve(client, isDevice: cmd == "audio_device", leftover: leftover)
         return
     }
 

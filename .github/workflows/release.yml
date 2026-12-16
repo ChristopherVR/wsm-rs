@@ -111,12 +111,21 @@ jobs:
           lipo -archs dist/orchard-agent-macos-x86_64 | grep -qx x86_64
           codesign -f -s - -i dev.orchard.agent dist/orchard-agent-macos-x86_64
           codesign -dv dist/orchard-agent-macos-x86_64
+          # Orchard Audio: the Core Audio plug-in executable (`wsm agent install` builds the
+          # bundle around it in macOS and checks it against SHA256SUMS.txt).
+          xcrun clang -bundle -arch x86_64 -O2 -Wall -Werror -mmacosx-version-min=12.0 \
+            -framework CoreAudio -framework CoreFoundation \
+            -o dist/orchard-audio-macos-x86_64 scripts/orchard-audio/OrchardAudio.c
+          lipo -archs dist/orchard-audio-macos-x86_64 | grep -qx x86_64
+          nm -gU dist/orchard-audio-macos-x86_64 | grep -q _OrchardAudio_Create
       - name: Upload orchard-agent
         uses: actions/upload-artifact@v4
         with:
           name: macos-agent
           if-no-files-found: error
-          path: dist/orchard-agent-macos-x86_64
+          path: |
+            dist/orchard-agent-macos-x86_64
+            dist/orchard-audio-macos-x86_64
 
   publish-release:
     name: Publish GitHub Release
@@ -151,6 +160,7 @@ jobs:
             artifacts/install.ps1
             artifacts/install.sh
             artifacts/orchard-agent-macos-x86_64
+            artifacts/orchard-audio-macos-x86_64
           sbom-path: artifacts/orchard.cdx.json
           create-storage-record: false
 

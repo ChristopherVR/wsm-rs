@@ -1241,6 +1241,10 @@ done
 pub const AGENT_SOURCE: &str = include_str!("../../../scripts/orchard-agent.swift");
 pub const AGENT_INSTALLER: &str = include_str!("../../../scripts/install-agent.sh");
 pub const WSMHOST_SHIM: &str = include_str!("../../../scripts/wsmhost.py");
+/// Orchard Audio: the Core Audio plug-in that gives macOS the host microphone and speakers.
+pub const AUDIO_SOURCE: &str = include_str!("../../../scripts/orchard-audio/OrchardAudio.c");
+pub const AUDIO_PLIST: &str = include_str!("../../../scripts/orchard-audio/Info.plist");
+pub const AUDIO_INSTALLER: &str = include_str!("../../../scripts/install-audio.sh");
 
 /// Upload `data` to `guest_path` through the running agent in base64 chunks. Chunks stay well
 /// under the 64 KiB request-line limit of agent versions before 2.0.
@@ -1294,8 +1298,91 @@ pub async fn cmd_agent_install(config: &WsmConfig) -> Result<()> {
             anyhow::anyhow!("{}", tr!("Could not download orchard-agent ({}). Check the connection or install the Command Line Tools in macOS.", e))
         })?)
     };
+    let audio = audio_wanted(config).then_some(());
+    let audio_binary = match audio {
+        Some(()) if !compile => match prebuilt_audio(&config.data_dir()).await {
+            Ok(b) => Some(Some(b)),
+            Err(e) => {
+                println!("{}", tr!("Skipping Orchard Audio (host microphone and speakers): {}", e));
+                None
+            }
+        },
+        Some(()) => Some(None),
+        None => None,
+    };
     let config = config.clone();
-    tokio::task::spawn_blocking(move || install_agent(&config, binary)).await?
+    tokio::task::spawn_blocking(move || {
+        install_agent(&config, binary)?;
+        if let Some(prebuilt) = audio_binary
+            && let Err(e) = install_audio(&config, prebuilt)
+        {
+            println!("{}", tr!("Orchard Audio (host microphone and speakers) was not installed: {}", format!("{e:#}")));
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// Whether macOS should get the host microphone or speakers (`[audio]` and `[devices]`).
+fn audio_wanted(config: &WsmConfig) -> bool {
+    config.audio.enabled && (config.devices.audio_input || config.devices.audio_output)
+}
+
+async fn prebuilt_audio(
+    data_dir: &std::path::Path,
+) -> std::result::Result<wsm_integration::provision::agent_asset::AgentBinary, String> {
+    use wsm_integration::provision::agent_asset;
+    match agent_asset::binary_from_env(agent_asset::AUDIO_BINARY_ENV) {
+        Ok(Some(b)) => return Ok(b),
+        Ok(None) => {}
+        Err(e) => return Err(format!("{e:#}")),
+    }
+    let cache = data_dir.join("cache").join("orchard-audio");
+    agent_asset::fetch_release_binary(env!("CARGO_PKG_VERSION"), &cache, agent_asset::AUDIO_ASSET_NAME)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Install or update the Orchard Audio plug-in in macOS: compiled there when the Command
+/// Line Tools exist, else the verified release binary `prebuilt`.
+fn install_audio(
+    config: &WsmConfig,
+    prebuilt: Option<wsm_integration::provision::agent_asset::AgentBinary>,
+) -> Result<()> {
+    let token = wsm_integration::agent::load_or_create_agent_token()?;
+    let agent = AgentClient::with_token(config.daemon.guest_agent_addr.clone(), Some(token.clone()));
+    println!("{}", tr!("Installing Orchard Audio (host microphone and speakers for macOS)..."));
+    let work = agent.exec_shell(
+        "mkdir -p \"$HOME/.orchard\" && mktemp -d \"$HOME/.orchard/audio.XXXXXXXX\"",
+        Duration::from_secs(30),
+    )?;
+    let dir = work.stdout.trim().to_string();
+    if work.exit_code != 0 || dir.is_empty() {
+        bail!("{}", tr!("could not create a staging folder in macOS: {}", work.stderr.trim()));
+    }
+    push_guest_file(&agent, AUDIO_SOURCE.as_bytes(), &format!("{dir}/OrchardAudio.c"))?;
+    push_guest_file(&agent, AUDIO_PLIST.as_bytes(), &format!("{dir}/Info.plist"))?;
+    push_guest_file(&agent, AUDIO_INSTALLER.as_bytes(), &format!("{dir}/install-audio.sh"))?;
+    let checksum = match prebuilt {
+        Some(b) => {
+            push_guest_file(&agent, &b.bytes, &format!("{dir}/orchard-audio-macos-x86_64"))?;
+            b.sha256
+        }
+        None => String::new(),
+    };
+    push_guest_file(&agent, token.as_bytes(), &format!("{dir}/agent-token"))?;
+    let q = crate::mcp::sh_quote(&dir);
+    let r = agent.exec_shell(
+        &format!(
+            "cd {q} && zsh ./install-audio.sh . ./agent-token 47901 {checksum} 2>./install.err; rc=$?; cat ./install.err >&2; cd /; rm -rf {q}; exit $rc"
+        ),
+        Duration::from_secs(300),
+    )?;
+    if r.exit_code != 0 {
+        bail!("{}", tr!("installing Orchard Audio failed (exit {}):\n{}", r.exit_code, r.stderr.trim()));
+    }
+    println!("{}", r.stdout.trim());
+    Ok(())
 }
 
 fn install_agent(

@@ -415,6 +415,12 @@ impl DaemonConfig {
         }
     }
 
+    /// Port of the host-desktop server macOS Screen Sharing connects to (`wsm host-desktop`):
+    /// the one after the WebDAV bridge, so each instance keeps its own block.
+    pub fn host_desktop_port(&self) -> u16 {
+        self.bridge_webdav_port.wrapping_add(1)
+    }
+
     /// The VNC port parsed from `vnc_addr`.
     pub fn vnc_port(&self) -> u16 {
         self.vnc_addr

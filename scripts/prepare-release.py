@@ -37,6 +37,8 @@ RELEASE_PATHS = [
     "scripts/configure-browser.sh",
     "scripts/orchard-browser.applescript",
     "scripts/install-agent.sh",
+    "scripts/install-audio.sh",
+    "scripts/orchard-audio/*",
     "scripts/wsmhost.py",
     "scripts/provision/*",
     "scripts/macos27/*",

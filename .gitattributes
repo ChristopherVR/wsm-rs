@@ -11,3 +11,4 @@ Dockerfile text eol=lf
 *.png    binary
 *.gif    binary
 *.plist  text eol=lf
+*.c      text eol=lf

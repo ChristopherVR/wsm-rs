@@ -68,6 +68,10 @@ pub struct WsmDaemon {
     usb: usb::UsbState,
     /// What the AirDrop receiver is doing, for `wsm airdrop status`.
     airdrop_status: parking_lot::Mutex<String>,
+    /// Orchard Audio: host microphone and speakers for macOS (set once the bridge starts).
+    host_audio: std::sync::OnceLock<Arc<crate::audio_bridge::AudioShared>>,
+    /// The host-desktop server while `wsm host-desktop` has it on.
+    host_desktop: parking_lot::Mutex<Option<crate::host_desktop::HostDesktop>>,
 }
 
 /// Guest profile and time zone already applied, per agent session.
@@ -216,6 +220,8 @@ impl WsmDaemon {
             guest_settings: parking_lot::Mutex::new(GuestSettingsState::default()),
             usb: usb::UsbState::default(),
             airdrop_status: parking_lot::Mutex::new("starting".into()),
+            host_audio: std::sync::OnceLock::new(),
+            host_desktop: parking_lot::Mutex::new(None),
         })
     }
 
@@ -451,6 +457,7 @@ impl WsmDaemon {
                     message: e.to_string(),
                 },
             },
+            DaemonRequest::HostDesktop { enable } => self.host_desktop_request(enable),
             DaemonRequest::StopVm { force } => match self.stop_vm(force).await {
                 Ok(()) => DaemonResponse::Ok {
                     message: "VM stopped".into(),
@@ -737,6 +744,31 @@ impl WsmDaemon {
         }
     }
 
+    /// Start or stop the host-desktop server. It has the reach of interop (macOS controls the
+    /// host as you), so it is refused while interop is off.
+    fn host_desktop_request(&self, enable: bool) -> DaemonResponse {
+        let mut slot = self.host_desktop.lock();
+        if !enable {
+            let was_on = slot.take().is_some();
+            return DaemonResponse::Ok {
+                message: if was_on { "host desktop stopped".into() } else { "host desktop was not running".into() },
+            };
+        }
+        if !self.config.interop.enabled {
+            return DaemonResponse::Error {
+                message: "interop is off ([interop] enabled = false), so macOS may not control the host desktop".into(),
+            };
+        }
+        if slot.is_none() {
+            match crate::host_desktop::HostDesktop::start(self.config.daemon.host_desktop_port()) {
+                Ok(server) => *slot = Some(server),
+                Err(e) => return DaemonResponse::Error { message: format!("{e:#}") },
+            }
+        }
+        let server = slot.as_ref().expect("started above");
+        DaemonResponse::HostDesktop { port: server.port, password: server.password.clone() }
+    }
+
     /// Wake a paused VM or explain why guest work cannot run.
     async fn ensure_running_for_guest_work(&self) -> std::result::Result<(), String> {
         match self.vm.status().state {
@@ -757,6 +789,10 @@ impl WsmDaemon {
     /// reached (macOS still booting, installing, or at the login screen) we never pause, so an
     /// unattended macOS install is not frozen halfway.
     async fn guest_is_idle(&self) -> bool {
+        // Skydive, dictation and calls listen without any other sign of activity.
+        if self.host_audio.get().is_some_and(|a| a.busy()) {
+            return false;
+        }
         match self.agent_call(|a| a.activity()).await {
             Ok(activity) => activity.is_idle(),
             Err(e) => {
@@ -1075,6 +1111,22 @@ impl WsmDaemon {
                 }
             }
         };
+
+        // Orchard Audio: the host microphone and speakers macOS uses (QEMU's sound cards have
+        // no macOS driver). The bridge opens the microphone only while macOS records.
+        let devices = &self.config.devices;
+        if !self.simulator_mode
+            && self.config.audio.enabled
+            && (devices.audio_input || devices.audio_output)
+            && let Some(token) = self.agent_token.clone()
+        {
+            let policy = crate::audio_bridge::AudioPolicy {
+                microphone: devices.audio_input && self.config.audio.enable_microphone,
+                speakers: devices.audio_output,
+            };
+            let shared = crate::audio_bridge::spawn(self.config.daemon.guest_agent_addr.clone(), token, policy);
+            let _ = self.host_audio.set(shared);
+        }
 
         if self.config.automount.enabled && !self.simulator_mode {
             let mnt = Arc::clone(&self);

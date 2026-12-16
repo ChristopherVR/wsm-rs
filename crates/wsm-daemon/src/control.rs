@@ -76,6 +76,10 @@ pub enum DaemonRequest {
     },
     /// `owly doctor`: what the Wi-Fi card can do for AirDrop.
     AirDropDoctor,
+    /// Start (`enable`) or stop the host-desktop server macOS Screen Sharing connects to.
+    HostDesktop {
+        enable: bool,
+    },
 }
 
 fn default_browse_seconds() -> u64 {
@@ -109,6 +113,11 @@ pub enum DaemonResponse {
         devices: Vec<UsbDeviceStatus>,
         /// Setup steps still missing on this host (UsbDk, usbipd bind, ...).
         notes: Vec<String>,
+    },
+    /// The host-desktop server is listening on loopback `port`.
+    HostDesktop {
+        port: u16,
+        password: String,
     },
 }
 

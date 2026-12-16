@@ -14,7 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = "orchard-windows-x64.zip"
 LINUX = "orchard-linux-x64.tar.gz"
-DOWNLOADS = (WINDOWS, LINUX, "install.ps1", "install.sh", "orchard-agent-macos-x86_64")
+DOWNLOADS = (WINDOWS, LINUX, "install.ps1", "install.sh", "orchard-agent-macos-x86_64", "orchard-audio-macos-x86_64")
 
 
 def hashes(digest):

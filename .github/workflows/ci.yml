@@ -65,6 +65,13 @@ jobs:
         run: |
           xcrun swiftc -O -target x86_64-apple-macos12 -o orchard-agent scripts/orchard-agent.swift
           lipo -archs orchard-agent | grep -qx x86_64
+      - name: Build Orchard Audio for x86_64
+        run: |
+          xcrun clang -bundle -arch x86_64 -O2 -Wall -Werror -mmacosx-version-min=12.0 \
+            -framework CoreAudio -framework CoreFoundation \
+            -o OrchardAudio scripts/orchard-audio/OrchardAudio.c
+          nm -gU OrchardAudio | grep -q _OrchardAudio_Create
+          plutil -lint scripts/orchard-audio/Info.plist
       - name: Check browser helper and sign-in URL filtering
         run: sh scripts/test-macos-browser.sh
 

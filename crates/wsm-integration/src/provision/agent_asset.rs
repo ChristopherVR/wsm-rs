@@ -17,6 +17,10 @@ pub const AGENT_ASSET_NAME: &str = "orchard-agent-macos-x86_64";
 pub const RELEASES_BASE: &str = "https://github.com/ChristopherVR/wsm-rs/releases/download";
 /// Environment variable naming a local agent binary to use instead of the release asset.
 pub const AGENT_BINARY_ENV: &str = "WSM_AGENT_BINARY";
+/// Release asset name of the prebuilt Orchard Audio plug-in (a Mach-O bundle executable).
+pub const AUDIO_ASSET_NAME: &str = "orchard-audio-macos-x86_64";
+/// Environment variable naming a local Orchard Audio plug-in binary.
+pub const AUDIO_BINARY_ENV: &str = "WSM_AUDIO_BINARY";
 
 /// Download URL of release asset `name` for `version` (`0.1.5` or `v0.1.5`).
 pub fn release_asset_url(version: &str, name: &str) -> String {
@@ -92,13 +96,18 @@ impl std::fmt::Display for AgentUnavailable {
 
 /// Use the local binary named by [`AGENT_BINARY_ENV`], if set.
 pub fn agent_from_env() -> Result<Option<AgentBinary>> {
-    let Some(path) = std::env::var_os(AGENT_BINARY_ENV) else {
+    binary_from_env(AGENT_BINARY_ENV)
+}
+
+/// Use the local binary named by environment variable `var`, if set.
+pub fn binary_from_env(var: &str) -> Result<Option<AgentBinary>> {
+    let Some(path) = std::env::var_os(var) else {
         return Ok(None);
     };
     let path = PathBuf::from(path);
     let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
     if !is_x86_64_macho(&bytes) {
-        bail!("{} is not an x86_64 macOS executable", path.display());
+        bail!("{} is not an x86_64 macOS binary", path.display());
     }
     Ok(Some(AgentBinary {
         sha256: sha256_hex(&bytes),
@@ -108,8 +117,8 @@ pub fn agent_from_env() -> Result<Option<AgentBinary>> {
 }
 
 /// Cached copy for `version` under `cache_dir`, if its hash still matches.
-fn cached(cache_dir: &Path, version: &str, want: &str) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(cache_dir.join(version).join(AGENT_ASSET_NAME)).ok()?;
+fn cached(cache_dir: &Path, version: &str, name: &str, want: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(cache_dir.join(version).join(name)).ok()?;
     (sha256_hex(&bytes) == want).then_some(bytes)
 }
 
@@ -118,6 +127,16 @@ fn cached(cache_dir: &Path, version: &str, want: &str) -> Option<Vec<u8>> {
 pub async fn fetch_release_agent(
     version: &str,
     cache_dir: &Path,
+) -> std::result::Result<AgentBinary, AgentUnavailable> {
+    fetch_release_binary(version, cache_dir, AGENT_ASSET_NAME).await
+}
+
+/// Fetch the x86_64 macOS binary `name` published with `version`, checked against the
+/// release's `SHA256SUMS.txt` and cached in `cache_dir/<version>/`.
+pub async fn fetch_release_binary(
+    version: &str,
+    cache_dir: &Path,
+    name: &str,
 ) -> std::result::Result<AgentBinary, AgentUnavailable> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("orchard-wsm/", env!("CARGO_PKG_VERSION")))
@@ -134,7 +153,7 @@ pub async fn fetch_release_agent(
                 .map_err(|e| AgentUnavailable::Unreachable(format!("{url}: {e}")))?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Err(AgentUnavailable::NotPublished(format!(
-                    "{url} does not exist (a development build, or a release made before the prebuilt agent)"
+                    "{url} does not exist (a development build, or a release made before this asset)"
                 )));
             }
             let resp = resp
@@ -148,29 +167,29 @@ pub async fn fetch_release_agent(
     };
     let sums = get(release_asset_url(version, "SHA256SUMS.txt")).await?;
     let sums = String::from_utf8_lossy(&sums);
-    let want = parse_sha256sums(&sums, AGENT_ASSET_NAME).ok_or_else(|| {
-        AgentUnavailable::NotPublished(format!("release v{version} lists no {AGENT_ASSET_NAME}"))
+    let want = parse_sha256sums(&sums, name).ok_or_else(|| {
+        AgentUnavailable::NotPublished(format!("release v{version} lists no {name}"))
     })?;
-    let bytes = match cached(cache_dir, version, &want) {
+    let bytes = match cached(cache_dir, version, name, &want) {
         Some(b) => b,
         None => {
-            let b = get(release_asset_url(version, AGENT_ASSET_NAME)).await?;
+            let b = get(release_asset_url(version, name)).await?;
             let got = sha256_hex(&b);
             if got != want {
                 return Err(AgentUnavailable::Unreachable(format!(
-                    "{AGENT_ASSET_NAME} failed its SHA-256 check (got {got}, release lists {want})"
+                    "{name} failed its SHA-256 check (got {got}, release lists {want})"
                 )));
             }
             let dir = cache_dir.join(version);
             if std::fs::create_dir_all(&dir).is_ok() {
-                let _ = std::fs::write(dir.join(AGENT_ASSET_NAME), &b);
+                let _ = std::fs::write(dir.join(name), &b);
             }
             b
         }
     };
     if !is_x86_64_macho(&bytes) {
         return Err(AgentUnavailable::NotPublished(format!(
-            "{AGENT_ASSET_NAME} of v{version} is not an x86_64 macOS executable"
+            "{name} of v{version} is not an x86_64 macOS binary"
         )));
     }
     Ok(AgentBinary {

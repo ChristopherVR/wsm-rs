@@ -8,6 +8,7 @@ mod browser;
 mod wsl_store;
 #[cfg(any(windows, target_os = "linux"))]
 mod handoff;
+mod host_desktop;
 mod ios;
 mod login;
 mod macos27;
@@ -290,6 +291,12 @@ enum Commands {
         /// Use `macos` for the Mac browser, `copy` for copied sign-in links or `windows` for automatic handoff.
         #[arg(value_enum)]
         mode: Option<browser::Choice>,
+    },
+    /// Show the host desktop in macOS Screen Sharing so Mac apps such as ChatGPT Skydive can operate host windows.
+    HostDesktop {
+        /// Stop sharing the host desktop with macOS.
+        #[arg(long)]
+        stop: bool,
     },
     /// Mount all Windows host drives (/Volumes/Host/C, D, ...) and sync WSL-style network config inside macOS.
     MountHost,
@@ -1500,6 +1507,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Browser { mode } => browser::configure(&config, mode).await,
+        Commands::HostDesktop { stop } => host_desktop::run(&config, stop).await,
         Commands::Login(login) => {
             let instance = INSTANCE_NAME.get().map(String::as_str).unwrap_or(wsl::DEFAULT_INSTANCE);
             let registered = cfg_path == wsl::instance_config_path(instance);
