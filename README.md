@@ -32,7 +32,7 @@
 | --- | --- |
 | Get started | [Demos](#see-it-in-action) · [Quick start](#quick-start) · [Features](#features) · [Platform support](#project-status) |
 | Work in the terminal | [WSL equivalents](#using-wsm-like-wsl) · [CLI reference](#cli-reference) |
-| Build and test | [iOS Simulator](#ios-simulator-wsm-ios) · [Safari MCP](#ai-agents-driving-safari-wsm-mcp) · [ChatGPT Skydive](#chatgpt-skydive-voice-and-computer-use) · [Docker and CI](#docker-and-ci-support) |
+| Build and test | [iOS Simulator](#ios-simulator-wsm-ios) · [Safari MCP](#ai-agents-driving-safari-wsm-mcp) · [Audio and host desktop](#audio-and-the-host-desktop) · [Docker and CI](#docker-and-ci-support) |
 | Explore the project | [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Releases](#releases-and-ci) · [License](#license) |
 
 </details>
@@ -402,23 +402,16 @@ The first tool call boots or resumes macOS if needed, which can take a few minut
 
 </details>
 
-## ChatGPT Skydive (voice and computer use)
+## Audio and the host desktop
 
-[Skydive](https://learn.chatgpt.com/docs/features/skydive) is the voice-driven computer use mode of the ChatGPT app for Mac. It needs macOS 26 or later and a plan that includes it. Orchard gives it a microphone and speakers, and can show it your Windows desktop so it can operate Windows windows too.
+Orchard gives macOS a microphone and speakers, and can show your Windows desktop inside macOS so Mac apps that operate the screen can use Windows windows.
 
-> [!IMPORTANT]
-> Skydive does not work in Orchard yet. It needs a Metal GPU for its live screen stream, which `wsm gpu install` provides (see [GPU acceleration](https://christophervr.github.io/wsm-rs/gpu/)): with reims-vgpu the stream runs. It also needs a hardware H.264 encoder in low-latency mode. reims-vgpu gives macOS a hardware encoder, but macOS's AMD video path, which drives it, refuses low-latency sessions (`unsupported usage 1` in the log), so Skydive still shows **Connection lost**. Without a GPU, the screen stream fails too. The steps below get everything else ready: voice, permissions, the GPU and the host desktop.
-
-1. **Install Orchard Audio.** QEMU's sound cards have no macOS driver, so without it macOS has no audio devices and Skydive reports that no voice was detected. `wsm agent install` (or `wsm update`) installs it: a Core Audio plug-in, with no kernel extension and no SIP change. Check it with `wsm exec -- system_profiler SPAudioDataType`, which should list **Orchard Audio** as the default input and output. wsmd opens the host microphone only while a Mac app records, and plays Mac audio on the host's default speakers.
-2. **Give macOS a GPU.** Install reims-vgpu and run `wsm gpu install` ([GPU acceleration](https://christophervr.github.io/wsm-rs/gpu/)). Without a GPU, macOS has no live screen stream.
-3. **Install and sign in to ChatGPT.** `wsm install ChatGPT.dmg`, then sign in (`wsm browser windows` hands the sign-in to your Windows browser).
-4. **Allow the permissions.** The first time you use Skydive, allow the microphone, **Screen & System Audio Recording** and **Accessibility** when macOS asks. Each prompt appears as its own host window.
-5. **Start Skydive** with the Skydive button next to your profile, or Control-Space. The **Control computer** bar appears at the top of the screen. Press Esc twice to stop it.
-6. **Let it control Windows (optional).** Run `wsm host-desktop`. Your Windows desktop opens in macOS Screen Sharing, where Skydive can see it and use the mouse and keyboard. Mac Command becomes the Windows key and Option becomes Alt. `wsm host-desktop --stop` ends the session. It needs interop on (`[interop] enabled = true`), listens only on loopback through Orchard's relay, and uses a new random password each time. Windows hosts only for now.
+1. **Audio.** QEMU's sound cards have no macOS driver, so without Orchard Audio macOS has no audio devices at all. `wsm agent install` (or `wsm update`) installs it: a Core Audio plug-in, with no kernel extension and no SIP change. Check it with `wsm exec -- system_profiler SPAudioDataType`, which should list **Orchard Audio** as the default input and output. wsmd opens the host microphone only while a Mac app records, and plays Mac audio on the host's default speakers. The first time an app records, allow the microphone when macOS asks.
+2. **Host desktop.** Run `wsm host-desktop`. Your Windows desktop opens in macOS Screen Sharing, where Mac apps can see it and use the mouse and keyboard. Mac Command becomes the Windows key and Option becomes Alt. `wsm host-desktop --stop` ends the session. It needs interop on (`[interop] enabled = true`), listens only on loopback through Orchard's relay, and uses a new random password each time. Windows hosts only for now.
 
 Notes:
 
-- Skydive's usage counts against your ChatGPT plan, including time it spends listening in the background.
+- ChatGPT Skydive does not work in Orchard. It needs a low-latency hardware H.264 encoder, which macOS offers only on Apple silicon and on Intel Macs with Intel graphics. See [Low-latency video encoding](https://christophervr.github.io/wsm-rs/gpu/#low-latency-video-encoding).
 - Without reims-vgpu, macOS in Orchard draws without a GPU, so apps that sample the screen under the pointer (Digital Color Meter, Magnifier) crash macOS's window server, which signs you out. orchard-agent quits them as soon as they start on a Mac without a GPU. With an older agent, hold Shift while you sign in if you are signed out repeatedly: macOS then skips reopening the apps from your last session.
 
 ## CLI reference
@@ -431,7 +424,7 @@ Run `wsm help` to browse commands or `wsm help macos27 startup` for a specific c
 | --- | --- |
 | `wsm run <app\|dmg\|pkg\|bundle-id> [args...]` | Launch a macOS app seamlessly (auto-resumes & waits past boot) |
 | `wsm safari [url] [--webdriver]` | Launch Safari for WebKit testing (+ optional safaridriver :4444) |
-| `wsm host-desktop [--stop]` | Show the host desktop in macOS Screen Sharing so Mac apps such as ChatGPT Skydive can operate host windows |
+| `wsm host-desktop [--stop]` | Show the host desktop in macOS Screen Sharing so Mac apps can operate host windows |
 | `wsm shell [--gui]` | Open an inline macOS zsh shell (or seamless Terminal.app with --gui) |
 | `wsm apps [--sync-shortcuts]` | List installed macOS apps & sync Start Menu / .desktop launchers |
 | `wsm install <file.dmg\|pkg\|app\|zip\|xip>` | Install Apple packages into macOS. Open Xcode to review its license or opt in with `--accept-xcode-license` |

@@ -208,9 +208,9 @@ When anything seems stuck, `wsm view` shows the whole macOS desktop, including a
 4. **Was the app built for Apple silicon only?** Orchard's macOS is an Intel Mac, and `wsm install` reports arm64-only apps with `... is Apple Silicon only ... and cannot run on x86_64 macOS`.
 5. **Linux: menus are cut off at the window edge.** Your compositor lacks the protocol needed for menus as separate surfaces; see [Linux differences](gui-apps.md#linux-differences).
 
-### A sign-in window or Skydive setup is missing
+### A sign-in or setup window is missing
 
-Reopen ChatGPT with the updated `wsm run ChatGPT --gui`. Orchard follows the browser, Skydive or System Settings when a click opens a new window. If the window was already open before you updated, find its ID with `wsm windows` and attach to it using `wsm run --gui --window-id <ID> Skydive`. For a Mac privacy prompt, use `wsm view` and review the request in macOS.
+Reopen ChatGPT with the updated `wsm run ChatGPT --gui`. Orchard follows the browser, an app's own setup window or System Settings when a click opens a new window. If the window was already open before you updated, find its ID with `wsm windows` and attach to it using `wsm run --gui --window-id <ID> ChatGPT`. For a Mac privacy prompt, use `wsm view` and review the request in macOS.
 
 For [Windows sign-in](interop.md#chatgpt-and-codex-sign-in), check `wsm browser` and `wsm agent status`. If the Mac browser opens instead, make sure localhost forwarding and host interop are enabled. An occupied return port or an unsupported link prevents handoff. Use `wsm browser macos` to return to the Mac browser.
 

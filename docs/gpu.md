@@ -46,6 +46,23 @@ Orchard involves the GPU in two different places, and it helps to keep them apar
 
 When `[vm] reims_rom` points to an existing file and the graphics choice below is `reims-vgpu`, Orchard starts QEMU with the `reims-graphics-pci` device at the resolution set by `wsm resources --resolution`, and macOS gets Metal acceleration on your host's Vulkan GPU with a 60 Hz display. With more than one GPU, reims-vgpu uses the first discrete GPU. On Windows, Orchard runs macOS on WHPX when `reims-vgpu`, a Vulkan loader and WHPX are all present. `wsm doctor` reports `reims-vgpu: installed (<path>)` when the ROM is in the data directory.
 
+### Low-latency video encoding
+
+With reims-vgpu, ordinary hardware H.264 and HEVC encoding works: screen recording, video export and VideoToolbox sessions that do not ask for low latency. Sessions that set `kVTVideoEncoderSpecification_EnableLowLatencyRateControl` fail with `kVTCouldNotFindVideoEncoderErr` (-12908) and `-12903`, and the log shows `AVFQTXENC_CreateInstance fails with error -12915, unsupported usage 1`. ChatGPT Skydive asks for such a session, so it ends with **Connection lost** and does not work in Orchard. Video calls and screen streaming apps that require low latency are affected the same way.
+
+The cause is in macOS, not in Orchard or Skydive. Measured on macOS 26.7.4 with reims-vgpu on an NVIDIA RTX 5080 (2026-12-17):
+
+- macOS's real-time H.264 encoder (AppleGVA's `Flow_Encoder0` and `Branch_Encoder0`) exists only for Intel Quick Sync, in its `VDENC` and `VME`/`PAK` variants. Before it starts, it checks that the video driver lists an Intel encode unit (encode function sub-ID `0x400`, or `0x40` with `0x80`) and an Intel processing unit (sub-ID `0x800`). If they are missing, it refuses the session without asking the driver.
+- reims-vgpu presents the host GPU as an AMD Radeon in an iMac20,1. macOS drives normal encoding there through its AMD path (`Branch_Encoder1_AMD2`), which reims-vgpu implements. A real iMac20,1 also has Intel UHD 630 graphics, and that is what encodes in real time. Apple silicon Macs use Apple's media engine instead.
+- When the two Intel units are added to the driver's capability list, macOS accepts the real-time flow and starts creating driver contexts. Making it work would mean reims-vgpu's guest driver translating the Intel encoder's per-frame records into host encoder calls, as it already does for the AMD path. That work belongs in reims-vgpu.
+
+Two other routes were ruled out:
+
+- **A VideoToolbox encoder plug-in** in `/Library/Video/Plug-Ins` that accepts low-latency sessions and hands frames to the working hardware encoder. CoreMedia checks the code signature of every plug-in outside the sealed system volume. It requires Apple's anchor, or Apple's generic anchor with a `com.apple.` bundle identifier and an Apple certificate extension. The `figregistry_ignore_codesign` setting that skips the check is honoured only on Apple-internal builds, so no third-party encoder plug-in loads.
+- **Patching the check in AppleGVA.** It runs inside `VTEncoderXPCService`, a platform binary under SIP, and the code lives in the signed dyld shared cache, so it cannot be patched in place.
+
+To see AppleGVA's own reasons for a refused encoder session, run `defaults write com.apple.GVAEncoder gvaEncoderInfo YES` in macOS. It logs errors it otherwise keeps silent, such as `fail to create encoder data path`. Remove it with `defaults delete com.apple.GVAEncoder gvaEncoderInfo`.
+
 ## Which graphics macOS gets
 
 `[gpu] backend` in `wsm.toml` decides, every time the VM starts:

@@ -3,6 +3,14 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Changed
+- `wsm host-desktop` no longer names ChatGPT Skydive as an app that can use host windows.
+
+### Documentation
+- ChatGPT Skydive does not work in Orchard, and the README no longer gives steps for it. Skydive needs a low-latency hardware H.264 encoder. macOS has one only on Apple silicon and for Intel graphics, so it refuses low-latency sessions on a Mac whose GPU is presented as AMD, as reims-vgpu presents it. [GPU acceleration](https://christophervr.github.io/wsm-rs/gpu/#low-latency-video-encoding) explains the cause and the routes that were ruled out.
+
 ## [0.1.22] - 2026-12-17
 
 ### Added

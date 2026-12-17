@@ -293,7 +293,7 @@ enum Commands {
         #[arg(value_enum)]
         mode: Option<browser::Choice>,
     },
-    /// Show the host desktop in macOS Screen Sharing so Mac apps such as ChatGPT Skydive can operate host windows.
+    /// Show the host desktop in macOS Screen Sharing so Mac apps can operate host windows.
     HostDesktop {
         /// Stop sharing the host desktop with macOS.
         #[arg(long)]

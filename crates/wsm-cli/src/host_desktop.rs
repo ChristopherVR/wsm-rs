@@ -1,5 +1,5 @@
 //! `wsm host-desktop`: show the host desktop in macOS Screen Sharing, so Mac apps that
-//! operate the screen (ChatGPT Skydive, Shortcuts, automation tools) can operate host windows.
+//! operate the screen (Shortcuts, automation tools) can operate host windows.
 
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ pub async fn run(config: &WsmConfig, stop: bool) -> Result<()> {
     println!(
         "{}",
         tr!(
-            "The host desktop is open in macOS Screen Sharing. Mac apps that operate the screen, such as ChatGPT Skydive, can now see and use your host windows.\nStop sharing with `wsm host-desktop --stop`."
+            "The host desktop is open in macOS Screen Sharing. Mac apps that operate the screen can now see and use your host windows.\nStop sharing with `wsm host-desktop --stop`."
         )
     );
     Ok(())

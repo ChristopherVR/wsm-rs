@@ -1,7 +1,7 @@
 //! Host desktop for macOS: a small VNC (RFB 3.3 to 3.8) server that shows the host desktop to macOS
 //! Screen Sharing and takes its mouse and keyboard input.
 //!
-//! With it, a macOS app that operates the Mac screen (ChatGPT Skydive, Shortcuts, automation
+//! With it, a macOS app that operates the Mac screen (Shortcuts, automation
 //! tools) can also operate host applications: Screen Sharing shows the host desktop in a
 //! macOS window. It runs only on request (`wsm host-desktop`), binds loopback (macOS reaches
 //! it as 10.0.2.2), and uses VNC authentication with a random password made for each start.
