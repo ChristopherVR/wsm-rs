@@ -406,16 +406,19 @@ The first tool call boots or resumes macOS if needed, which can take a few minut
 
 [Skydive](https://learn.chatgpt.com/docs/features/skydive) is the voice-driven computer use mode of the ChatGPT app for Mac. It needs macOS 26 or later and a plan that includes it. Orchard gives it a microphone and speakers, and can show it your Windows desktop so it can operate Windows windows too.
 
+> [!IMPORTANT]
+> Skydive does not work in Orchard yet. It watches the screen through a live ScreenCaptureKit stream and encodes it with the hardware video encoder, and macOS offers neither without a Metal GPU. QEMU cannot give macOS one under WSL2, so Skydive starts, sends a request and then shows **Connection lost**. The steps below get everything else ready: voice, permissions and the host desktop.
+
 1. **Install Orchard Audio.** QEMU's sound cards have no macOS driver, so without it macOS has no audio devices and Skydive reports that no voice was detected. `wsm agent install` (or `wsm update`) installs it: a Core Audio plug-in, with no kernel extension and no SIP change. Check it with `wsm exec -- system_profiler SPAudioDataType`, which should list **Orchard Audio** as the default input and output. wsmd opens the host microphone only while a Mac app records, and plays Mac audio on the host's default speakers.
 2. **Install and sign in to ChatGPT.** `wsm install ChatGPT.dmg`, then sign in (`wsm browser windows` hands the sign-in to your Windows browser).
 3. **Allow the permissions.** The first time you use Skydive, allow the microphone, **Screen & System Audio Recording** and **Accessibility** when macOS asks. Each prompt appears as its own host window.
-4. **Start Skydive** with the Skydive button next to your profile, or Control-Space. Talk after the **Control computer** bar shows its microphone. Press Esc twice to stop it.
+4. **Start Skydive** with the Skydive button next to your profile, or Control-Space. The **Control computer** bar appears at the top of the screen. Press Esc twice to stop it.
 5. **Let it control Windows (optional).** Run `wsm host-desktop`. Your Windows desktop opens in macOS Screen Sharing, where Skydive can see it and use the mouse and keyboard. Mac Command becomes the Windows key and Option becomes Alt. `wsm host-desktop --stop` ends the session. It needs interop on (`[interop] enabled = true`), listens only on loopback through Orchard's relay, and uses a new random password each time. Windows hosts only for now.
 
 Notes:
 
-- Skydive's usage counts against your ChatGPT plan, including time it spends listening in the background. When ChatGPT reports that you are out of usage, Skydive does not start.
-- macOS in Orchard draws without a GPU. Live screen streams are unavailable there, and apps that sample the screen under the pointer (Digital Color Meter, Magnifier) crash macOS's window server, which signs you out. Skydive uses screenshots and works. If you are signed out repeatedly after opening one of those apps, hold Shift while you sign in: macOS then skips reopening the apps from your last session.
+- Skydive's usage counts against your ChatGPT plan, including time it spends listening in the background.
+- macOS in Orchard draws without a GPU, so apps that sample the screen under the pointer (Digital Color Meter, Magnifier) crash macOS's window server, which signs you out. orchard-agent quits them as soon as they start. With an older agent, hold Shift while you sign in if you are signed out repeatedly: macOS then skips reopening the apps from your last session.
 
 ## CLI reference
 

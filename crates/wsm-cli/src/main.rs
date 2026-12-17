@@ -1008,7 +1008,34 @@ async fn preflight_ports(config: &mut WsmConfig, cfg_path: &Path) -> Result<Opti
     }
 }
 
+/// `wsm ... | head` closes the pipe early, and `println!` then panics with "failed printing to
+/// stdout". Exit quietly instead, as other command-line tools do; other panics keep the default
+/// report.
+fn quiet_on_closed_output() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if is_closed_output_panic(message) {
+            std::process::exit(0);
+        }
+        default(info);
+    }));
+}
+
+/// A panic from printing to a pipe the reader closed: EPIPE (32) on Unix, ERROR_NO_DATA (232) or
+/// ERROR_BROKEN_PIPE (109) on Windows.
+fn is_closed_output_panic(message: &str) -> bool {
+    message.starts_with("failed printing to std")
+        && ["(os error 32)", "(os error 232)", "(os error 109)"].iter().any(|code| message.ends_with(code))
+}
+
 fn main() -> std::process::ExitCode {
+    quiet_on_closed_output();
     match run_cli() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -3329,6 +3356,15 @@ fn extract_localhost_port(url: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::{char_to_qmp_keys, extract_localhost_port, parse_virtual_gb};
+
+    #[test]
+    fn closed_pipes_are_not_reported_as_crashes() {
+        use super::is_closed_output_panic;
+        assert!(is_closed_output_panic("failed printing to stdout: Broken pipe (os error 32)"));
+        assert!(is_closed_output_panic("failed printing to stdout: The pipe is being closed. (os error 232)"));
+        assert!(!is_closed_output_panic("failed printing to stdout: Access is denied. (os error 5)"));
+        assert!(!is_closed_output_panic("index out of bounds (os error 32)"));
+    }
 
     #[test]
     fn shutdown_or_crash_ends_a_pending_launch() {

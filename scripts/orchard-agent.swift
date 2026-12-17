@@ -5,6 +5,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import IOKit.pwr_mgt
+import Metal
 
 // `orchard-agent --pty-exec <program> <argv0> [args...]`: launcher for interactive shells.
 // The agent spawns itself this way with POSIX_SPAWN_SETSID and the PTY on fd 0, so this
@@ -25,7 +26,7 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--pty-exec" 
 // `ORCHARD_AGENT_PORT` overrides the listen port (used for side-by-side testing) and
 // `ORCHARD_AGENT_NO_PORT_MIRROR=1` disables host localhost port mirroring.
 
-let agentVersion = "2.2.0"
+let agentVersion = "2.2.1"
 let agentProtocol = 2
 let defaultAgentPort: UInt16 = 47901
 /// When this agent process started (Unix seconds). Reported by `ping` and `version` so the
@@ -2519,6 +2520,46 @@ final class AudioRelay {
     }
 }
 
+// MARK: - Screen sampler guard
+
+/// Without a Metal GPU, macOS's window server aborts (CaptureSurfaceSW::Populate) as soon as an
+/// app samples the screen under the pointer, which signs the user out. macOS then reopens the app
+/// at the next sign-in, so the user is stuck in a sign-in loop. On such Macs these apps are quit
+/// as soon as they start, with a notification saying why.
+final class ScreenSamplerGuard: NSObject {
+    static let shared = ScreenSamplerGuard()
+    static let blocked: [String: String] = [
+        "com.apple.DigitalColorMeter": "Digital Color Meter",
+        "com.apple.Magnifier": "Magnifier",
+    ]
+
+    func start() {
+        guard MTLCreateSystemDefaultDevice() == nil else { return }
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willLaunchApplicationNotification, NSWorkspace.didLaunchApplicationNotification] {
+            nc.addObserver(self, selector: #selector(launched(_:)), name: name, object: nil)
+        }
+        // Apps macOS restored at sign-in, before this agent started.
+        NSWorkspace.shared.runningApplications.forEach(stop)
+    }
+
+    @objc private func launched(_ note: Notification) {
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            stop(app)
+        }
+    }
+
+    private func stop(_ app: NSRunningApplication) {
+        guard let id = app.bundleIdentifier, let name = Self.blocked[id] else { return }
+        app.forceTerminate()
+        fputs("orchard-agent: quit \(name): it crashes the window server on Macs without a GPU\n", stderr)
+        let text = "\(name) was closed: on a Mac without a GPU it crashes the window server and signs you out."
+        DispatchQueue.global().async {
+            _ = runProc("/usr/bin/osascript", ["-e", "display notification \"\(text)\" with title \"Orchard\""], timeout: 5)
+        }
+    }
+}
+
 // MARK: - Connection handling
 
 let maxRequestLineBytes = 16 << 20
@@ -2673,6 +2714,8 @@ Thread.detachNewThread {
         }
     }
 }
+
+ScreenSamplerGuard.shared.start()
 
 // Keep the main run loop alive so AppKit/NSWorkspace state (running apps, pasteboard) stays fresh.
 _ = Timer.scheduledTimer(withTimeInterval: 86_400, repeats: true) { _ in }

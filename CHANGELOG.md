@@ -8,9 +8,11 @@ into its GitHub release notes.
 ### Added
 - macOS now has a microphone and speakers. QEMU's sound cards have no macOS driver, so macOS used to show no audio devices at all and voice features such as ChatGPT Skydive reported that no voice was detected. `wsm agent install` (or `wsm update`) now installs Orchard Audio, a Core Audio plug-in that needs no kernel extension and leaves SIP unchanged. wsmd opens the host microphone only while a Mac app is recording, and plays Mac audio on the host's default speakers. The VM does not auto-pause while audio is in use. `[devices] audio_input` and `audio_output` control each direction.
 - `wsm host-desktop` shows the Windows desktop in macOS Screen Sharing, so Mac apps that operate the screen, such as ChatGPT Skydive, can see and use host windows. It runs only on request, listens on loopback with a new random password each time, and is refused while interop is off. `wsm host-desktop --stop` ends it. Windows hosts only for now.
-- The README explains how to use ChatGPT Skydive in Orchard.
+- The README explains how to prepare ChatGPT Skydive in Orchard. Skydive itself does not work yet: it needs a live screen stream and the hardware video encoder, which macOS offers only with a Metal GPU.
 
 ### Fixed
+- Opening Digital Color Meter or Magnifier no longer signs you out of macOS. Without a GPU, their screen sampling crashes macOS's window server, and macOS reopened them at every sign-in. orchard-agent now quits them as soon as they start on a Mac without a GPU.
+- `wsm` no longer crashes with "failed printing to stdout" when its output goes to a command that stops reading early, such as `wsm agent install | head`.
 - Under WSL, macOS no longer fails to start when WSLg's PulseAudio is not up yet, for example right after WSL starts. QEMU's sound card now uses no host audio backend there: macOS has no driver for it, and Orchard Audio carries the sound.
 
 ## [0.1.20] - 2026-12-15
