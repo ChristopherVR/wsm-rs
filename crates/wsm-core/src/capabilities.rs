@@ -163,6 +163,19 @@ fn detect_hypervisor(prefer_native_reims: bool) -> (HypervisorKind, bool) {
     }
 }
 
+/// Whether the Windows Hypervisor Platform can run a VM now (the Windows feature is on and the
+/// hypervisor answers). Always false off Windows.
+pub fn whpx_usable() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        probe_windows_whpx()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn probe_windows_whpx() -> bool {
     use windows::Win32::Foundation::FreeLibrary;

@@ -7,6 +7,7 @@ mod apple_id;
 mod browser;
 mod wsl_store;
 #[cfg(any(windows, target_os = "linux"))]
+mod gpu_install;
 mod handoff;
 mod host_desktop;
 mod ios;
@@ -591,6 +592,19 @@ enum GpuCommands {
     Info,
     /// Forget the automatic switch to basic graphics, so the next start tries the GPU again.
     Reset,
+    /// Give macOS a Metal GPU on the host's graphics card (any Vulkan 1.3 GPU) with reims-vgpu:
+    /// copy its QEMU, ROM and macOS drivers from its install and rebuild the boot image.
+    Install {
+        /// reims-vgpu's source folder (default: reims-vgpu in your home folder).
+        #[arg(long, value_name = "DIR")]
+        from: Option<PathBuf>,
+        /// reims-vgpu's installed QEMU folder, the one holding bin (default: reims-ctl/qemu/current in your data folder).
+        #[arg(long, value_name = "DIR")]
+        qemu: Option<PathBuf>,
+        /// Undo the install: basic graphics and the boot image without reims-vgpu's drivers.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Benchmark multi-threaded MSL->SPIR-V compilation and 1080p/4K dirty-tile diffing + LZ4 framing.
     Bench {
         #[arg(long, default_value_t = 256)]
@@ -1801,6 +1815,14 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Ok(())
             }
+            GpuCommands::Install { from, qemu, remove } => {
+                let running = current_vm_status(&config).await.is_some_and(|s| s.pid.is_some());
+                if remove {
+                    gpu_install::remove(&mut config, &cfg_path, running).await
+                } else {
+                    gpu_install::install(&mut config, &cfg_path, from, qemu, running).await
+                }
+            }
             GpuCommands::Bench {
                 shaders,
                 width,
@@ -2686,7 +2708,7 @@ async fn provision_opencore(config: &mut WsmConfig, rebuild: bool) -> Result<()>
         println!(
             "{}", tr!("Building the OpenCore boot image from OpenCorePkg {} (acidanthera, BSD-3-Clause)...", OPENCORE_VERSION));
     }
-    let status = ensure_opencore_image(&configured, &opencore_cache_dir(), rebuild, config.vm.hide_hypervisor)
+    let status = ensure_opencore_image(&configured, &opencore_cache_dir(), rebuild, config.vm.hide_hypervisor, config.reims_guest_kexts())
         .await
         .context(tr!("could not provision the OpenCore boot image"))?;
     if status.built {

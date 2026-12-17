@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use plist::{Dictionary, Value};
 use sha2::{Digest, Sha256};
 
+use crate::guest_kexts::GuestKext;
 use crate::{efi_image, mac_serial};
 
 /// Pinned OpenCorePkg release.
@@ -689,6 +690,40 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// `config` with a `Kernel > Add` entry for each of `kexts`, after the entries it has, in the
+/// set's order (the order OpenCore loads them in). Unchanged when `kexts` is empty.
+fn add_guest_kexts(config: &[u8], kexts: &[GuestKext]) -> Result<Vec<u8>> {
+    if kexts.is_empty() {
+        return Ok(config.to_vec());
+    }
+    let mut root = Value::from_reader_xml(config)
+        .context("generated config.plist does not parse")?
+        .into_dictionary()
+        .context("generated config.plist is not a dictionary")?;
+    let kernel = dict(&mut root, "Kernel")?;
+    if !kernel.contains_key("Add") {
+        kernel.insert("Add".into(), Value::Array(vec![]));
+    }
+    let add = kernel
+        .get_mut("Add")
+        .and_then(Value::as_array_mut)
+        .context("config.plist Kernel.Add is not an array")?;
+    for k in kexts {
+        add.retain(|e| {
+            e.as_dictionary()
+                .and_then(|d| d.get("BundlePath"))
+                .and_then(Value::as_string)
+                != Some(k.bundle.as_str())
+        });
+        add.push(k.add_entry());
+    }
+    let mut out = Vec::new();
+    Value::Dictionary(root)
+        .to_writer_xml(&mut out)
+        .context("failed to write config.plist")?;
+    Ok(out)
+}
+
 /// Return the cached OpenCorePkg release archive in `cache_dir`, downloading it first when it
 /// is missing or does not match [`OPENCORE_RELEASE_SHA256`]. A download with any other hash
 /// is refused.
@@ -742,17 +777,23 @@ pub async fn ensure_release_zip(cache_dir: &Path) -> Result<PathBuf> {
     Ok(zip_path)
 }
 
-/// Build the OpenCore boot disk from release archive bytes. Returns the image and the
+/// Build the OpenCore boot disk from release archive bytes, loading `kexts` (reims-vgpu's guest
+/// drivers, [`crate::guest_kexts`]; empty for basic graphics). Returns the image and the
 /// `config.plist` written into it.
 pub fn build_opencore_image(
     zip_bytes: &[u8],
     identity: &MachineIdentity,
     hide_hypervisor: bool,
+    kexts: &[GuestKext],
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let payload = extract_payload(zip_bytes)?;
     let config =
         generate_opencore_config_plist_opts(&payload.sample_plist, identity, false, hide_hypervisor)?;
+    let config = add_guest_kexts(&config, kexts)?;
     let mut files = payload.files;
+    for k in kexts {
+        files.extend(k.esp_files());
+    }
     files.push((CONFIG_PATH.to_string(), config.clone()));
     files.push((
         OPENCORE_LICENSE_FILE.to_string(),
@@ -763,8 +804,14 @@ pub fn build_opencore_image(
 }
 
 /// Build the OpenCore boot disk at `output` from the release archive at `zip_path`, keeping the
-/// machine identity of an image already at `output`. The file is replaced atomically.
-pub fn write_opencore_image(zip_path: &Path, output: &Path, hide_hypervisor: bool) -> Result<()> {
+/// machine identity of an image already at `output`, with the guest kext set in `kext_dir` when
+/// given ([`crate::guest_kexts::read_set`]). The file is replaced atomically.
+pub fn write_opencore_image(
+    zip_path: &Path,
+    output: &Path,
+    hide_hypervisor: bool,
+    kext_dir: Option<&Path>,
+) -> Result<()> {
     let zip_bytes = std::fs::read(zip_path)
         .with_context(|| format!("failed to read {}", zip_path.display()))?;
     if sha256_hex(&zip_bytes) != OPENCORE_RELEASE_SHA256 {
@@ -777,7 +824,11 @@ pub fn write_opencore_image(zip_path: &Path, output: &Path, hide_hypervisor: boo
         Some(id) => id,
         None => MachineIdentity::generate()?,
     };
-    let (image, _) = build_opencore_image(&zip_bytes, &identity, hide_hypervisor)?;
+    let kexts = match kext_dir {
+        Some(d) => crate::guest_kexts::read_set(d)?,
+        None => Vec::new(),
+    };
+    let (image, _) = build_opencore_image(&zip_bytes, &identity, hide_hypervisor, &kexts)?;
     let dir = output
         .parent()
         .context("OpenCore image path has no parent directory")?;
@@ -816,11 +867,13 @@ pub fn opencore_image_target(configured: &Path) -> PathBuf {
 /// Make sure a bootable OpenCore image exists. Nothing is built while `configured` exists
 /// (unless `rebuild`); otherwise the image is built from the pinned OpenCorePkg release,
 /// downloaded into `cache_dir` on first use. `hide_hypervisor`: `vm.hide_hypervisor`.
+/// `kext_dir`: reims-vgpu's guest kext set, loaded when given.
 pub async fn ensure_opencore_image(
     configured: &Path,
     cache_dir: &Path,
     rebuild: bool,
     hide_hypervisor: bool,
+    kext_dir: Option<PathBuf>,
 ) -> Result<OpenCoreImageStatus> {
     if !rebuild && configured.is_file() {
         return Ok(OpenCoreImageStatus {
@@ -837,7 +890,9 @@ pub async fn ensure_opencore_image(
     }
     let zip_path = ensure_release_zip(cache_dir).await?;
     let out = target.clone();
-    tokio::task::spawn_blocking(move || write_opencore_image(&zip_path, &out, hide_hypervisor))
+    tokio::task::spawn_blocking(move || {
+        write_opencore_image(&zip_path, &out, hide_hypervisor, kext_dir.as_deref())
+    })
         .await??;
     Ok(OpenCoreImageStatus {
         path: target,
@@ -1186,7 +1241,7 @@ mod tests {
     fn builds_image_from_release_zip() {
         let zip = fake_release_zip();
         let id = MachineIdentity::generate().unwrap();
-        let (mut img, config) = build_opencore_image(&zip, &id, true).unwrap();
+        let (mut img, config) = build_opencore_image(&zip, &id, true, &[]).unwrap();
         assert_eq!(img.len() as u64, OPENCORE_IMAGE_BYTES);
         let read = |img: &mut Vec<u8>, p: &str| efi_image::read_esp_file(img, p).unwrap();
         assert_eq!(read(&mut img, "EFI/BOOT/BOOTx64.efi"), b"bootx64");
@@ -1204,6 +1259,27 @@ mod tests {
             read(&mut img, OPENCORE_LICENSE_FILE),
             OPENCORE_LICENSE.as_bytes()
         );
+    }
+
+    #[test]
+    fn loads_reims_guest_kexts_into_the_image() {
+        let dir = crate::guest_kexts::tests::fake_set("oc");
+        let kexts = crate::guest_kexts::read_set(&dir).unwrap();
+        let id = MachineIdentity::generate().unwrap();
+        let (mut img, config) = build_opencore_image(&fake_release_zip(), &id, true, &kexts).unwrap();
+        assert_eq!(
+            efi_image::read_esp_file(&mut img, "EFI/OC/Kexts/Graft.kext/Contents/MacOS/Graft").unwrap(),
+            b"fake kext binary"
+        );
+        let v = Value::from_reader_xml(&config[..]).unwrap();
+        let add = get(&v, &["Kernel", "Add"]).as_array().unwrap();
+        assert_eq!(add.len(), 1);
+        let e = add[0].as_dictionary().unwrap();
+        assert_eq!(e.get("BundlePath").and_then(Value::as_string), Some("Graft.kext"));
+        assert_eq!(e.get("Enabled"), Some(&Value::Boolean(true)));
+        // The identity is the same as without kexts.
+        assert_eq!(MachineIdentity::from_config_plist(&config), Some(id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1227,7 +1303,7 @@ mod tests {
         let zip_path = dir.join(OPENCORE_RELEASE_FILE);
         std::fs::write(&zip_path, fake_release_zip()).unwrap();
         let out = dir.join("OpenCore.img");
-        let err = write_opencore_image(&zip_path, &out, true)
+        let err = write_opencore_image(&zip_path, &out, true, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("does not match"), "{err}");
@@ -1235,7 +1311,7 @@ mod tests {
 
         // An image built earlier keeps its SMBIOS identity across a rebuild.
         let id = MachineIdentity::generate().unwrap();
-        let (img, _) = build_opencore_image(&fake_release_zip(), &id, true).unwrap();
+        let (img, _) = build_opencore_image(&fake_release_zip(), &id, true, &[]).unwrap();
         std::fs::write(&out, img).unwrap();
         assert_eq!(MachineIdentity::from_image(&out), Some(id));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1264,7 +1340,7 @@ mod tests {
         let out_dir = PathBuf::from(std::env::var("WSM_OC_OUT").unwrap());
         std::fs::create_dir_all(&out_dir).unwrap();
         let out = out_dir.join("OpenCore.img");
-        write_opencore_image(&zip, &out, true).unwrap();
+        write_opencore_image(&zip, &out, true, None).unwrap();
         let mut img = std::fs::read(&out).unwrap();
         let config = efi_image::read_esp_file(&mut img, CONFIG_PATH).unwrap();
         std::fs::write(out_dir.join("config.plist"), config).unwrap();

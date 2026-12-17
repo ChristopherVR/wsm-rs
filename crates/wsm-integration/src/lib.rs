@@ -16,6 +16,7 @@ pub mod apple_recovery;
 pub mod audio;
 pub mod clipboard;
 pub mod efi_image;
+pub mod guest_kexts;
 pub mod guest_settings;
 pub mod linux_launchers;
 pub mod mac_serial;

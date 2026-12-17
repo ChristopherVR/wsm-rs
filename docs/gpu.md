@@ -16,16 +16,35 @@ Orchard involves the GPU in two different places, and it helps to keep them apar
 
 ## With reims-vgpu
 
-`reims-vgpu` is not part of Orchard and is installed separately (see [Third-party notices](legal.md)). Orchard looks for it in its data directory:
+`reims-vgpu` is not part of Orchard and is installed separately (see [Third-party notices](legal.md)). It runs macOS's Metal on any host GPU with a Vulkan 1.3 driver (NVIDIA, AMD or Intel), on Windows through the Windows Hypervisor Platform (WHPX) and on Linux through KVM, for macOS 26.4 and later. Its macOS drivers also give VideoToolbox a hardware H.264 and HEVC decoder and encoder on the host GPU (NVENC and NVDEC on NVIDIA, VA-API elsewhere), which apps that stream or record the screen need.
 
-| Host | Location |
-|---|---|
-| Windows | `%LOCALAPPDATA%\wsm-rs\wsm\data\runtime\reims-vgpu\` |
-| Linux | `~/.local/share/wsm/runtime/reims-vgpu/` |
+### Install
 
-The folder holds `firmware/ReimsGraphics.rom` and the `reims-vgpu` build of QEMU in `qemu/bin/`. When the ROM is there, a newly generated configuration sets `reims_rom` in the `[vm]` section of `wsm.toml` to it, and Orchard prefers that QEMU build. You can also set `reims_rom` yourself to a ROM file elsewhere. `wsm doctor` reports `reims-vgpu: installed (<path>)` when the ROM is in the data directory.
+1. Install reims-vgpu with its own installer ([reims-vgpu.com/docs](https://reims-vgpu.com/docs/)). It clones its source into `reims-vgpu` in your home folder and builds its QEMU into `~/.local/share/reims-ctl/qemu/` (on Windows, in your user folder's `.local\share`). On Windows it also turns on the Windows Hypervisor Platform, which needs a restart.
+2. Stop macOS (`wsm shutdown`), then run:
 
-When `[vm] reims_rom` points to an existing file and the graphics choice below is `reims-vgpu`, Orchard starts QEMU with the `reims-graphics-pci` device at the resolution set by `wsm resources --resolution`, and macOS gets Metal acceleration on your host's Vulkan GPU with a 60 Hz display. The README lists GPU-accelerated Safari, Zed and VS Code in this mode. On Windows, Orchard prefers running macOS on WHPX when `reims-vgpu`, a Vulkan loader and WHPX are all present.
+   ```sh
+   wsm gpu install
+   ```
+
+   It copies what Orchard needs from that install into Orchard's data directory, so updating reims-vgpu never changes a VM that is running:
+
+   | Host | Location |
+   |---|---|
+   | Windows | `%LOCALAPPDATA%\wsm-rs\wsm\data\runtime\reims-vgpu\` |
+   | Linux | `~/.local/share/wsm/runtime/reims-vgpu/` |
+
+   - `qemu/`: reims-vgpu's QEMU, checked for the `reims-graphics-pci` device.
+   - `firmware/ReimsGraphics.rom`: the device's option ROM.
+   - `guest/`: reims-vgpu's macOS kexts (Graft, ReimsGraphics and RgfxGate) and their `set.toml`, each kext checked against its SHA-256.
+
+   It then sets `qemu_binary` and `reims_rom` in the `[vm]` section of `wsm.toml`, and rebuilds the OpenCore boot image with the three kexts, keeping the Mac's identity (model, serial number, MLB, UUID and ROM), so macOS sees the same Mac. The previous image is kept beside it as `OpenCore.pre-reims.img`. RgfxGate installs the Metal driver inside macOS at the next boot; nothing needs installing in macOS by hand.
+3. On Windows, if the macOS disk is inside WSL (`\\wsl.localhost\...`), copy it to a Windows folder and point `disk_image` at the copy: reims-vgpu runs on Windows, and reading the disk through WSL is slow.
+4. Check with `wsm gpu info`, then `wsm start`.
+
+`--from <dir>` and `--qemu <dir>` name a reims-vgpu source folder and QEMU folder elsewhere. `wsm gpu install --remove` undoes the install: basic graphics, and the boot image without the kexts.
+
+When `[vm] reims_rom` points to an existing file and the graphics choice below is `reims-vgpu`, Orchard starts QEMU with the `reims-graphics-pci` device at the resolution set by `wsm resources --resolution`, and macOS gets Metal acceleration on your host's Vulkan GPU with a 60 Hz display. With more than one GPU, reims-vgpu uses the first discrete GPU. On Windows, Orchard runs macOS on WHPX when `reims-vgpu`, a Vulkan loader and WHPX are all present. `wsm doctor` reports `reims-vgpu: installed (<path>)` when the ROM is in the data directory.
 
 ## Which graphics macOS gets
 

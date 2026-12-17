@@ -904,6 +904,20 @@ impl WsmConfig {
         self.data_dir().join("gpu-fallback.json")
     }
 
+    /// Orchard's copy of reims-vgpu's runtime (`wsm gpu install`): its QEMU in `qemu/bin`, the
+    /// device's option ROM in `firmware`, and the guest's kexts in `guest`.
+    pub fn reims_runtime_dir(&self) -> PathBuf {
+        default_data_dir().join("runtime").join("reims-vgpu")
+    }
+
+    /// reims-vgpu's guest kext set, when `wsm gpu install` copied one and the VM runs
+    /// reims-vgpu's QEMU (`vm.reims_rom` set). OpenCore images built then load it.
+    pub fn reims_guest_kexts(&self) -> Option<PathBuf> {
+        self.vm.reims_rom.as_ref()?;
+        let dir = self.reims_runtime_dir().join("guest");
+        dir.join("set.toml").is_file().then_some(dir)
+    }
+
     /// This instance's data folder: `vm.data_dir`, else the shared [`default_data_dir`].
     pub fn data_dir(&self) -> PathBuf {
         self.vm.data_dir.clone().unwrap_or_else(default_data_dir)
