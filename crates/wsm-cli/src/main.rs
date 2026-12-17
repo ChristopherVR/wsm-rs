@@ -761,7 +761,12 @@ fn guest_wait_secs(macos27: bool, state: wsm_hypervisor::VmState, uptime: u64) -
 }
 
 async fn guest_status(config: &WsmConfig) -> Result<VmStatusReport> {
-    let request = send_with_startup_retries(config, &DaemonRequest::Status);
+    read_guest_status(send_with_startup_retries(config, &DaemonRequest::Status)).await
+}
+
+async fn read_guest_status(
+    request: impl Future<Output = Result<DaemonResponse>>,
+) -> Result<VmStatusReport> {
     match tokio::time::timeout(std::time::Duration::from_secs(10), request).await?? {
         DaemonResponse::Status(st) => Ok(st),
         DaemonResponse::Error { message } => anyhow::bail!("{message}"),
@@ -880,6 +885,20 @@ async fn prepare_app_launch(config: &WsmConfig, status: Option<VmStatusReport>) 
     };
     reply.wake_display_if_needed().await?;
     Ok(true)
+}
+
+/// After StartVm was acknowledged, observe that boot without trying to start it again.
+async fn wait_for_started_display(config: &WsmConfig) -> Result<()> {
+    let status = read_guest_status(send_daemon_request(
+        &config.daemon.control_addr,
+        &DaemonRequest::Status,
+    ))
+    .await?;
+    check_boot_state(status.state, status.last_exit.as_deref())?;
+    let Some(reply) = wait_for_guest_reply(config, Probe::Window, Some(status)).await? else {
+        anyhow::bail!("{}", tr!("Could not confirm a running macOS guest."));
+    };
+    reply.wake_display_if_needed().await
 }
 
 /// Commands that can start wsmd or the VM for this instance (and so need its ports).
@@ -1223,7 +1242,7 @@ async fn run(cli: Cli) -> Result<()> {
             let resp = send_or_autostart(&config, &DaemonRequest::StartVm { gui }).await?;
             print_response(resp);
             if gui {
-                let _ = ensure_guest_display_ready(&config).await;
+                wait_for_started_display(&config).await?;
                 let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
                 let _ = agent.exec_command(
                     "osascript",

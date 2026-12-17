@@ -29,6 +29,7 @@ class Guest:
     behind = False
 
     def __init__(self):
+        self.after_start = None
         self.calls = []
         self.sessions = []
 
@@ -40,10 +41,16 @@ class Guest:
             self.calls.append("resume")
             self.state = "Running"
             return {"Ok": {"message": "ok"}}
+        if b"StartVm" in request:
+            self.calls.append("start")
+            if self.after_start:
+                self.state = self.after_start
+                return {"Ok": {"message": "accepted"}}
         if b"Status" in request:
             self.calls.append("status")
             return {"Status": dict(vm_name="Fixture", state=self.state, backend="QemuKvm",
-                                   vcpus=4, memory_mb=8192, uptime_secs=10, pid=None)}
+                                   vcpus=4, memory_mb=8192, uptime_secs=10, pid=None,
+                                   last_exit="fixture boot ended" if self.state in ("Stopped", "Error") else None)}
         return {"Ok": {"message": "ok"}}  # Heartbeat
 
     def agent(self, request):
@@ -51,6 +58,8 @@ class Guest:
         cmd = message["cmd"]
         self.calls.append("window_ping" if cmd == "ping" and message.get("check_display") else cmd)
         if cmd == "ping":
+            if self.after_start and self.state == self.after_start:
+                return dict(ok=False)
             if self.mode == "legacy":
                 return dict(ok=True)
             version = "26.3" if self.mode == "old" else "27.2"
@@ -245,6 +254,25 @@ def check_viewer(cli, guest):
             raise
 
 
+def check_acknowledged_start_failure(cli, guest, config):
+    previous = config.read_text(encoding="utf-8")
+    # Even the regressed binary must not open a real display or connect to a live port.
+    config.write_text(re.sub(r'^vnc_addr = .*', 'vnc_addr = "invalid-address"',
+                             previous, flags=re.M), encoding="utf-8")
+    try:
+        for end_state in ("Stopped", "Error"):
+            guest.state, guest.after_start = "Running", end_state
+            guest.calls.clear()
+            result = subprocess.run([*cli, "start", "--gui"], capture_output=True,
+                                    encoding="utf-8", timeout=25)
+            assert guest.calls.count("start") == 1, guest.calls
+            assert result.returncode != 0 and "fixture boot ended" in result.stderr, result
+            assert "exec" not in guest.calls and "Opening borderless" not in result.stdout, result
+    finally:
+        guest.state, guest.after_start = "Running", None
+        config.write_text(previous, encoding="utf-8")
+
+
 def check_startup(cli, guest):
     for lang in ("en", "de", "fr", "hr", "pl", "es", "pt-BR", "it", "zh-CN", "ja", "ko", "ru"):
         catalog = LOCALES / (lang.split("-")[0] + ".json")
@@ -411,6 +439,7 @@ def run(binary, root):
     text = text.replace("[vm]\n", f"[vm]\ndata_dir = {json.dumps(str(root / 'data'))}\n", 1)
     isolated = text.replace("clipboard_sync = true", "clipboard_sync = false")
     config.write_text(isolated, encoding="utf-8")
+    check_acknowledged_start_failure(cli, guest, config)
     check_startup(cli, guest)
     check_login(cli, guest)
     check_browser(cli, guest, root, config, text)
