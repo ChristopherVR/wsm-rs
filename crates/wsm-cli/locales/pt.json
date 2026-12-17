@@ -1043,5 +1043,6 @@
   "Give macOS a Metal GPU on the host's graphics card (any Vulkan 1.3 GPU) with reims-vgpu: copy its QEMU, ROM and macOS drivers from its install and rebuild the boot image": "Dar ao macOS uma GPU Metal na placa gráfica do anfitrião (qualquer GPU Vulkan 1.3) com o reims-vgpu: copiar o QEMU, a ROM e os controladores do macOS da instalação dele e reconstruir a imagem de arranque",
   "reims-vgpu's source folder (default: reims-vgpu in your home folder)": "Pasta de origem do reims-vgpu (predefinição: reims-vgpu na sua pasta pessoal)",
   "reims-vgpu's installed QEMU folder, the one holding bin (default: reims-ctl/qemu/current in your data folder)": "Pasta do QEMU instalado do reims-vgpu, a que contém bin (predefinição: reims-ctl/qemu/current na sua pasta de dados)",
-  "Undo the install: basic graphics and the boot image without reims-vgpu's drivers": "Anular a instalação: gráficos básicos e a imagem de arranque sem os controladores do reims-vgpu"
+  "Undo the install: basic graphics and the boot image without reims-vgpu's drivers": "Anular a instalação: gráficos básicos e a imagem de arranque sem os controladores do reims-vgpu",
+  "Check real-time H.264 encoder availability in an already-running macOS guest": "Verificar se a codificação H.264 em tempo real está disponível no sistema convidado macOS já em execução"
 }

@@ -1,6 +1,8 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import CryptoKit
 import Darwin
 import Foundation
@@ -2124,8 +2126,45 @@ func handleSetupHost(_ json: [String: Any]) throws -> [String: Any] {
 
 // MARK: - Request dispatch
 
+/// Result shared by the VideoToolbox output handler and its waiting request thread.
+final class VideoProbeResult: @unchecked Sendable {
+    private let completed = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var result: [String: Any]?
+
+    func finish(_ reply: [String: Any]) {
+        lock.lock()
+        result = reply
+        lock.unlock()
+        completed.signal()
+    }
+
+    func wait(seconds: DispatchTimeInterval) -> [String: Any]? {
+        guard completed.wait(timeout: .now() + seconds) == .success else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return result
+    }
+}
+
+let videoProbeSlot = DispatchSemaphore(value: 1)
+
 /// Probe public VideoToolbox without capturing the display, starting apps or changing settings.
-func probeVideoEncoder() -> [String: Any] {
+func probeVideoEncoder(verifyFrame: Bool) -> [String: Any] {
+    guard videoProbeSlot.wait(timeout: .now()) == .success else {
+        return ["ok": true, "stage": "busy"]
+    }
+    let result = VideoProbeResult()
+    DispatchQueue.global(qos: .userInitiated).async {
+        defer { videoProbeSlot.signal() }
+        result.finish(runVideoEncoderProbe(verifyFrame: verifyFrame))
+    }
+    return result.wait(seconds: .seconds(4)) ?? ["ok": true, "stage": "timeout"]
+}
+
+func runVideoEncoderProbe(verifyFrame: Bool) -> [String: Any] {
+    let width: Int32 = 1024
+    let height: Int32 = 576
     let specification: [String: Bool] = [
         kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true,
         kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true
@@ -2133,13 +2172,13 @@ func probeVideoEncoder() -> [String: Any] {
     var session: VTCompressionSession?
     let create = VTCompressionSessionCreate(
         allocator: nil,
-        width: 1280,
-        height: 720,
+        width: width,
+        height: height,
         codecType: kCMVideoCodecType_H264,
         encoderSpecification: specification as CFDictionary,
         imageBufferAttributes: nil,
         compressedDataAllocator: nil,
-        outputCallback: { _, _, _, _, _ in },
+        outputCallback: nil,
         refcon: nil,
         compressionSessionOut: &session
     )
@@ -2150,8 +2189,68 @@ func probeVideoEncoder() -> [String: Any] {
         return ["ok": false, "error": "VideoToolbox did not return a compression session"]
     }
     defer { VTCompressionSessionInvalidate(session) }
+    if verifyFrame {
+        for (key, value) in [
+            (kVTCompressionPropertyKey_RealTime, NSNumber(value: true)),
+            (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: 30)),
+            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: 3_000_000))
+        ] {
+            let status = VTSessionSetProperty(session, key: key, value: value)
+            guard status == noErr else {
+                return ["ok": true, "stage": "configure", "status": Int(status)]
+            }
+        }
+    }
+
     let prepare = VTCompressionSessionPrepareToEncodeFrames(session)
-    return ["ok": true, "stage": "prepare", "status": Int(prepare)]
+    guard prepare == noErr && verifyFrame else {
+        return ["ok": true, "stage": "prepare", "status": Int(prepare)]
+    }
+
+    let attributes: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Int]]
+    var pixel: CVPixelBuffer?
+    let createPixel = CVPixelBufferCreate(
+        kCFAllocatorDefault, Int(width), Int(height), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        attributes as CFDictionary, &pixel
+    )
+    guard createPixel == kCVReturnSuccess, let pixel else {
+        return ["ok": true, "stage": "buffer", "status": Int(createPixel == kCVReturnSuccess ? kCVReturnError : createPixel)]
+    }
+    let lockStatus = CVPixelBufferLockBaseAddress(pixel, [])
+    guard lockStatus == kCVReturnSuccess else {
+        return ["ok": true, "stage": "buffer", "status": Int(lockStatus)]
+    }
+    // Neutral black in video-range NV12. Fill padding too so all source bytes are deterministic.
+    for (plane, value) in [Int32(16), 128].enumerated() {
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixel, plane) else {
+            CVPixelBufferUnlockBaseAddress(pixel, [])
+            return ["ok": true, "stage": "buffer", "status": Int(kCVReturnError)]
+        }
+        memset(base, value, CVPixelBufferGetBytesPerRowOfPlane(pixel, plane)
+            * CVPixelBufferGetHeightOfPlane(pixel, plane))
+    }
+    CVPixelBufferUnlockBaseAddress(pixel, [])
+
+    let callback = VideoProbeResult()
+    let submit = VTCompressionSessionEncodeFrame(
+        session, imageBuffer: pixel, presentationTimeStamp: .zero, duration: CMTime(value: 1, timescale: 30),
+        frameProperties: nil, infoFlagsOut: nil
+    ) { status, flags, sample in
+        if status != noErr {
+            callback.finish(["ok": true, "stage": "callback", "status": Int(status)])
+        } else if !flags.contains(.frameDropped), let sample, CMSampleBufferDataIsReady(sample),
+                  let format = CMSampleBufferGetFormatDescription(sample),
+                  CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_H264,
+                  let data = CMSampleBufferGetDataBuffer(sample), CMBlockBufferGetDataLength(data) > 0 {
+            callback.finish(["ok": true, "stage": "frame", "status": 0, "bytes": CMBlockBufferGetDataLength(data)])
+        } else {
+            callback.finish(["ok": true, "stage": "invalid_frame"])
+        }
+    }
+    guard submit == noErr else {
+        return ["ok": true, "stage": "submit", "status": Int(submit)]
+    }
+    return callback.wait(seconds: .seconds(2)) ?? ["ok": true, "stage": "timeout"]
 }
 
 func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
@@ -2172,7 +2271,7 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
             resp["display_awake"] = display != 0 && CGDisplayIsActive(display) != 0
         }
     case "probe_video_encoder":
-        resp = probeVideoEncoder()
+        resp = probeVideoEncoder(verifyFrame: json["verify_frame"] as? Bool == true)
     case "version":
         resp["version"] = agentVersion
         resp["protocol"] = agentProtocol

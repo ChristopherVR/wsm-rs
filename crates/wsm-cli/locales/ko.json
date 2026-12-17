@@ -1043,5 +1043,6 @@
   "Give macOS a Metal GPU on the host's graphics card (any Vulkan 1.3 GPU) with reims-vgpu: copy its QEMU, ROM and macOS drivers from its install and rebuild the boot image": "reims-vgpu로 macOS에 호스트 그래픽 카드의 Metal GPU(Vulkan 1.3 GPU면 모두 가능)를 제공합니다. 설치본에서 QEMU, ROM, macOS 드라이버를 복사하고 부팅 이미지를 다시 만듭니다",
   "reims-vgpu's source folder (default: reims-vgpu in your home folder)": "reims-vgpu 소스 폴더(기본값: 홈 폴더의 reims-vgpu)",
   "reims-vgpu's installed QEMU folder, the one holding bin (default: reims-ctl/qemu/current in your data folder)": "reims-vgpu의 설치된 QEMU 폴더, bin이 있는 폴더(기본값: 데이터 폴더의 reims-ctl/qemu/current)",
-  "Undo the install: basic graphics and the boot image without reims-vgpu's drivers": "설치 취소: 기본 그래픽과 reims-vgpu 드라이버가 없는 부팅 이미지"
+  "Undo the install: basic graphics and the boot image without reims-vgpu's drivers": "설치 취소: 기본 그래픽과 reims-vgpu 드라이버가 없는 부팅 이미지",
+  "Check real-time H.264 encoder availability in an already-running macOS guest": "이미 실행 중인 macOS 게스트에서 실시간 H.264 인코딩을 사용할 수 있는지 확인"
 }

@@ -48,15 +48,17 @@ When `[vm] reims_rom` points to an existing file and the graphics choice below i
 
 ### Low-latency video encoding
 
-With a running macOS guest and an updated orchard-agent, run **wsm gpu encoder** to check whether VideoToolbox can prepare a 720p low-latency hardware H.264 session. This does not start the guest, capture its screen or call Skydive. A passing result means the encoder session could be prepared; it does not prove that encoding frames or opening a Skydive session works.
+With a running macOS guest, run **wsm gpu encoder**. The updated orchard-agent asks VideoToolbox to encode one generated black frame as low-latency hardware H.264. It checks for a nonempty H.264 sample and times out if none arrives. The command does not start the guest, capture its screen or call Skydive. Older probes may confirm just session preparation; the command says when frames were not verified.
 
-With reims-vgpu, ordinary hardware H.264 and HEVC encoding works: screen recording, video export and VideoToolbox sessions that do not ask for low latency. Sessions that set `kVTVideoEncoderSpecification_EnableLowLatencyRateControl` fail with `kVTCouldNotFindVideoEncoderErr` (-12908) and `-12903`, and the log shows `AVFQTXENC_CreateInstance fails with error -12915, unsupported usage 1`. ChatGPT Skydive asks for such a session, so it ends with **Connection lost** and does not work in Orchard. Video calls and screen streaming apps that require low latency are affected the same way.
+[reims-vgpu #285](https://github.com/steelbrain/reims-vgpu/pull/285) added a narrow upstream path for x86-64 macOS Tahoe with compatible NVIDIA NVENC hardware. The contributor measured encoded frames on macOS 26.7.3 (25G342) with a Windows NVIDIA driver. This change is on upstream master, not in the 2026-12-14 upstream release. Its result is not evidence that another macOS build or a Skydive session works. Use the probe to distinguish these cases without changing system settings.
 
-The cause is in macOS, not in Orchard or Skydive. Measured on macOS 26.7.4 with reims-vgpu on an NVIDIA RTX 5080 (2026-12-17):
+With reims-vgpu, ordinary hardware H.264 and HEVC encoding works: screen recording, video export and VideoToolbox sessions that do not ask for low latency. Sessions that set `kVTVideoEncoderSpecification_EnableLowLatencyRateControl` fail with `kVTCouldNotFindVideoEncoderErr` (-12908) and `-12903`, and the log shows `AVFQTXENC_CreateInstance fails with error -12915, unsupported usage 1`. ChatGPT Skydive asks for such a session, so on the setup measured below it ended with **Connection lost**. Video calls and screen streaming apps that require low latency are affected the same way.
+
+The earlier failure was observed on macOS 26.7.4 with reims-vgpu on an NVIDIA RTX 5080 (2026-12-17), without a verified working upstream interactive path:
 
 - macOS's real-time H.264 encoder (AppleGVA's `Flow_Encoder0` and `Branch_Encoder0`) exists only for Intel Quick Sync, in its `VDENC` and `VME`/`PAK` variants. Before it starts, it checks that the video driver lists an Intel encode unit (encode function sub-ID `0x400`, or `0x40` with `0x80`) and an Intel processing unit (sub-ID `0x800`). If they are missing, it refuses the session without asking the driver.
 - reims-vgpu presents the host GPU as an AMD Radeon in an iMac20,1. macOS drives normal encoding there through its AMD path (`Branch_Encoder1_AMD2`), which reims-vgpu implements. A real iMac20,1 also has Intel UHD 630 graphics, and that is what encodes in real time. Apple silicon Macs use Apple's media engine instead.
-- When the two Intel units are added to the driver's capability list, macOS accepts the real-time flow and starts creating driver contexts. Making it work would mean reims-vgpu's guest driver translating the Intel encoder's per-frame records into host encoder calls, as it already does for the AMD path. That work belongs in reims-vgpu.
+- When the two Intel units are added to the driver's capability list, macOS accepts the real-time flow and starts creating driver contexts. The upstream interactive NVENC path translates supported per-frame requests into host encoder calls. Orchard alone cannot add that capability to an older QEMU and guest driver pair.
 
 Two other routes were ruled out:
 

@@ -1927,7 +1927,7 @@ async fn probe_guest_encoder(config: &WsmConfig) -> Result<()> {
     use anyhow::Context as _;
     let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
     let reply = tokio::task::spawn_blocking(move || {
-        agent.request(serde_json::json!({"cmd": "probe_video_encoder"}))
+        agent.request(serde_json::json!({"cmd": "probe_video_encoder", "verify_frame": true}))
     })
     .await?
     .context("Could not query the running orchard-agent for video encoder support")?;
@@ -1944,9 +1944,19 @@ async fn probe_guest_encoder(config: &WsmConfig) -> Result<()> {
             println!("Low-latency hardware H.264 session prepared; frames not verified.");
             Ok(())
         }
+        (Some("frame"), Some(0)) if reply["bytes"].as_u64().is_some_and(|bytes| bytes > 0) => {
+            println!("Low-latency hardware H.264 encoded one synthetic frame in the macOS guest. Skydive not tested.");
+            Ok(())
+        }
         (Some(stage @ ("create" | "prepare")), Some(status)) if status != 0 => {
             anyhow::bail!("Low-latency hardware H.264 is unavailable in the macOS guest ({stage}: OSStatus {status}).");
         }
+        (Some(stage @ ("configure" | "buffer" | "submit" | "callback")), Some(status)) if status != 0 => {
+            anyhow::bail!("Low-latency hardware H.264 frame check failed ({stage}: OSStatus {status}).");
+        }
+        (Some("timeout"), None) => anyhow::bail!("Timed out checking a low-latency H.264 frame in the macOS guest."),
+        (Some("invalid_frame"), None) => anyhow::bail!("The encoder did not return a valid nonempty H.264 sample."),
+        (Some("busy"), None) => anyhow::bail!("A video encoder check is already running in the macOS guest."),
         _ => anyhow::bail!("Invalid video encoder probe reply from orchard-agent."),
     }
 }

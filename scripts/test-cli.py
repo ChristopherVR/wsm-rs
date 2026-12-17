@@ -59,6 +59,17 @@ class Guest:
         cmd = message["cmd"]
         self.calls.append("window_ping" if cmd == "ping" and message.get("check_display") else cmd)
         if cmd == "probe_video_encoder":
+            assert message["verify_frame"] is True
+            if self.mode == "frame":
+                return dict(ok=True, stage="frame", status=0, bytes=128)
+            if self.mode == "frame-empty":
+                return dict(ok=True, stage="frame", status=0, bytes=0)
+            if self.mode == "frame-invalid":
+                return dict(ok=True, stage="invalid_frame")
+            if self.mode == "frame-callback":
+                return dict(ok=True, stage="callback", status=-12903)
+            if self.mode == "frame-timeout":
+                return dict(ok=True, stage="timeout")
             if self.mode == "encoder-ready":
                 return dict(ok=True, stage="prepare", status=0)
             if self.mode == "encoder-missing":
@@ -271,6 +282,11 @@ def check_video_encoder(cli, guest, config):
 
     try:
         for mode, expected, message in (
+            ("frame", 0, "encoded one synthetic frame"),
+            ("frame-empty", 1, "Invalid video encoder probe reply"),
+            ("frame-invalid", 1, "did not return a valid nonempty H.264 sample"),
+            ("frame-callback", 1, "callback: OSStatus -12903"),
+            ("frame-timeout", 1, "Timed out"),
             ("encoder-ready", 0, "session prepared; frames not verified"),
             ("encoder-missing", 1, "create: OSStatus -12908"),
             ("encoder-failed", 1, "prepare: OSStatus -12903"),
