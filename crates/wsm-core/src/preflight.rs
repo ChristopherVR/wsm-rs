@@ -221,17 +221,25 @@ fn existing_ancestor(path: &Path) -> PathBuf {
             return std::fs::canonicalize(&p).unwrap_or(p);
         }
         if !p.pop() {
-            return PathBuf::from(".");
+            return std::fs::canonicalize(".").unwrap_or_else(|_| PathBuf::from("."));
         }
     }
 }
 
-/// Normalize a path for mount-point prefix matching (no `\\?\` prefix, `/` separators,
-/// case-insensitive on Windows).
-fn norm(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    let s = s.strip_prefix("//?/").unwrap_or(&s).to_string();
-    if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+/// Keep native path components so a mount like /mnt/data never matches /mnt/database.
+#[cfg(not(windows))]
+fn norm(p: &Path) -> PathBuf {
+    p.to_path_buf()
+}
+
+/// Canonical Windows paths have a verbatim prefix that volume mount points may lack.
+#[cfg(windows)]
+fn norm(p: &Path) -> PathBuf {
+    let path = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    if let Some(share) = path.strip_prefix(r"\\?\unc\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(&path))
 }
 
 /// The mounted volume holding `path`: `(mount point, available bytes)`.
@@ -243,9 +251,9 @@ pub fn volume_for(path: &Path) -> Option<(String, u64)> {
         .iter()
         .filter(|d| {
             let m = norm(d.mount_point());
-            target.starts_with(&m)
+            !m.as_os_str().is_empty() && target.starts_with(&m)
         })
-        .max_by_key(|d| norm(d.mount_point()).len())
+        .max_by_key(|d| d.mount_point().components().count())
         .map(|d| (d.mount_point().display().to_string(), d.available_space()))
 }
 
@@ -402,6 +410,46 @@ mod tests {
         assert_eq!(off.status, Fail);
         assert!(off.fix.as_deref().unwrap().contains("hypervisorlaunchtype"));
         assert!(has_failures(&[off]));
+    }
+
+    #[test]
+    fn mount_matches_only_whole_components() {
+        let target = norm(Path::new("/mnt/database/image"));
+        assert!(target.starts_with(norm(Path::new("/"))));
+        assert!(target.starts_with(norm(Path::new("/mnt/database"))));
+        assert!(target.starts_with(norm(Path::new("/mnt/database/image"))));
+        assert!(!target.starts_with(norm(Path::new("/mnt/data"))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_drive_paths_match_mixed_case_mounts() {
+        let target = norm(Path::new(r"\\?\C:\Volumes\Store\image"));
+        assert!(target.starts_with(norm(Path::new(r"c:\"))));
+        assert!(target.starts_with(norm(Path::new("c:/volumes/STORE/"))));
+        assert!(!target.starts_with(norm(Path::new("C:/Volumes/St"))));
+        assert!(!target.starts_with(norm(Path::new("D:/"))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_network_path_matches_only_its_own_share() {
+        let target = norm(Path::new(r"\\?\UNC\Host\Share\image"));
+        assert!(target.starts_with(norm(Path::new(r"\\host\share"))));
+        assert!(!target.starts_with(norm(Path::new(r"\\host\sha"))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backslash_is_not_a_unix_path_separator() {
+        let target = norm(Path::new(r"/mnt/data\backup/image"));
+        assert!(!target.starts_with(norm(Path::new("/mnt/data"))));
+    }
+
+    #[test]
+    fn missing_relative_image_uses_the_current_volume() {
+        let image = Path::new("wsm-preflight-nonexistent-relative-image.qcow2");
+        assert_eq!(existing_ancestor(image), std::fs::canonicalize(".").unwrap());
     }
 
     #[test]

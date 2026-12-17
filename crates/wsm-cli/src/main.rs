@@ -701,6 +701,25 @@ impl Drop for HeartbeatGuard {
 }
 
 async fn send_or_autostart(config: &WsmConfig, req: &DaemonRequest) -> Result<DaemonResponse> {
+    if matches!(req, DaemonRequest::StartVm { .. } | DaemonRequest::ResumeVm) {
+        // Retry the readiness probe, not the state change: a lost reply may mean it ran.
+        guest_status(config).await?;
+        return await_vm_transition(send_daemon_request(&config.daemon.control_addr, req)).await;
+    }
+    send_with_startup_retries(config, req).await
+}
+
+async fn await_vm_transition(
+    reply: impl Future<Output = Result<DaemonResponse>>,
+) -> Result<DaemonResponse> {
+    match tokio::time::timeout(std::time::Duration::from_secs(60), reply).await?? {
+        ok @ DaemonResponse::Ok { .. } => Ok(ok),
+        DaemonResponse::Error { message } => anyhow::bail!("{}", tr!("Could not start macOS: {}", message)),
+        _ => anyhow::bail!("{}", tr!("Unexpected response to VM start request")),
+    }
+}
+
+async fn send_with_startup_retries(config: &WsmConfig, req: &DaemonRequest) -> Result<DaemonResponse> {
     if let Ok(resp) = send_daemon_request(&config.daemon.control_addr, req).await {
         return Ok(resp);
     }
@@ -742,7 +761,7 @@ fn guest_wait_secs(macos27: bool, state: wsm_hypervisor::VmState, uptime: u64) -
 }
 
 async fn guest_status(config: &WsmConfig) -> Result<VmStatusReport> {
-    let request = send_or_autostart(config, &DaemonRequest::Status);
+    let request = send_with_startup_retries(config, &DaemonRequest::Status);
     match tokio::time::timeout(std::time::Duration::from_secs(10), request).await?? {
         DaemonResponse::Status(st) => Ok(st),
         DaemonResponse::Error { message } => anyhow::bail!("{message}"),
@@ -797,11 +816,7 @@ async fn wait_for_guest_reply(
     };
     if let Some(req) = request {
         // Only status probes may autostart wsmd. Never retry a start on a lost reply.
-        match timeout(Duration::from_secs(60), send_daemon_request(addr, &req)).await?? {
-            DaemonResponse::Ok { .. } => {}
-            DaemonResponse::Error { message } => anyhow::bail!("{}", tr!("Could not start macOS: {}", message)),
-            _ => anyhow::bail!("{}", tr!("Unexpected response to VM start request")),
-        }
+        await_vm_transition(send_daemon_request(addr, &req)).await?;
     }
     if st.backend == VmBackendKind::InProcessSimulator {
         return Ok(None);
@@ -3386,6 +3401,24 @@ mod tests {
         assert!(is_closed_output_panic("failed printing to stdout: The pipe is being closed. (os error 232)"));
         assert!(!is_closed_output_panic("failed printing to stdout: Access is denied. (os error 5)"));
         assert!(!is_closed_output_panic("index out of bounds (os error 32)"));
+    }
+
+    #[tokio::test]
+    async fn vm_transition_only_accepts_explicit_success() {
+        use super::{DaemonResponse, await_vm_transition};
+        let accepted = DaemonResponse::Ok { message: "started".into() };
+        let reply = await_vm_transition(async { Ok(accepted) }).await.unwrap();
+        assert!(matches!(reply, DaemonResponse::Ok { message } if message == "started"));
+        let rejected = DaemonResponse::Error { message: "disk unavailable".into() };
+        let error = await_vm_transition(async { Ok(rejected) }).await.unwrap_err();
+        assert!(error.to_string().contains("disk unavailable"));
+        assert!(await_vm_transition(async { Ok(DaemonResponse::Apps(vec![])) }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn vm_transition_propagates_a_lost_reply() {
+        let error = super::await_vm_transition(async { anyhow::bail!("lost reply") }).await.unwrap_err();
+        assert!(error.to_string().contains("lost reply"));
     }
 
     #[test]
