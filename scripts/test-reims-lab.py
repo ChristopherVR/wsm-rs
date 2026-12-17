@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,17 @@ COMMIT = "1234567" + "8" * 33
 ROOT = f"reims-vgpu-{VERSION}-windows-x86_64"
 QEMU = "qemu/bin/qemu-system-x86_64.exe"
 ROM = "firmware/prebuilt/ReimsGraphics.rom"
+
+
+def qcow2_header():
+    # An inert synthetic header/first cluster, not a bootable or fully valid disk.
+    header = bytearray(512)
+    header[:4] = b"QFI\xfb"
+    struct.pack_into(">I", header, 4, 3)
+    struct.pack_into(">I", header, 20, 9)
+    struct.pack_into(">I", header, 100, 104)
+    struct.pack_into(">II", header, 104, 0x6803F857, 48)
+    return header
 
 
 class ReadOnlyLabCheck(unittest.TestCase):
@@ -60,9 +72,9 @@ class ReadOnlyLabCheck(unittest.TestCase):
     def write_config(self, config, state, base, **override):
         images = dict(opencore_image=state / "OpenCore.img", ovmf_vars=state / "vars.fd",
                       disk_image=state / "disk.qcow2")
-        for path in images.values():
+        for key, path in images.items():
             if not path.exists():
-                path.write_bytes(b"inert")
+                path.write_bytes(qcow2_header() if key == "disk_image" else b"inert")
         values = dict(data_dir=state, qemu_binary=self.stage / QEMU, reims_rom=self.stage / ROM, **images)
         if config == self.active:
             values.update(qemu_binary=self.shared / "another-qemu", reims_rom=self.shared / "another-rom")
@@ -145,6 +157,33 @@ class ReadOnlyLabCheck(unittest.TestCase):
         wrong.write_bytes(b"inert")
         self.write_config(self.config, self.state, 47100, opencore_image=wrong)
         self.check(1, "must not fall back to a shared boot image")
+
+    def test_disk_and_work_disk_must_pass_the_standalone_header_subset(self):
+        disk = self.state / "disk.qcow2"
+        for offset, fmt, value, message in (
+            (4, ">I", 2, "QCOW2 v3 header"),
+            (8, ">Q", 400, "backing files"),
+            (16, ">I", 1, "backing files"),
+            (20, ">I", 31, "cluster size"),
+            (72, ">Q", 4, "external data files"),
+            (88, ">Q", 2, "external data files"),
+            (104, ">I", 0x44415441, "external filenames"),
+            (108, ">I", 480, "Truncated QCOW2 extension"),
+        ):
+            with self.subTest(offset=offset, value=value):
+                data = qcow2_header()
+                struct.pack_into(fmt, data, offset, value)
+                disk.write_bytes(data)
+                self.check(1, message)
+        disk.write_bytes(qcow2_header()[:104])
+        self.check(1, "truncated QCOW2 header")
+        disk.write_bytes(qcow2_header())
+        work = self.state / "work.raw"
+        work.write_bytes(b"not a qcow2 header")
+        self.write_config(self.config, self.state, 47100, work_disk=work)
+        self.check(1, "QCOW2 v3 header")
+        work.write_bytes(qcow2_header())
+        self.check()
 
     def test_no_symlinked_staged_asset(self):
         asset = self.stage / QEMU

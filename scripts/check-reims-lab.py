@@ -6,6 +6,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import struct
 import tomllib
 import zipfile
 
@@ -175,6 +176,49 @@ def ports(config):
     return result
 
 
+def check_standalone_qcow2(path):
+    """Check a strict v3 header subset for external filenames, not image integrity."""
+    # QEMU's main and work disks are explicitly opened as qcow2 regardless of suffix.
+    # https://www.qemu.org/docs/master/interop/qcow2.html
+    base_size = 104
+    with path.open("rb") as stream:
+        header = stream.read(base_size)
+        require(len(header) == base_size and header[:4] == b"QFI\xfb"
+                and struct.unpack_from(">I", header, 4)[0] == 3,
+                f"Lab disk must have a complete QCOW2 v3 header: {path}")
+        backing_offset, backing_size, cluster_bits = struct.unpack_from(">QII", header, 8)
+        require(backing_offset == backing_size == 0, f"QCOW2 backing files are not allowed: {path}")
+        require(9 <= cluster_bits <= 21, f"Unsupported QCOW2 cluster size: {path}")
+        cluster_size = 1 << cluster_bits
+        incompatible, compatible, autoclear = struct.unpack_from(">QQQ", header, 72)
+        require(incompatible == compatible == autoclear == 0,
+                f"Unsupported QCOW2 flags (including external data files): {path}")
+        header_size = struct.unpack_from(">I", header, 100)[0]
+        require(header_size in (104, 112) and header_size + 8 <= cluster_size
+                and os.fstat(stream.fileno()).st_size >= cluster_size,
+                f"Unsupported or truncated QCOW2 header: {path}")
+        rest = stream.read(cluster_size - base_size)
+        require(len(rest) == cluster_size - base_size and not any(rest[:header_size - base_size]),
+                f"Unsupported QCOW2 extended header fields: {path}")
+
+    at = header_size - base_size
+    seen_feature_table = False
+    while at + 8 <= len(rest):
+        magic, length = struct.unpack_from(">II", rest, at)
+        at += 8
+        if magic == 0:
+            require(length == 0, f"Invalid QCOW2 extension terminator: {path}")
+            return
+        # The feature name table is descriptive (48 bytes per entry). No other extensions
+        # are needed for this subset, including the external data/backing filenames.
+        require(magic == 0x6803F857 and not seen_feature_table and length > 0 and length % 48 == 0,
+                f"Unsupported QCOW2 extension (including external filenames): {path}")
+        seen_feature_table = True
+        at += (length + 7) & ~7
+        require(at <= len(rest), f"Truncated QCOW2 extension: {path}")
+    raise ValueError(f"QCOW2 header extensions have no terminator: {path}")
+
+
 def verify_layout(lab_root, stage, lab_config, active_paths, shared):
     require(lab_root in stage.parents and lab_root in lab_config.parents and not overlaps(stage, lab_config),
             "Staged bundle and lab config must be separate paths in the lab root")
@@ -210,6 +254,8 @@ def verify_layout(lab_root, stage, lab_config, active_paths, shared):
                 f"Lab image aliases another file or escapes the instance data folder: {key}")
         if key == "opencore_image":
             require(path.suffix.lower() in (".img", ".raw"), "OpenCore path must not fall back to a shared boot image")
+        if key in ("disk_image", "work_disk"):
+            check_standalone_qcow2(path)
         seen.add(path)
 
 
@@ -233,7 +279,8 @@ def main():
     except (ValueError, OSError, KeyError, TypeError, NotImplementedError, RuntimeError, zipfile.BadZipFile) as error:
         parser.exit(1, f"Reims lab preflight refused: {error}\n")
     print("Pinned archive and proposed lab paths verified. No installation or boot was performed.")
-    print("Only supplied instance paths were checked. This does not verify driver compatibility, encoding, Skydive, or isolation of wsm gpu install.")
+    print("Only supplied instance paths and supported QCOW2 headers were checked, not image integrity or every VM write path.")
+    print("This does not verify driver compatibility, encoding, Skydive, or isolation of wsm gpu install.")
 
 
 if __name__ == "__main__":
