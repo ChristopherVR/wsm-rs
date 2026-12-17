@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import socketserver
 import struct
 import subprocess
@@ -57,6 +58,14 @@ class Guest:
         message = json.loads(request)
         cmd = message["cmd"]
         self.calls.append("window_ping" if cmd == "ping" and message.get("check_display") else cmd)
+        if cmd == "probe_video_encoder":
+            if self.mode == "encoder-ready":
+                return dict(ok=True, stage="prepare", status=0)
+            if self.mode == "encoder-missing":
+                return dict(ok=True, stage="create", status=-12908)
+            if self.mode == "encoder-failed":
+                return dict(ok=True, stage="prepare", status=-12903)
+            return dict(ok=False, error="unknown cmd: probe_video_encoder")
         if cmd == "ping":
             if self.after_start and self.state == self.after_start:
                 return dict(ok=False)
@@ -254,6 +263,41 @@ def check_viewer(cli, guest):
             raise
 
 
+def check_video_encoder(cli, guest, config):
+    def probe():
+        guest.calls.clear()
+        return subprocess.run([*cli, "gpu", "encoder"], capture_output=True,
+                              encoding="utf-8", timeout=12)
+
+    try:
+        for mode, expected, message in (
+            ("encoder-ready", 0, "session prepared; frames not verified"),
+            ("encoder-missing", 1, "create: OSStatus -12908"),
+            ("encoder-failed", 1, "prepare: OSStatus -12903"),
+            ("legacy", 1, "too old"),
+        ):
+            guest.mode = mode
+            result = probe()
+            assert guest.calls == ["probe_video_encoder"], guest.calls
+            assert result.returncode == expected and message in result.stdout + result.stderr, result
+
+        previous = config.read_text(encoding="utf-8")
+        # Bind without listening, so the target is deterministically unreachable.
+        with socket.socket() as offline:
+            offline.bind(("127.0.0.1", 0))
+            address = f"127.0.0.1:{offline.getsockname()[1]}"
+            config.write_text(re.sub(r'^guest_agent_addr = .*', f'guest_agent_addr = "{address}"',
+                                     previous, flags=re.M), encoding="utf-8")
+            try:
+                result = probe()
+                assert not guest.calls, guest.calls
+                assert result.returncode != 0 and "Could not query" in result.stderr, result
+            finally:
+                config.write_text(previous, encoding="utf-8")
+    finally:
+        guest.mode = "normal"
+
+
 def check_acknowledged_start_failure(cli, guest, config):
     previous = config.read_text(encoding="utf-8")
     # Even the regressed binary must not open a real display or connect to a live port.
@@ -439,6 +483,7 @@ def run(binary, root):
     text = text.replace("[vm]\n", f"[vm]\ndata_dir = {json.dumps(str(root / 'data'))}\n", 1)
     isolated = text.replace("clipboard_sync = true", "clipboard_sync = false")
     config.write_text(isolated, encoding="utf-8")
+    check_video_encoder(cli, guest, config)
     check_acknowledged_start_failure(cli, guest, config)
     check_startup(cli, guest)
     check_login(cli, guest)

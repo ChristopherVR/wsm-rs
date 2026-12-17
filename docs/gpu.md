@@ -48,6 +48,8 @@ When `[vm] reims_rom` points to an existing file and the graphics choice below i
 
 ### Low-latency video encoding
 
+With a running macOS guest and an updated orchard-agent, run **wsm gpu encoder** to check whether VideoToolbox can prepare a 720p low-latency hardware H.264 session. This does not start the guest, capture its screen or call Skydive. A passing result means the encoder session could be prepared; it does not prove that encoding frames or opening a Skydive session works.
+
 With reims-vgpu, ordinary hardware H.264 and HEVC encoding works: screen recording, video export and VideoToolbox sessions that do not ask for low latency. Sessions that set `kVTVideoEncoderSpecification_EnableLowLatencyRateControl` fail with `kVTCouldNotFindVideoEncoderErr` (-12908) and `-12903`, and the log shows `AVFQTXENC_CreateInstance fails with error -12915, unsupported usage 1`. ChatGPT Skydive asks for such a session, so it ends with **Connection lost** and does not work in Orchard. Video calls and screen streaming apps that require low latency are affected the same way.
 
 The cause is in macOS, not in Orchard or Skydive. Measured on macOS 26.7.4 with reims-vgpu on an NVIDIA RTX 5080 (2026-12-17):

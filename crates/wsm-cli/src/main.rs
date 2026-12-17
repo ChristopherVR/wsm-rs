@@ -590,6 +590,8 @@ enum GpuCommands {
     /// Check the host GPUs (Vulkan 1.3 device check for reims-vgpu) and show which graphics
     /// macOS will start with.
     Info,
+    /// Check real-time H.264 encoder availability in an already-running macOS guest.
+    Encoder,
     /// Forget the automatic switch to basic graphics, so the next start tries the GPU again.
     Reset,
     /// Give macOS a Metal GPU on the host's graphics card (any Vulkan 1.3 GPU) with reims-vgpu:
@@ -1835,6 +1837,7 @@ async fn run(cli: Cli) -> Result<()> {
                 print_graphics_choice(&config, &caps, &info);
                 Ok(())
             }
+            GpuCommands::Encoder => probe_guest_encoder(&config).await,
             GpuCommands::Reset => {
                 use wsm_core::gpu_fallback::GpuFallbackState;
                 let path = config.gpu_state_path();
@@ -1917,6 +1920,34 @@ async fn run(cli: Cli) -> Result<()> {
             mcp::run_mcp_server(config, webdriver_url, output_dir).await
         }
         Commands::BenchApps { dir, frames } => cmd_bench_apps(config, &dir, frames).await,
+    }
+}
+
+async fn probe_guest_encoder(config: &WsmConfig) -> Result<()> {
+    use anyhow::Context as _;
+    let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+    let reply = tokio::task::spawn_blocking(move || {
+        agent.request(serde_json::json!({"cmd": "probe_video_encoder"}))
+    })
+    .await?
+    .context("Could not query the running orchard-agent for video encoder support")?;
+
+    if reply["ok"] != true {
+        let reason = reply["error"].as_str().unwrap_or("invalid guest reply");
+        if reason == "unknown cmd: probe_video_encoder" {
+            anyhow::bail!("The running orchard-agent is too old to check video encoder support.");
+        }
+        anyhow::bail!("Video encoder probe failed: {reason}");
+    }
+    match (reply["stage"].as_str(), reply["status"].as_i64()) {
+        (Some("prepare"), Some(0)) => {
+            println!("Low-latency hardware H.264 session prepared; frames not verified.");
+            Ok(())
+        }
+        (Some(stage @ ("create" | "prepare")), Some(status)) if status != 0 => {
+            anyhow::bail!("Low-latency hardware H.264 is unavailable in the macOS guest ({stage}: OSStatus {status}).");
+        }
+        _ => anyhow::bail!("Invalid video encoder probe reply from orchard-agent."),
     }
 }
 

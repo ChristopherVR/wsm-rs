@@ -6,6 +6,7 @@ import Darwin
 import Foundation
 import IOKit.pwr_mgt
 import Metal
+import VideoToolbox
 
 // `orchard-agent --pty-exec <program> <argv0> [args...]`: launcher for interactive shells.
 // The agent spawns itself this way with POSIX_SPAWN_SETSID and the PTY on fd 0, so this
@@ -2123,6 +2124,36 @@ func handleSetupHost(_ json: [String: Any]) throws -> [String: Any] {
 
 // MARK: - Request dispatch
 
+/// Probe public VideoToolbox without capturing the display, starting apps or changing settings.
+func probeVideoEncoder() -> [String: Any] {
+    let specification: [String: Bool] = [
+        kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true,
+        kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true
+    ]
+    var session: VTCompressionSession?
+    let create = VTCompressionSessionCreate(
+        allocator: nil,
+        width: 1280,
+        height: 720,
+        codecType: kCMVideoCodecType_H264,
+        encoderSpecification: specification as CFDictionary,
+        imageBufferAttributes: nil,
+        compressedDataAllocator: nil,
+        outputCallback: { _, _, _, _, _ in },
+        refcon: nil,
+        compressionSessionOut: &session
+    )
+    guard create == noErr else {
+        return ["ok": true, "stage": "create", "status": Int(create)]
+    }
+    guard let session else {
+        return ["ok": false, "error": "VideoToolbox did not return a compression session"]
+    }
+    defer { VTCompressionSessionInvalidate(session) }
+    let prepare = VTCompressionSessionPrepareToEncodeFrames(session)
+    return ["ok": true, "stage": "prepare", "status": Int(prepare)]
+}
+
 func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
     var resp: [String: Any] = ["ok": true]
     switch cmd {
@@ -2140,6 +2171,8 @@ func handleRequest(_ json: [String: Any], cmd: String) throws -> [String: Any] {
             let display = CGMainDisplayID()
             resp["display_awake"] = display != 0 && CGDisplayIsActive(display) != 0
         }
+    case "probe_video_encoder":
+        resp = probeVideoEncoder()
     case "version":
         resp["version"] = agentVersion
         resp["protocol"] = agentProtocol
