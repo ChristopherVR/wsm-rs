@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.22] - 2026-12-17
 
 ### Added
 - `wsm gpu install` gives macOS a Metal GPU on any host graphics card with a Vulkan 1.3 driver (NVIDIA, AMD or Intel) through reims-vgpu, installed separately. It copies reims-vgpu's QEMU, its device ROM and its three macOS kexts into Orchard's data folder, checks each kext against its SHA-256, and rebuilds the OpenCore boot image with them while keeping the Mac's identity. The GPU also gives macOS a hardware H.264 and HEVC encoder and decoder on the host GPU, and live screen streams, which ChatGPT Skydive needs. `wsm gpu install --remove` undoes it. See [GPU acceleration](https://christophervr.github.io/wsm-rs/gpu/).
