@@ -67,6 +67,12 @@ Two other routes were ruled out:
 
 To see AppleGVA's own reasons for a refused encoder session, run `defaults write com.apple.GVAEncoder gvaEncoderInfo YES` in macOS. It logs errors it otherwise keeps silent, such as `fail to create encoder data path`. Remove it with `defaults delete com.apple.GVAEncoder gvaEncoderInfo`.
 
+### Offline check of a proposed Reims lab
+
+The repository script `python scripts/check-reims-lab.py --help` checks a pre-staged **Windows x64** release without downloading, unpacking, running or installing it. Give it the exact release tag, full commit, original ZIP and an archive SHA-256 obtained independently from the upstream release. It checks every staged file against the pinned ZIP, including QEMU, the ROM and the paired x86-64 guest drivers. A checksum copied from inside the bundle is not an independent pin.
+
+Supply a dedicated lab root, an explicit lab configuration, and **each** active config and shared state root on that machine. The check rejects path and daemon port collisions against those inputs. It rejects a boot-image path that would fall back to the global OpenCore image. It does not prove the list of active configs is complete, protect from changes after the check, or make `wsm gpu install` isolated. Use it only as a read-only preflight on a stationary lab plan, not as permission to install or start a guest.
+
 ## Which graphics macOS gets
 
 `[gpu] backend` in `wsm.toml` decides, every time the VM starts:

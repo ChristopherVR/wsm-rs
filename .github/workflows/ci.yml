@@ -103,6 +103,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb1-dev xvfb xauth xdotool
 
+      - name: Verify offline Reims lab preflight
+        run: python -B scripts/test-reims-lab.py
+
       - name: Run workspace tests
         run: cargo test --workspace
 
