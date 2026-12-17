@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.23] - 2026-12-17
 
 ### Changed
 - `wsm host-desktop` no longer names ChatGPT Skydive as an app that can use host windows.
