@@ -2502,7 +2502,7 @@ fn spawn_tracker(ctx: TrackerCtx) {
             children,
         } = ctx;
         let mut missing = 0u32;
-        let mut handoffs = crate::handoff::Handoffs::default();
+        let mut handoffs = crate::handoff::Handoffs::new(crate::viewer::viewer_config().interop);
         let mut spawned: HashSet<u32> = HashSet::new();
         let mut last_geom: Option<Geometry> = None;
         let mut last_fs_escape = Instant::now() - Duration::from_secs(10);
