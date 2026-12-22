@@ -30,7 +30,7 @@ Not yet. It is in active early development and should be treated as experimental
 
 ### How is Orchard different from WSL?
 
-The command line follows WSL closely, but the guest is a full macOS VM rather than a Linux distribution sharing a lightweight utility VM. The main practical differences are memory (macOS cannot hand idle memory back), boot time, and the need for an Apple SMC key. See [Orchard and WSL compared](compare.md).
+The command line follows WSL closely, but the guest is a full macOS VM rather than a Linux distribution sharing a lightweight utility VM. The main practical differences are memory (macOS needs more of it, and only Windows hosts get unused memory back while it runs), boot time, and the need for an Apple SMC key. See [Orchard and WSL compared](compare.md).
 
 ### Can I use ChatGPT Skydive on Windows with it?
 
@@ -50,7 +50,7 @@ The numbers in the README's Benchmarks section are host-side micro-benchmarks of
 
 The VM gets 8192 MiB (8 GiB) by default. You can change it with `wsm resources --memory <MiB>` (minimum 4096) or `memory_mb` under `[vm]` in `wsm.toml`. The host needs at least 8 GB of RAM; 16 GB or more is recommended for Xcode or several apps at once.
 
-When nothing is using macOS for 300 seconds (the default `idle_pause_secs`), `wsmd` pauses the VM so it uses no host CPU. **It does not free the memory**: macOS has no VirtIO balloon driver, so a running or paused VM keeps its RAM. To get the memory back:
+When nothing is using macOS for 300 seconds (the default `idle_pause_secs`), `wsmd` pauses the VM so it uses no host CPU. On Windows, Orchard also offers the memory macOS does not use to the host, both then and while macOS runs. Windows compresses it: with the default 8 GB, an idle macOS gave about 5 GB back. On Linux, the VM keeps its RAM while it exists. To get all of it back:
 
 - run `wsm stop` (or `wsm --shutdown` to stop every instance), or
 - set `idle_shutdown_secs` under `[vm]` to shut down a paused VM after that many more seconds (0, the default, turns this off).

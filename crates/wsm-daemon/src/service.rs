@@ -963,6 +963,9 @@ impl WsmDaemon {
             .filter(|p| *p >= 1024 && !is_reserved_host_port(*p) && !own.contains(p))
             .collect();
         let current = self.forwarded_ports.lock().ports.clone();
+        if current == wanted {
+            return;
+        }
         let Ok(mut qmp) = wsm_hypervisor::QmpClient::connect(&self.vm.qmp_endpoint()).await
         else {
             return;
@@ -1055,6 +1058,19 @@ impl WsmDaemon {
 
         if !self.simulator_mode {
             tokio::spawn(Arc::clone(&self).watch_health());
+        }
+
+        if cfg!(windows) && self.config.vm.release_memory && !self.simulator_mode {
+            let daemon = Arc::clone(&self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    // The macOS installer uses all the memory it can get.
+                    if !wsm_core::setup_state::setup_in_progress(&daemon.config.data_dir()) {
+                        daemon.vm.release_unused_memory();
+                    }
+                }
+            });
         }
 
         // Host bridge: file drops + the WebDAV share macOS mounts at /Volumes/Host. It lives

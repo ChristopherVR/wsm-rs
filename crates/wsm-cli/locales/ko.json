@@ -411,7 +411,7 @@
   "Opened {} in the iOS Simulator.": "iOS 시뮬레이터에서 {} 항목을 열었습니다.",
   "Opening Safari ({}) in Seamless App-Only Mode...": "Safari ({}) 앱을 독립된 창으로 여는 중...",
   "Opening borderless native macOS display window ({})...": "테두리 없는 네이티브 창에서 macOS 화면({})을 여는 중...",
-  "Opening native macOS display (use Disk Utility to erase the {} GiB QEMU HARDDISK as APFS, then Install macOS).": "macOS 화면을 엽니다. 디스크 유틸리티에서 {} GiB QEMU HARDDISK를 APFS로 지운 뒤 macOS를 설치하세요.",
+  "Opening native macOS display (use Disk Utility to erase the {} GiB APPLE SSD SM1024G as APFS, then Install macOS).": "macOS 화면을 엽니다. 디스크 유틸리티에서 {} GiB APPLE SSD SM1024G를 APFS로 지운 뒤 macOS를 설치하세요.",
   "Opening the Apple Account sign-in in System Settings...": "시스템 설정에서 Apple 계정 로그인 화면을 여는 중...",
   "Optional USB VID:PID (e.g. 8087:0033) for bluetooth or webcam passthrough": "Bluetooth 또는 웹캠 패스스루용 USB VID:PID (선택, 예 8087:0033)",
   "Optional macOS sudo password for disabling system-level daemons (e.g. PerfPowerServices)": "시스템 데몬(예 PerfPowerServices)을 끄기 위한 macOS sudo 암호 (선택)",

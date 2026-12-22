@@ -857,6 +857,7 @@ async fn wait_for_guest_reply(
     let mut next_status = 5;
     let mut next_report = 60;
     eprintln!("{}", messages().waiting);
+    let mut probes = agent_client::BootProbes::new(agent, purpose);
     let wait = async {
         loop {
             let elapsed = started.elapsed().as_secs();
@@ -873,10 +874,9 @@ async fn wait_for_guest_reply(
                 eprintln!("{} ({}/{} min)", messages().waiting, elapsed / 60, limit.div_ceil(60));
                 next_report = (elapsed / 60 + 1) * 60;
             }
-            if let Some(reply) = ReadyGuest::probe(&agent, purpose).await {
+            if let Some(reply) = probes.next().await {
                 return Ok(Some(reply));
             }
-            tokio::time::sleep(Duration::from_millis(600)).await;
         }
     };
     timeout(Duration::from_secs(limit), wait).await.map_err(|_| {
@@ -2492,7 +2492,7 @@ async fn cmd_install_os(
         let resp = send_or_autostart(&config, &DaemonRequest::StartVm { gui: !opts.headless }).await?;
         print_response(resp);
         if !opts.headless {
-            println!("{}", tr!("Opening native macOS display (use Disk Utility to erase the {} GiB QEMU HARDDISK as APFS, then Install macOS).", disk_gb));
+            println!("{}", tr!("Opening native macOS display (use Disk Utility to erase the {} GiB APPLE SSD SM1024G as APFS, then Install macOS).", disk_gb));
             viewer::run_native_vnc_viewer(
                 &config.daemon.vnc_addr,
                 &config.daemon.guest_agent_addr,
@@ -2594,6 +2594,9 @@ async fn run_unattended(
         bridge_port: config.daemon.bridge_drops_port,
         agent_binary: agent.as_ref().ok().map(|a| a.bytes.clone()),
         wsmhost: parity::WSMHOST_SHIM.as_bytes().to_vec(),
+        recovery_boot: wsm_hypervisor::qemu::find_install_media(&config, &data_dir)
+            .map(|_| config.vm.opencore_image.clone())
+            .filter(|p| wsm_integration::opencore::is_raw_disk_image(p)),
         verbose: true,
     };
     println!("{}", tr!("Progress is saved in {} and logged to {}.", wsm_core::setup_state::setup_state_path(&data_dir).display(), wsm_core::setup_state::provision_log_path(&data_dir).display()));

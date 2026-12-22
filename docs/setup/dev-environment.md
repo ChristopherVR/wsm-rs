@@ -124,7 +124,7 @@ Changes are saved to `wsm.toml`. Run `wsm --shutdown` to apply vCPU, memory and 
 
 Defaults: half the host's logical CPUs (between 2 and 16) and 8192 MiB of RAM. Xcode is much more comfortable with 16384 MiB or more.
 
-When nothing is using macOS (no app windows, shells, commands or WebDriver sessions), Orchard pauses the VM after 300 seconds so it uses no host CPU, and any `wsm` command wakes it. Paused macOS **keeps its memory**: macOS has no VirtIO balloon driver, so the RAM is not returned to the host while the VM exists. Stop it with `wsm stop` or `wsm shutdown` to free the memory.
+When nothing is using macOS (no app windows, shells, commands or WebDriver sessions), Orchard pauses the VM after 300 seconds so it uses no host CPU, and any `wsm` command wakes it. On Windows, the host compresses the memory macOS does not use. On Linux, paused macOS **keeps its memory**. Stop it with `wsm stop` or `wsm shutdown` to free all of the memory.
 
 To reduce background CPU use inside macOS, run `wsm trim`. It turns off Spotlight indexing, Siri, tips, widgets and other background services. `--password` lets it disable system-level services that need `sudo`, and `--force` applies the profile again. `wsm trim` also applies the [macOS settings Orchard keeps](../config.md#macos-settings-orchard-applies) (scroll direction, no screensaver or display sleep, Setup Assistant keys) and the host's time zone; with `--password` it can also set what needs administrator rights (display sleep, screen lock, time zone).
 

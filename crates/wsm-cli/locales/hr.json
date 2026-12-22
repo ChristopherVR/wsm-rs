@@ -411,7 +411,7 @@
   "Opened {} in the iOS Simulator.": "Otvoreno {} u iOS simulatoru.",
   "Opening Safari ({}) in Seamless App-Only Mode...": "Otvaranje Safarija ({}) u zasebnom prozoru bez radne površine macOS-a...",
   "Opening borderless native macOS display window ({})...": "Otvaranje izvornog prozora bez obruba s prikazom macOS-a ({})...",
-  "Opening native macOS display (use Disk Utility to erase the {} GiB QEMU HARDDISK as APFS, then Install macOS).": "Otvaranje zaslona macOS-a (u aplikaciji Disk Utility izbrišite disk QEMU HARDDISK veličine {} GiB odabirom formata APFS, zatim odaberite Install macOS).",
+  "Opening native macOS display (use Disk Utility to erase the {} GiB APPLE SSD SM1024G as APFS, then Install macOS).": "Otvaranje zaslona macOS-a (u aplikaciji Disk Utility izbrišite disk APPLE SSD SM1024G veličine {} GiB odabirom formata APFS, zatim odaberite Install macOS).",
   "Opening the Apple Account sign-in in System Settings...": "Otvaranje prijave na Apple račun u postavkama sustava...",
   "Optional USB VID:PID (e.g. 8087:0033) for bluetooth or webcam passthrough": "Neobavezni USB VID:PID (npr. 8087:0033) za prosljeđivanje Bluetootha ili web-kamere",
   "Optional macOS sudo password for disabling system-level daemons (e.g. PerfPowerServices)": "Neobavezna lozinka za sudo u macOS-u za isključivanje sistemskih servisa (npr. PerfPowerServices)",

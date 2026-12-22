@@ -17,6 +17,7 @@ pub mod wsl;
 
 pub use capabilities::{HostCapabilities, HostOs, HypervisorKind, detect_host_capabilities};
 pub use config::{
+    DiskBus,
     AudioConfig, CompositorConfig, DevicesConfig, GpuBackendKind, GpuConfig, KeyboardRemapMode,
     AirDropAccept, AirDropConfig, AppleIdConfig, AutomountConfig, DaemonConfig, GuestConfig, InputConfig, InteropConfig, NetworkMode, QmpEndpoint,
     SharedFolderConfig, VmConfig, WsmConfig, create_private_dir, default_config_path,

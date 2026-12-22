@@ -36,6 +36,11 @@ impl ScreenFacts {
 /// Disk growth smaller than this does not count as the installer still writing.
 const QUIET_SLACK: u64 = 64 * 1024 * 1024;
 
+/// This much written while the screen is dark means the installer is still working, also when
+/// the image file does not grow: with TRIM, new data goes where deleted data was. A finished
+/// macOS that only writes its logs stays far below it.
+const STILL_WRITING: u64 = 2 * GIB;
+
 /// Install-wait limits.
 #[derive(Debug, Clone, Copy)]
 pub struct InstallLimits {
@@ -89,6 +94,9 @@ pub struct InstallWatch {
     card: Option<Card>,
     card_since: Option<u64>,
     dark_since: Option<(u64, u64)>,
+    /// Bytes the VM has written to its disk, now and when `dark_since` was set.
+    written: u64,
+    dark_written: u64,
     dark_limit: u64,
     vm_starts: u32,
     last_wake: Option<u64>,
@@ -116,11 +124,19 @@ impl InstallWatch {
             card: None,
             card_since: None,
             dark_since: None,
+            written: 0,
+            dark_written: 0,
             dark_limit: 45 * 60,
             vm_starts: 0,
             last_wake: None,
             resumed: false,
         }
+    }
+
+    /// Bytes this QEMU has written to the macOS disk so far (a restarted QEMU counts from 0).
+    pub fn wrote(&mut self, total: u64) {
+        self.written = total;
+        self.dark_written = self.dark_written.min(total);
     }
 
     /// Whether to wake a sleeping display now (move the pointer, press Shift). At most once a
@@ -190,11 +206,17 @@ impl InstallWatch {
             if s.is_dark() {
                 self.saw_dark = true;
                 match self.dark_since {
-                    None => self.dark_since = Some((t, disk_bytes)),
+                    None => {
+                        self.dark_since = Some((t, disk_bytes));
+                        self.dark_written = self.written;
+                    }
                     Some((since, size)) => {
                         // The installer itself can go dark long before its last write.
-                        if disk_bytes.saturating_sub(size) >= 100 * 1024 * 1024 {
+                        if disk_bytes.saturating_sub(size) >= 100 * 1024 * 1024
+                            || self.written - self.dark_written >= STILL_WRITING
+                        {
                             self.dark_since = Some((t, disk_bytes));
+                            self.dark_written = self.written;
                         } else if t - since >= self.dark_limit
                             && grown >= self.limits.min_growth
                         {
@@ -606,6 +628,27 @@ mod tests {
             let action = w.observe(t, true, size, Some(&dark));
             assert_eq!(matches!(action, InstallAction::Finished(_)), t == 3900);
         }
+    }
+
+    #[test]
+    fn dark_install_that_reuses_freed_space_is_not_finished() {
+        let mut w = InstallWatch::new(InstallLimits::default());
+        let dark = screen(0.0, None, Verdict::None, 1);
+        let mut finished = None;
+        for t in (0..=9000).step_by(10) {
+            // The file stops growing after 20 min; the installer writes for 80 min, with a
+            // restart (QEMU counts from 0 again) in between, then macOS only writes its logs.
+            let size = (4 + (t / 60).min(20)) * GIB;
+            let counted_from = if t < 3000 { 0 } else { 3000 };
+            let written = (t.min(4800).saturating_sub(counted_from)) * 10 * 1024 * 1024;
+            w.wrote(written + t.saturating_sub(4800) * 256 * 1024);
+            if let InstallAction::Finished(_) = w.observe(t, true, size, Some(&dark)) {
+                finished = Some(t);
+                break;
+            }
+        }
+        let t = finished.expect("a quiet macOS is finished");
+        assert!((4800 + 2300..=4800 + 2700).contains(&t), "{t}");
     }
 
     #[test]

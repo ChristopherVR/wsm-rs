@@ -411,7 +411,7 @@
   "Opened {} in the iOS Simulator.": "在 iOS 模拟器中打开了 {}。",
   "Opening Safari ({}) in Seamless App-Only Mode...": "正在以独立窗口打开 Safari ({})...",
   "Opening borderless native macOS display window ({})...": "正在打开无边框的原生 macOS 显示窗口 ({})...",
-  "Opening native macOS display (use Disk Utility to erase the {} GiB QEMU HARDDISK as APFS, then Install macOS).": "正在打开 macOS 屏幕。请在“磁盘工具”中将 {} GiB 的 QEMU HARDDISK 抹掉并格式化为 APFS，然后安装 macOS。",
+  "Opening native macOS display (use Disk Utility to erase the {} GiB APPLE SSD SM1024G as APFS, then Install macOS).": "正在打开 macOS 屏幕。请在“磁盘工具”中将 {} GiB 的 APPLE SSD SM1024G 抹掉并格式化为 APFS，然后安装 macOS。",
   "Opening the Apple Account sign-in in System Settings...": "正在系统设置中打开 Apple 账户登录页面...",
   "Optional USB VID:PID (e.g. 8087:0033) for bluetooth or webcam passthrough": "可选的蓝牙或摄像头直通 USB VID:PID（如 8087:0033）",
   "Optional macOS sudo password for disabling system-level daemons (e.g. PerfPowerServices)": "可选的 macOS sudo 密码，用于停用系统级守护进程（如 PerfPowerServices）",

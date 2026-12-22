@@ -50,7 +50,8 @@ pub struct HostCapabilities {
 
 /// Probe the current Windows or Linux host for virtualization, Vulkan, QEMU, display, and audio capabilities.
 pub fn detect_host_capabilities() -> HostCapabilities {
-    let mut sys = System::new_all();
+    // Only the memory is needed: `new_all` would list every process and disk of the host.
+    let mut sys = System::new();
     sys.refresh_memory();
 
     let total_memory_mb = sys.total_memory() / (1024 * 1024);

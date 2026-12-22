@@ -209,7 +209,7 @@ When the macOS Recovery for your release has no command-line installer, Orchard 
 
 `wsm install-os --manual` keeps the older, guided install: it starts Recovery and opens its window, and you erase the disk, install macOS and create your account yourself:
 
-1. Open **Disk Utility**, select the `QEMU HARDDISK` disk and erase it as **APFS**.
+1. Open **Disk Utility**, select the `APPLE SSD SM1024G` disk and erase it as **APFS**.
 2. Quit Disk Utility and choose **Reinstall macOS** (or **Install macOS**). The installer downloads the rest of macOS from Apple and restarts several times.
 3. Finish the macOS setup assistant and create your user account. Remember the password: `wsm login`, `wsm autologin` and `wsm trim` can use it later.
 

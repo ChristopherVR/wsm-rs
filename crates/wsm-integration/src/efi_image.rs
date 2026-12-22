@@ -156,6 +156,22 @@ pub fn read_esp_file(image: &mut [u8], path: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Replace the contents of one existing file in the ESP of an image built by [`build_esp_image`].
+pub fn replace_esp_file(image: &mut [u8], path: &str, data: &[u8]) -> Result<()> {
+    let (esp_off, esp_len) = esp_range(image.len() as u64);
+    let esp = image
+        .get_mut(esp_off as usize..(esp_off + esp_len) as usize)
+        .context("image is smaller than its partition table says")?;
+    let fs = fatfs::FileSystem::new(Cursor::new(esp), fatfs::FsOptions::new())?;
+    {
+        let mut f = fs.root_dir().open_file(path)?;
+        f.truncate()?;
+        f.write_all(data).with_context(|| format!("failed to write {path} to ESP"))?;
+        f.flush()?;
+    }
+    fs.unmount().context("failed to flush the FAT32 volume")
+}
+
 fn write_gpt(img: &mut [u8]) -> Result<()> {
     let total = img.len() as u64 / SECTOR;
     let last_lba = total - 1;

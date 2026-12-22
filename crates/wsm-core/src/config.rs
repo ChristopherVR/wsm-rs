@@ -237,10 +237,27 @@ pub struct VmConfig {
     /// `wsm setup --rebuild-opencore`.
     #[serde(default = "default_true")]
     pub hide_hypervisor: bool,
-    /// Enable QEMU I/O threads per VirtIO block device for high disk concurrency.
+    /// How the installed macOS disk is attached.
+    #[serde(default)]
+    pub disk_bus: DiskBus,
+    /// Give a VirtIO macOS disk its own QEMU I/O thread (QEMU on Linux and in WSL2 only).
     pub enable_iothreads: bool,
     /// Pin vCPU threads to host physical cores when supported.
     pub pin_vcpus: bool,
+    /// Windows: let the host take back RAM that macOS has touched but does not use.
+    #[serde(default = "default_true")]
+    pub release_memory: bool,
+}
+
+/// How QEMU attaches the installed macOS disk. While Apple's installer runs, it is always SATA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiskBus {
+    /// VirtIO: about twice the small reads per second of the emulated SATA controller.
+    #[default]
+    Virtio,
+    /// The emulated SATA controller, for a macOS that does not start from a VirtIO disk.
+    Sata,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -788,8 +805,10 @@ impl Default for WsmConfig {
                 idle_shutdown_secs: 0,
                 localhost_forwarding: true,
                 hide_hypervisor: true,
+                disk_bus: DiskBus::default(),
                 enable_iothreads: true,
                 pin_vcpus: true,
+                release_memory: true,
             },
             gpu: GpuConfig {
                 backend: GpuBackendKind::Auto,

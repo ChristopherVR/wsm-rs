@@ -97,7 +97,9 @@ When nothing is using macOS, `wsmd` pauses the VM's vCPUs so it stops using host
 
 Because the agent must answer, macOS is never paused while it is booting or installing. Any `wsm` command that needs macOS resumes it.
 
-Pausing does not return memory to the host. macOS has no VirtIO balloon driver, so Orchard attaches no balloon device, and the VM's RAM stays allocated while it is paused. To release it, let Orchard stop the VM after it has been paused for a while:
+macOS touches nearly all of its memory while it starts, whether it needs it or not. On Windows, Orchard offers that memory back to the host (`release_memory`, not when QEMU runs inside WSL2): when macOS is paused, 3 minutes after it starts, and then at most every 30 minutes while it holds more than half of `memory_mb`. Windows compresses the pages macOS leaves unused, and macOS gets a page back as soon as it needs it. With 8192 MiB and macOS 26, an idle VM went from 9.0 GB to about 0.5 GB in Task Manager. The compressed pages still take space, so the host gained about 5 GB, within 30 seconds. After a resume, a command answered in 0.5 seconds. Windows can still need room for all of `memory_mb` in its commit limit (RAM plus page file).
+
+On Linux, the VM keeps its memory while it exists. To free all of the memory on either host, let Orchard stop the VM after it has been paused for a while:
 
 ```toml
 [vm]
@@ -133,7 +135,9 @@ Every key the current code defines. "Required" keys must be present in the file;
 | `idle_shutdown_secs` | integer | `0` | Shut down a VM that has been auto-paused this many seconds. `0` disables. Optional. |
 | `localhost_forwarding` | boolean | `true` | Forward TCP servers listening in macOS to the same port on host `127.0.0.1`. See [Networking](networking.md#reach-macos-servers-from-the-host). Optional. |
 | `hide_hypervisor` | boolean | `true` | Make `kern.hv_vmm_present` read 0 in macOS with a kernel patch in the OpenCore image. macOS 14 and later refuse Apple Account sign-in (iCloud, Messages, FaceTime, App Store) on a machine that reports a hypervisor. Changes take effect after `wsm setup --rebuild-opencore`. Optional. |
-| `enable_iothreads` | boolean | `true` | Give the disk its own QEMU I/O thread. Not applied with `reims-vgpu`. Required. |
+| `disk_bus` | string | `"virtio"` | How the installed macOS disk is attached. `virtio` is the fastest. `sata` is for a macOS that does not start from a VirtIO disk. The installer always uses SATA. Optional. |
+| `enable_iothreads` | boolean | `true` | Give a `virtio` disk its own QEMU I/O thread. Only for QEMU on Linux and in WSL2: QEMU on Windows reads more slowly with it. Required. |
+| `release_memory` | boolean | `true` | Windows: give RAM that macOS touched but does not use back to the host, when macOS is paused, 3 minutes after it starts, and then at most every 30 minutes. See [Idle auto-pause and memory](#idle-auto-pause-and-memory). Optional. |
 | `pin_vcpus` | boolean | `true` | Not used. Required. |
 
 The firmware folder is the first that exists of: `$WSM_RUNTIME_DIR/firmware`, `runtime/firmware` next to the `wsm` executable, `<data>/runtime/firmware`; otherwise `<data>/firmware`. When the `reims-vgpu` runtime is installed under `<data>/runtime/reims-vgpu`, the defaults for `opencore_image`, `ovmf_code`, `ovmf_vars`, `qemu_binary` and `reims_rom` point into it.

@@ -88,7 +88,12 @@ orchard_stage_installer() {
     done
     P="$V/OrchardInstallAssistant.pkg"
     orchard_log "copying $N bytes from $S"
-    dd if="/dev/r${S#/dev/}" bs=8m 2>/dev/null | head -c "$N" > "$P"
+    # Whole 8 MiB blocks go straight to the file; a pipe would cut them into 64 KiB pieces.
+    F=$(( N / 8388608 ))
+    dd if="/dev/r${S#/dev/}" of="$P" bs=8m count="$F" 2>/dev/null
+    if [ $(( N % 8388608 )) -gt 0 ]; then
+        dd if="/dev/r${S#/dev/}" bs=8m skip="$F" count=1 2>/dev/null | head -c $(( N % 8388608 )) >> "$P"
+    fi
     G=$(stat -f %z "$P" 2>/dev/null)
     [ "$G" = "$N" ] || { orchard_log "copied ${G:-0} of $N bytes"; rm -f "$P"; return 1; }
     orchard_log "expanding the installer"

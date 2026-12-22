@@ -168,7 +168,7 @@ When nothing uses macOS (no app windows, shells, running commands or WebDriver s
 Resuming paused macOS subsystem...
 ```
 
-That is expected. A stopped VM prints `Starting macOS subsystem...` instead, followed by `Waiting for macOS to finish booting and sign in...` for up to three minutes. Pausing does not return memory to the host (macOS has no VirtIO balloon driver); to free the RAM, stop the VM with `wsm stop` or `wsm --shutdown`. The idle timings are `idle_pause_secs` and `idle_shutdown_secs` in `[vm]`; see [Advanced settings configuration](config.md).
+That is expected. A stopped VM prints `Starting macOS subsystem...` instead, followed by `Waiting for macOS to finish booting and sign in...` for up to three minutes. To free all of the VM's RAM, stop it with `wsm stop` or `wsm --shutdown`. The idle timings are `idle_pause_secs` and `idle_shutdown_secs` in `[vm]`; see [Advanced settings configuration](config.md).
 
 You can also pause and resume by hand with `wsm pause` and `wsm resume`.
 

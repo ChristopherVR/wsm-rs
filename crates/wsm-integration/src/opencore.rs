@@ -911,6 +911,34 @@ pub fn write_opencore_image(
     Ok(())
 }
 
+/// OpenCore `ScanPolicy` that offers HFS+ systems only (`OC_SCAN_FILE_SYSTEM_LOCK` |
+/// `OC_SCAN_ALLOW_FS_HFS`).
+const SCAN_HFS_ONLY: i64 = 0x0000_0201;
+
+/// Write a copy of the boot disk `source` to `output` that starts Apple's recovery image even
+/// when macOS is installed. The recovery image is HFS+ and an installed macOS is APFS, so with
+/// this scan policy the recovery image is the only system OpenCore can find: no key has to be
+/// held at the right moment.
+pub fn write_recovery_boot_image(source: &Path, output: &Path) -> Result<()> {
+    if !is_raw_disk_image(source) {
+        bail!("{} is not a raw OpenCore image", source.display());
+    }
+    let mut image = std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
+    let config = efi_image::read_esp_file(&mut image, CONFIG_PATH)?;
+    let mut root = Value::from_reader(Cursor::new(&config))
+        .context("invalid OpenCore config.plist")?
+        .into_dictionary()
+        .context("OpenCore config.plist is not a dictionary")?;
+    dict(dict(&mut root, "Misc")?, "Security")?.insert("ScanPolicy".into(), i(SCAN_HFS_ONLY));
+    let mut config = Vec::new();
+    Value::Dictionary(root).to_writer_xml(&mut config)?;
+    efi_image::replace_esp_file(&mut image, CONFIG_PATH, &config)?;
+    if let Some(dir) = output.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(output, &image).with_context(|| format!("failed to write {}", output.display()))
+}
+
 /// Result of [`ensure_opencore_image`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenCoreImageStatus {
@@ -1360,6 +1388,29 @@ mod tests {
         );
         // The identity is the same as without kexts.
         assert_eq!(MachineIdentity::from_config_plist(&config), Some(id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_boot_image_offers_hfs_only_and_changes_nothing_else() {
+        let zip = fake_release_zip();
+        let id = MachineIdentity::generate().unwrap();
+        let (image, config) = build_opencore_image(&zip, &id, true, &[]).unwrap();
+        let dir = std::env::temp_dir().join(format!("wsm-oc-recovery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (source, output) = (dir.join("OpenCore.img"), dir.join("setup").join("recovery.img"));
+        std::fs::write(&source, &image).unwrap();
+        write_recovery_boot_image(&source, &output).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), image, "the usual boot disk is untouched");
+        let mut made = std::fs::read(&output).unwrap();
+        assert_eq!(made.len(), image.len());
+        let changed = efi_image::read_esp_file(&mut made, CONFIG_PATH).unwrap();
+        let mut want = Value::from_reader(Cursor::new(&config)).unwrap();
+        let security = want.as_dictionary_mut().unwrap().get_mut("Misc").unwrap();
+        let security = security.as_dictionary_mut().unwrap().get_mut("Security").unwrap();
+        security.as_dictionary_mut().unwrap().insert("ScanPolicy".into(), i(513));
+        assert_eq!(Value::from_reader(Cursor::new(&changed)).unwrap(), want);
+        assert!(write_recovery_boot_image(&dir.join("missing.img"), &output).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

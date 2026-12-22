@@ -49,6 +49,8 @@ pub trait GuestIo {
     /// Wake a sleeping display without typing anything (pointer move, Shift).
     fn wake(&mut self) -> Result<()>;
     fn disk_bytes(&mut self) -> u64;
+    /// Bytes the running QEMU has written to the macOS disk, if it answers.
+    fn written_bytes(&mut self) -> Option<u64>;
     /// Free bytes on the host volume holding the disk image, if known.
     fn host_free_bytes(&mut self) -> Option<u64>;
     fn agent(&mut self) -> AgentObservation;
@@ -67,6 +69,9 @@ pub struct ProvisionOptions {
     pub bridge_port: u16,
     pub agent_binary: Option<Vec<u8>>,
     pub wsmhost: Vec<u8>,
+    /// The boot disk to copy for starting the recovery image after the install, when that image
+    /// is still on the host.
+    pub recovery_boot: Option<PathBuf>,
     /// Print progress lines to stdout.
     pub verbose: bool,
 }
@@ -317,13 +322,27 @@ impl<G: GuestIo> Provisioner<G> {
                     let _ = self.io.wake();
                 }
             }
-            self.io.sleep(5.0);
+            self.io.sleep(2.0);
         }
         false
     }
 
     fn terminal_on_screen(&mut self) -> bool {
         self.io.frame().is_some_and(|f| terminal_visible(&f))
+    }
+
+    /// Whether Terminal's window appears within `limit` seconds.
+    fn wait_terminal(&mut self, limit: f64) -> bool {
+        let until = self.io.now() + limit;
+        loop {
+            if self.terminal_on_screen() {
+                return true;
+            }
+            if self.io.now() >= until {
+                return false;
+            }
+            self.io.sleep(1.0);
+        }
     }
 
     /// Open Recovery's Terminal (Utilities > Terminal): its shortcut, else the menu; on later
@@ -340,15 +359,13 @@ impl<G: GuestIo> Provisioner<G> {
             let _ = self.io.chord(&["esc"]);
             self.io.sleep(0.8);
             let _ = self.io.chord(&["shift", "meta_l", "t"]);
-            self.io.sleep(6.0);
-            if !self.terminal_on_screen() {
+            if !self.wait_terminal(6.0) {
                 // Utilities menu, then its Terminal item (fractions of the screen).
                 let _ = self.io.click(0.14, 0.014);
                 self.io.sleep(1.2);
                 let _ = self.io.click(0.143, 0.098);
-                self.io.sleep(5.0);
             }
-            if self.terminal_on_screen() {
+            if self.wait_terminal(5.0) {
                 // An interrupted command may have left the shell at a continuation prompt.
                 let _ = self.io.chord(&["ctrl", "c"]);
                 self.io.sleep(2.0);
@@ -393,6 +410,27 @@ impl<G: GuestIo> Provisioner<G> {
 
     fn remove_stick(&self) {
         let _ = std::fs::remove_file(setup_state::setup_stick_path(&self.opts.data_dir));
+    }
+
+    /// Make the next start boot the recovery image instead of the installed macOS. `false`: this
+    /// host has no recovery image (or boot disk) to use.
+    fn write_recovery_boot(&self) -> bool {
+        let Some(source) = &self.opts.recovery_boot else {
+            return false;
+        };
+        let path = setup_state::recovery_boot_image_path(&self.opts.data_dir);
+        match wsm_integration::opencore::write_recovery_boot_image(source, &path) {
+            Ok(()) => true,
+            Err(e) => {
+                self.log(&format!("  no boot disk for the recovery image: {e:#}"));
+                self.remove_recovery_boot();
+                false
+            }
+        }
+    }
+
+    fn remove_recovery_boot(&self) {
+        let _ = std::fs::remove_file(setup_state::recovery_boot_image_path(&self.opts.data_dir));
     }
 
     fn ensure_stopped(&mut self, quit: bool) -> Result<()> {
@@ -562,6 +600,9 @@ impl<G: GuestIo> Provisioner<G> {
             // A control-plane failure is not evidence that the VM powered off.
             let running = self.io.vm_running()?;
             let disk = self.io.disk_bytes();
+            if let Some(total) = running.then(|| self.io.written_bytes()).flatten() {
+                watch.wrote(total);
+            }
             let facts = if running { self.facts() } else { None };
             if watch.wake_due(t, facts.as_ref()) {
                 let _ = self.io.wake();
@@ -616,6 +657,7 @@ impl<G: GuestIo> Provisioner<G> {
             let _ = self.io.stop_vm(true);
         }
         self.remove_stick();
+        self.remove_recovery_boot();
         result
     }
 
@@ -631,12 +673,18 @@ impl<G: GuestIo> Provisioner<G> {
                     attempt + 1
                 ),
             );
+            // The recovery image the install used starts without any key. Without it (`wsm
+            // repair` after it was deleted), or if it did not come up, use the installed disk's
+            // own Recovery.
+            let own_boot = attempt == 0 && self.write_recovery_boot();
             self.io.start_vm()?;
-            // OpenCore only notices Cmd+R while it is held: tap it for 25 s from power-on.
-            let until = self.io.now() + 25.0;
-            while self.io.now() < until {
-                let _ = self.io.chord(&["meta_l", "r"]);
-                self.io.sleep(0.08);
+            if !own_boot {
+                // OpenCore only notices Cmd+R while it is held: tap it for 25 s from power-on.
+                let until = self.io.now() + 25.0;
+                while self.io.now() < until {
+                    let _ = self.io.chord(&["meta_l", "r"]);
+                    self.io.sleep(0.08);
+                }
             }
             if self.wait_settled(600.0) && self.open_terminal() && self.detect_stick() {
                 ready = true;
@@ -644,6 +692,7 @@ impl<G: GuestIo> Provisioner<G> {
             }
             self.log("  not in Recovery with the setup stick; restarting");
             self.io.stop_vm(true)?;
+            self.remove_recovery_boot();
             self.io.sleep(3.0);
         }
         if !ready {
@@ -744,6 +793,7 @@ impl<G: GuestIo> Provisioner<G> {
 
     pub fn finish(&mut self) {
         self.remove_stick();
+        self.remove_recovery_boot();
         self.enter(SetupStage::Ready);
     }
 
@@ -931,6 +981,10 @@ impl GuestIo for LiveGuest {
             .map(|m| m.len())
             .unwrap_or(0)
     }
+    fn written_bytes(&mut self) -> Option<u64> {
+        let stats = self.with_qmp(|q| q.execute("query-blockstats", None)).ok()?;
+        macos_disk_written(&stats)
+    }
     fn host_free_bytes(&mut self) -> Option<u64> {
         let dir = self.config.vm.disk_image.parent()?.to_path_buf();
         wsm_core::preflight::volume_for(&dir).map(|(_, free)| free)
@@ -970,6 +1024,12 @@ impl GuestIo for LiveGuest {
                 .spawn();
         }
     }
+}
+
+/// Bytes written to the macOS disk in QEMU's `query-blockstats` answer.
+fn macos_disk_written(stats: &serde_json::Value) -> Option<u64> {
+    let disk = stats.as_array()?.iter().find(|d| d["device"] == "MacHDD")?;
+    disk["stats"]["wr_bytes"].as_u64()
 }
 
 /// `YYYY-MM-DD HH:MM:SS UTC` for the log.
@@ -1106,6 +1166,11 @@ mod tests {
         boots: u32,
         stops: Vec<bool>,
         cmd_r: bool,
+        cmd_r_taps: u32,
+        /// The boot disk that starts the recovery image, used when this file exists.
+        recovery_boot: PathBuf,
+        /// The recovery image does not come up from that boot disk.
+        recovery_boot_broken: bool,
         shown: bool,
         has_startosinstall: bool,
     }
@@ -1129,6 +1194,9 @@ mod tests {
                 boots: 0,
                 stops: Vec::new(),
                 cmd_r: false,
+                cmd_r_taps: 0,
+                recovery_boot: PathBuf::new(),
+                recovery_boot_broken: false,
                 shown: false,
                 has_startosinstall: true,
             }
@@ -1189,7 +1257,7 @@ mod tests {
         fn start_vm(&mut self) -> Result<()> {
             self.running = true;
             self.boots += 1;
-            self.cmd_r = false;
+            self.cmd_r = self.recovery_boot.is_file() && !self.recovery_boot_broken;
             self.show = Show::Booting;
             self.ready_at = Some(self.t + 40.0);
             if self.installing_since.is_some() {
@@ -1241,8 +1309,11 @@ mod tests {
             Ok(())
         }
         fn chord(&mut self, keys: &[&str]) -> Result<()> {
-            if keys == ["meta_l", "r"] && self.show == Show::Booting {
-                self.cmd_r = true;
+            if keys == ["meta_l", "r"] {
+                self.cmd_r_taps += 1;
+                if self.show == Show::Booting {
+                    self.cmd_r = true;
+                }
             }
             if keys == ["shift", "meta_l", "t"] && self.show == Show::Recovery {
                 self.show = Show::Terminal;
@@ -1257,6 +1328,9 @@ mod tests {
         }
         fn disk_bytes(&mut self) -> u64 {
             self.disk
+        }
+        fn written_bytes(&mut self) -> Option<u64> {
+            Some(self.disk)
         }
         fn host_free_bytes(&mut self) -> Option<u64> {
             Some(500 * GIB)
@@ -1298,6 +1372,7 @@ mod tests {
             agent_token: "tok".into(),
             bridge_port: 47905,
             agent_binary: agent.then(|| vec![0xCF, 0xFA, 0xED, 0xFE, 7, 0, 0, 1]),
+            recovery_boot: None,
             wsmhost: b"py".to_vec(),
             verbose: false,
         }
@@ -1336,6 +1411,16 @@ mod tests {
         assert_eq!(fake.boots, 0);
         assert!(fake.stops.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_what_qemu_wrote_to_the_macos_disk() {
+        let stats = serde_json::json!([
+            {"device": "OpenCoreBoot", "stats": {"wr_bytes": 1}},
+            {"device": "MacHDD", "stats": {"wr_bytes": 4096, "rd_bytes": 7}},
+        ]);
+        assert_eq!(macos_disk_written(&stats), Some(4096));
+        assert_eq!(macos_disk_written(&serde_json::json!([])), None);
     }
 
     #[test]
@@ -1508,6 +1593,50 @@ mod tests {
         drop(p);
         assert!(!fake.running);
         assert!(!setup_state::setup_stick_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Options and a fake VM for a first-boot setup that still has the recovery image.
+    fn with_recovery_image(name: &str) -> (PathBuf, Fake, ProvisionOptions) {
+        let dir = tmp(name);
+        let config = b"<plist version=\"1.0\"><dict><key>Misc</key><dict><key>Security</key><dict/></dict></dict></plist>";
+        let files = [("EFI/OC/config.plist".to_string(), config.to_vec())];
+        let source = dir.join("OpenCore.img");
+        std::fs::write(&source, wsm_integration::efi_image::build_esp_image(40 << 20, "OPENCORE", &files).unwrap()).unwrap();
+        let mut fake = Fake::new();
+        fake.disk = 34 * GIB;
+        fake.after_install = true;
+        fake.running = true;
+        fake.recovery_boot = setup_state::recovery_boot_image_path(&dir);
+        let mut o = opts(&dir, true);
+        o.recovery_boot = Some(source);
+        (dir, fake, o)
+    }
+
+    #[test]
+    fn first_boot_setup_starts_the_recovery_image_without_a_key() {
+        let (dir, mut fake, o) = with_recovery_image("fbrecovery");
+        let account = load_or_create_account(&dir).unwrap();
+        let mut p = Provisioner::new(&mut fake, state(), o);
+        p.stage_first_boot_setup(&account).unwrap();
+        assert_eq!(p.state.recovery_attempts, 1);
+        drop(p);
+        assert_eq!((fake.boots, fake.cmd_r_taps), (1, 0));
+        assert!(!fake.recovery_boot.exists(), "the next start must boot macOS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_boot_setup_falls_back_to_the_installed_recovery() {
+        let (dir, mut fake, o) = with_recovery_image("fbfallback");
+        fake.recovery_boot_broken = true;
+        let account = load_or_create_account(&dir).unwrap();
+        let mut p = Provisioner::new(&mut fake, state(), o);
+        p.stage_first_boot_setup(&account).unwrap();
+        assert_eq!(p.state.recovery_attempts, 2);
+        drop(p);
+        assert!(fake.cmd_r_taps > 0);
+        assert!(!fake.recovery_boot.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

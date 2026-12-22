@@ -124,6 +124,32 @@ fn assert_absent(p: &Path) {
     assert!(!p.exists(), "{} must not exist on disk", p.display());
 }
 
+/// A request that names the ports macOS already has is held until they change.
+#[tokio::test]
+async fn host_ports_wait_for_a_change() {
+    let t = Fixture::new().await;
+    let started = std::time::Instant::now();
+    let (_, body) = t.send("GET", t.drops("/host-ports?wait=20&known=1")).await;
+    assert!(started.elapsed().as_secs() < 10, "a different list is answered at once");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let known: Vec<String> = json["ports"].as_array().unwrap().iter().map(ToString::to_string).collect();
+
+    // Other programs on this host may open or close a port meanwhile, which also answers.
+    let url = t.drops(&format!("/host-ports?wait=20&known={}", known.join(",")));
+    let request = t.send("GET", url);
+    let open = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        (40200..40300).step_by(7).find_map(|p| std::net::TcpListener::bind(("127.0.0.1", p)).ok())
+    };
+    let started = std::time::Instant::now();
+    let ((code, body), listener) = tokio::join!(request, open);
+    let port = listener.expect("a free port").local_addr().unwrap().port();
+    assert_eq!(code, StatusCode::OK);
+    assert!(started.elapsed().as_secs() < 15, "answered on the change, not at the end of the wait");
+    assert_ne!(body, serde_json::json!({ "ports": json["ports"] }).to_string(), "port {port}");
+    t.finish().await;
+}
+
 #[tokio::test]
 async fn browser_handoff_requires_a_live_instance_and_an_authorized_post() {
     let t = Fixture::new().await;

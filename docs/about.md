@@ -42,7 +42,7 @@ It also works the other way round. Mac apps that operate the screen, such as Cha
 
 The VM runs an Intel (x86_64) Mac. macOS boots only when the virtual System Management Controller (SMC) returns Apple's SMC key, which Orchard does not ship: you get it once, from an Intel Mac or, without a Mac, from public sources. See [The Apple SMC key](apple-smc-key.md).
 
-When nothing is using macOS (no app windows, viewer, shell, running command or WebDriver session), `wsmd` pauses the VM after 300 seconds by default (`idle_pause_secs` in `wsm.toml`) so it stops using host CPU. Any `wsm` command that needs macOS resumes it. Paused memory stays allocated, because macOS has no VirtIO balloon driver; see the [FAQ](faq.md#how-much-memory-does-orchard-use).
+When nothing is using macOS (no app windows, viewer, shell, running command or WebDriver session), `wsmd` pauses the VM after 300 seconds by default (`idle_pause_secs` in `wsm.toml`) so it stops using host CPU. Any `wsm` command that needs macOS resumes it. On Windows, Orchard also offers the memory macOS does not use to the host; see the [FAQ](faq.md#how-much-memory-does-orchard-use).
 
 ## Windows and Linux hosts
 
@@ -68,7 +68,7 @@ Not yet verified or limited:
 - **ChatGPT Skydive:** needs a Windows host with an NVIDIA GPU, `reims-vgpu` and macOS 26. See [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md).
 - **Full Xcode:** `wsm install Xcode_<version>.xip` installs it and leaves license review and setup to Xcode by default. However, Xcode itself has not been verified end to end, because it needs an Apple ID to download.
 - **iOS Simulator:** built in, but not verified end to end for the same reason.
-- **Memory reclaim:** idle auto-pause stops the vCPUs; it does not return guest memory to the host.
+- **Memory reclaim:** on Windows hosts, Windows compresses the memory macOS does not use. On Linux hosts, the VM keeps its memory until it stops.
 - **Metal acceleration:** only when the separately installed third-party `reims-vgpu` QEMU device is present. See [GPU acceleration](gpu.md).
 - **macOS versions:** 12 Monterey through 26 Tahoe. macOS 27 and later cannot be installed directly, because they require Apple silicon; an experimental conversion exists (see [macOS 27 (experimental)](install/macos-27.md)). See [Supported macOS versions](install/macos-versions.md).
 

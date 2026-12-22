@@ -419,6 +419,21 @@ pub fn save(data_dir: &Path, state: &SetupState) -> Result<()> {
     crate::config::write_file_atomically(&path, &json)
 }
 
+/// Boot disk that starts the recovery image although macOS is installed. It exists only while
+/// the first-boot setup runs; while it does, the VM starts from it with the recovery image
+/// attached.
+pub fn recovery_boot_image_path(data_dir: &Path) -> PathBuf {
+    runtime_dir(data_dir).join("setup").join("OpenCore-recovery.img")
+}
+
+/// The recovery boot disk, if the VM must start from it now. One that an interrupted `wsm
+/// repair` left behind does not count: macOS would start in Recovery every time.
+pub fn active_recovery_boot_image(data_dir: &Path) -> Option<PathBuf> {
+    let state = load(data_dir).ok().flatten()?;
+    let running = state.stage == SetupStage::FirstBootSetup && state.in_progress(unix_now());
+    Some(recovery_boot_image_path(data_dir)).filter(|p| running && p.is_file())
+}
+
 /// Whether the recovery image should be attached to the VM. `None` when no setup state exists
 /// (an install made before the unattended setup): the caller falls back to its own rule.
 pub fn install_media_wanted(data_dir: &Path) -> Option<bool> {

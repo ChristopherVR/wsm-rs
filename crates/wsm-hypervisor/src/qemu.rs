@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use wsm_core::gpu_fallback::GraphicsChoice;
-use wsm_core::{GpuBackendKind, HostOs, HypervisorKind, NetworkMode, WsmConfig};
+use wsm_core::{DiskBus, GpuBackendKind, HostOs, HypervisorKind, NetworkMode, WsmConfig};
 
 
 /// Complete specification of a QEMU invocation ready to spawn or inspect.
@@ -257,7 +257,8 @@ pub fn build_macos_qemu_command_with_graphics(
         ]);
     }
 
-    // 3. No virtio-balloon device: macOS ships no balloon driver, so it could never return RAM.
+    // 3. No virtio-balloon device. macOS 26 has a driver for it (AppleVirtIOBalloon), untested
+    // here. On Windows, unused RAM goes back without it (`crate::memory`).
 
     // 4. Apple SMC & UEFI (OVMF) + OpenCore Bootloader
     args.extend([
@@ -289,16 +290,12 @@ pub fn build_macos_qemu_command_with_graphics(
         ),
     ]);
 
-    // Dedicated I/O threads for non-blocking parallel disk I/O
-    if config.vm.enable_iothreads && !use_reims_vgpu {
-        args.extend(["-object".into(), "iothread,id=iothread-disk0".into()]);
-    }
-
     // OpenCore EFI boot disk (explicit slot 0x2 in reims-vgpu mode avoids pcie-root-port at 0x1).
     // Images built by `wsm setup` are raw GPT disks (`OpenCore.img`); older installs keep qcow2.
-    let opencore_format = if config
-        .vm
-        .opencore_image
+    // The first-boot setup starts the recovery image through its own boot disk.
+    let recovery_boot = wsm_core::setup_state::active_recovery_boot_image(&config.data_dir());
+    let opencore_image = recovery_boot.as_ref().unwrap_or(&config.vm.opencore_image);
+    let opencore_format = if opencore_image
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("img") || e.eq_ignore_ascii_case("raw"))
@@ -317,7 +314,7 @@ pub fn build_macos_qemu_command_with_graphics(
         "-drive".into(),
         format!(
             "id=OpenCoreBoot,if=none,format={opencore_format},file={}",
-            fmt_path(&config.vm.opencore_image)
+            fmt_path(opencore_image)
         ),
         "-device".into(),
         "ide-hd,bus=sata.2,drive=OpenCoreBoot,bootindex=1".into(),
@@ -328,7 +325,11 @@ pub fn build_macos_qemu_command_with_graphics(
     // Installer / recovery media: attached only while macOS is not installed yet, so it can
     // never hijack OpenCore's automatic boot selection afterwards.
     let recovery_bus = if use_reims_vgpu { "sata.4" } else { "sata.3" };
-    if let Some(media) = select_install_media(config) {
+    let media = select_install_media(config);
+    // Apple's installer and `diskutil list internal` expect an internal disk, so VirtIO is for
+    // the installed system.
+    let virtio_disk = media.is_none() && config.vm.disk_bus == DiskBus::Virtio;
+    if let Some(media) = media {
         let is_raw = media
             .extension()
             .and_then(|e| e.to_str())
@@ -354,19 +355,38 @@ pub fn build_macos_qemu_command_with_graphics(
         }
     }
 
+    // While Apple's installer writes tens of GiB, macOS's flushes (0.2 s each on a Windows
+    // drive) are the slowest part, and only a power cut on the host could make them matter: the
+    // install would start over. From the first-boot setup on, flushes reach the drive.
+    let installing = wsm_core::setup_state::install_media_wanted(&config.data_dir()) == Some(true);
+    let cache = if installing { "unsafe" } else { "writeback" };
     args.extend([
         "-drive".into(),
         format!(
-            "id=MacHDD,if=none,format=qcow2,cache=writeback,aio=threads,detect-zeroes=on,l2-cache-size=32M,file={}",
+            "id=MacHDD,if=none,format=qcow2,cache={cache},aio=threads,discard=unmap,detect-zeroes=unmap,l2-cache-size=32M,file={}",
             fmt_path(&config.vm.disk_image)
         ),
-        "-device".into(),
-        if use_reims_vgpu {
-            format!("ide-hd,bus={hdd_bus},drive=MacHDD,rotation_rate=1")
-        } else {
-            format!("ide-hd,bus={hdd_bus},drive=MacHDD")
-        },
     ]);
+    // What macOS deletes leaves the image file again: macOS sends TRIM to any VirtIO disk that
+    // takes it, but over SATA only to a disk that calls itself an Apple SSD.
+    if virtio_disk {
+        let mut device = String::from("virtio-blk-pci,drive=MacHDD");
+        if use_reims_vgpu {
+            device.push_str(",addr=0x8");
+        }
+        // Not for QEMU on Windows: there, the thread made some reads wait 1 to 15 ms instead of
+        // 0.1 ms, and reading the same files took up to twice as long.
+        if config.vm.enable_iothreads && (host_os == HostOs::Linux || is_wsl_kvm) {
+            args.extend(["-object".into(), "iothread,id=iothread-disk0".into()]);
+            device.push_str(",iothread=iothread-disk0");
+        }
+        args.extend(["-device".into(), device]);
+    } else {
+        args.extend([
+            "-device".into(),
+            format!("ide-hd,bus={hdd_bus},drive=MacHDD,rotation_rate=1,model={SATA_DISK_MODEL}"),
+        ]);
+    }
     args.extend(work_disk_args(config, &fmt_path));
 
     // 5. Display / vGPU: reims-graphics-pci (Metal 3 -> Vulkan, 60 Hz) or vmware-svga fallback
@@ -536,8 +556,9 @@ pub fn build_macos_qemu_command_with_graphics(
         args.extend(setup_stick_args(&fmt_path(&stick)));
     }
 
-    // 10. Host folders are not passed to QEMU: macOS has no 9p / virtiofs client. They are served
-    // by wsmd's host bridge over WebDAV and mounted by orchard-agent at /Volumes/Host.
+    // 10. Host folders are not passed to QEMU: QEMU for Windows has no 9p or virtiofs device.
+    // They are served by wsmd's host bridge over WebDAV and mounted by orchard-agent at
+    // /Volumes/Host.
 
     // 11. QMP Control Socket (pause/resume, hotplug, dynamic localhost port forwarding).
     // A private AF_UNIX socket, never a TCP port: QMP has no authentication.
@@ -580,6 +601,10 @@ fn work_disk_args(config: &WsmConfig, fmt_path: &dyn Fn(&std::path::Path) -> Str
     ]
 }
 
+/// Name of the emulated SATA disk. macOS trims SATA disks only when the name starts with
+/// `APPLE SSD`.
+const SATA_DISK_MODEL: &str = "APPLE SSD SM1024G";
+
 /// Installer media to attach, if macOS has not been installed onto the disk yet: the configured
 /// `vm.install_media`, else the recovery image fetched by `wsm setup --download`.
 fn select_install_media(config: &WsmConfig) -> Option<PathBuf> {
@@ -589,16 +614,22 @@ fn select_install_media(config: &WsmConfig) -> Option<PathBuf> {
 /// [`select_install_media`] with an explicit data folder. While `wsm install-os` keeps a setup
 /// state file, that state decides (attached until the first-boot setup starts, so a failed
 /// install whose disk already grew keeps its recovery image); without one, a disk below 2 GiB
-/// counts as not installed yet.
+/// counts as not installed yet. The first-boot setup's own boot disk always needs it.
 fn select_install_media_in(config: &WsmConfig, data_dir: &std::path::Path) -> Option<PathBuf> {
-    let wanted = wsm_core::setup_state::install_media_wanted(data_dir).unwrap_or_else(|| {
-        std::fs::metadata(&config.vm.disk_image)
-            .map(|m| m.len() < FRESH_DISK_MAX_BYTES)
-            .unwrap_or(true)
-    });
+    let wanted = wsm_core::setup_state::active_recovery_boot_image(data_dir).is_some()
+        || wsm_core::setup_state::install_media_wanted(data_dir).unwrap_or_else(|| {
+            std::fs::metadata(&config.vm.disk_image)
+                .map(|m| m.len() < FRESH_DISK_MAX_BYTES)
+                .unwrap_or(true)
+        });
     if !wanted {
         return None;
     }
+    find_install_media(config, data_dir)
+}
+
+/// The installer media on this host, whether or not the VM needs it now.
+pub fn find_install_media(config: &WsmConfig, data_dir: &std::path::Path) -> Option<PathBuf> {
     if let Some(media) = config.vm.install_media.as_ref().filter(|p| p.is_file()) {
         return Some(media.clone());
     }
@@ -664,9 +695,9 @@ mod tests {
         assert!(cmd.contains("accel=whpx,kernel-irqchip=off"));
         assert!(cmd.contains("isa-applesmc,osk=<apple-smc-key>"), "key must be masked: {cmd}");
         assert!(spec.args.iter().any(|a| a.starts_with("isa-applesmc,osk=") && !a.contains('<')));
-        assert!(!cmd.contains("virtio-balloon-pci"), "macOS has no balloon driver");
+        assert!(!cmd.contains("virtio-balloon-pci"));
         assert!(cmd.contains("dsound,id=audio0"));
-        assert!(cmd.contains("iothread,id=iothread-disk0"));
+        assert!(!cmd.contains("iothread"), "slower on Windows: {cmd}");
         assert!(cmd.contains("hostfwd=tcp:127.0.0.1:4444-:4444"));
         let qmp = &spec.args[spec.args.iter().position(|a| a == "-qmp").unwrap() + 1];
         assert!(qmp.starts_with("unix:") && qmp.contains("qmp-47902.sock"), "{qmp}");
@@ -680,6 +711,29 @@ mod tests {
         let spec = build_macos_qemu_command(&cfg, HostOs::Windows, HypervisorKind::WslKvm);
         let qmp = &spec.args[spec.args.iter().position(|a| a == "-qmp").unwrap() + 1];
         assert_eq!(qmp, "unix:.orchard/run/qmp-47902.sock,server=on,wait=off");
+    }
+
+    #[test]
+    fn disk_thread_is_for_qemu_on_linux() {
+        let dir = std::env::temp_dir().join(format!("wsm-iothread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = WsmConfig::default();
+        cfg.vm.reims_rom = None;
+        cfg.vm.data_dir = Some(dir.clone());
+        cfg.vm.disk_image = dir.join("macos.qcow2");
+        let disk = std::fs::File::create(&cfg.vm.disk_image).unwrap();
+        disk.set_len(FRESH_DISK_MAX_BYTES).unwrap();
+        for (host, hypervisor, thread) in [
+            (HostOs::Windows, HypervisorKind::Whpx, false),
+            (HostOs::Windows, HypervisorKind::WslKvm, true),
+            (HostOs::Linux, HypervisorKind::Kvm, true),
+        ] {
+            let cmd = build_macos_qemu_command(&cfg, host, hypervisor).to_command_line();
+            assert!(cmd.contains("virtio-blk-pci,drive=MacHDD"), "{cmd}");
+            assert_eq!(cmd.contains("iothread=iothread-disk0"), thread, "{cmd}");
+        }
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -711,7 +765,7 @@ mod tests {
         assert!(cmd.contains("virtio-sound-pci,id=audio,audiodev=audio0,addr=0x7,streams=1"));
         assert!(cmd.contains("memory-backend-ram,id=ram"));
         assert!(cmd.contains("max-ram-below-4g=1G"));
-        assert!(cmd.contains("detect-zeroes=on,l2-cache-size=32M"));
+        assert!(cmd.contains("discard=unmap,detect-zeroes=unmap,l2-cache-size=32M"));
         assert!(cmd.contains("qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=8,p3=8"));
         assert!(!cmd.contains("virtio-balloon-pci"));
     }
@@ -810,7 +864,7 @@ mod tests {
             let cmd = build_macos_qemu_command(&cfg, os, hv).to_command_line();
             assert!(!cmd.contains(":3000-"), "{cmd}");
             assert!(!cmd.contains(":8080-"), "{cmd}");
-            assert!(!cmd.contains("virtio-9p"), "macOS cannot mount 9p: {cmd}");
+            assert!(!cmd.contains("virtio-9p"), "{cmd}");
             assert!(!cmd.contains("-fsdev"), "{cmd}");
         }
     }
@@ -875,20 +929,51 @@ mod tests {
         f.set_len(FRESH_DISK_MAX_BYTES + 1).unwrap();
         drop(f);
         let mut cfg = WsmConfig::default();
+        cfg.vm.data_dir = Some(dir.clone());
         cfg.vm.disk_image = disk;
         cfg.vm.install_media = None;
+        let command = |cfg: &WsmConfig| {
+            build_macos_qemu_command(cfg, HostOs::Windows, HypervisorKind::Whpx).to_command_line()
+        };
 
         // No state: the size rule says installed.
         assert_eq!(select_install_media_in(&cfg, &dir), None);
+        let cmd = command(&cfg);
+        assert!(cmd.contains("id=MacHDD,if=none,format=qcow2,cache=writeback,"), "{cmd}");
+        assert!(!cmd.contains("iothread"), "{cmd}");
+        assert!(cmd.contains("virtio-blk-pci,drive=MacHDD") && !cmd.contains(SATA_DISK_MODEL), "{cmd}");
+        cfg.vm.disk_bus = DiskBus::Sata;
+        let cmd = command(&cfg);
+        assert!(cmd.contains(SATA_DISK_MODEL) && !cmd.contains("virtio-blk-pci"), "{cmd}");
+        cfg.vm.disk_bus = DiskBus::Virtio;
         // An install in progress keeps the recovery image although the disk already grew.
         let mut st = SetupState::new(SetupMode::Automatic, "sequoia", 80, 1);
         st.enter(SetupStage::Installing, 2);
         save(&dir, &st).unwrap();
         assert_eq!(select_install_media_in(&cfg, &dir), Some(img.clone()));
-        // From the first-boot setup on, it is gone.
+        let cmd = command(&cfg);
+        assert!(cmd.contains("id=MacHDD,if=none,format=qcow2,cache=unsafe,"), "{cmd}");
+        assert!(cmd.contains(SATA_DISK_MODEL) && !cmd.contains("virtio-blk-pci"), "{cmd}");
+        // From the first-boot setup on, it is gone, and what macOS flushes reaches the drive.
         st.enter(SetupStage::FirstBootSetup, 3);
         save(&dir, &st).unwrap();
         assert_eq!(select_install_media_in(&cfg, &dir), None);
+        assert!(command(&cfg).contains("id=MacHDD,if=none,format=qcow2,cache=writeback,"));
+        // Only the setup's own boot disk brings it back, for the start that uses it.
+        let boot = wsm_core::setup_state::recovery_boot_image_path(&dir);
+        std::fs::create_dir_all(boot.parent().unwrap()).unwrap();
+        std::fs::write(&boot, b"img").unwrap();
+        // The setup above last moved in 1970: a disk it left behind must not start Recovery.
+        assert_eq!(select_install_media_in(&cfg, &dir), None);
+        assert!(!command(&cfg).contains("OpenCore-recovery.img"));
+        st.progress(0.1, "", wsm_core::setup_state::unix_now());
+        save(&dir, &st).unwrap();
+        assert_eq!(select_install_media_in(&cfg, &dir), Some(img.clone()));
+        let cmd = command(&cfg);
+        assert!(cmd.contains("OpenCore-recovery.img") && cmd.contains("drive=MacRecovery"), "{cmd}");
+        std::fs::remove_file(&boot).unwrap();
+        let cmd = command(&cfg);
+        assert!(!cmd.contains("OpenCore-recovery.img") && !cmd.contains("MacRecovery"), "{cmd}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

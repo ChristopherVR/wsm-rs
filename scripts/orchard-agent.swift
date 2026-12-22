@@ -29,7 +29,7 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--pty-exec" 
 // `ORCHARD_AGENT_PORT` overrides the listen port (used for side-by-side testing) and
 // `ORCHARD_AGENT_NO_PORT_MIRROR=1` disables host localhost port mirroring.
 
-let agentVersion = "2.2.2"
+let agentVersion = "2.2.3"
 let agentProtocol = 2
 let defaultAgentPort: UInt16 = 47901
 /// When this agent process started (Unix seconds). Reported by `ping` and `version` so the
@@ -1202,10 +1202,18 @@ func listForwardedPorts() -> [Int] {
     return ports
 }
 
-func fetchHostListeningPorts() -> [UInt16]? {
-    let (rc, body) = runCurl(
-        ["-sf", "-m", "3"], url: "\(bridgeBaseURL(port: bridgeDropsPort()))/host-ports",
-        timeout: 5)
+/// The host's listening ports. With `known` (the ports of the last answer), wsmd holds the
+/// request until they change, for up to `hostPortsWait` seconds.
+let hostPortsWait = 25
+
+func fetchHostListeningPorts(known: [UInt16]?) -> [UInt16]? {
+    var url = "\(bridgeBaseURL(port: bridgeDropsPort()))/host-ports"
+    var limit = 3
+    if let known = known {
+        url += "?wait=\(hostPortsWait)&known=" + known.map { String($0) }.joined(separator: ",")
+        limit = hostPortsWait + 5
+    }
+    let (rc, body) = runCurl(["-sf", "-m", String(limit)], url: url, timeout: TimeInterval(limit + 2))
     guard rc == 0,
           let bdata = body.data(using: .utf8),
           let obj = try? JSONSerialization.jsonObject(with: bdata) as? [String: Any],
@@ -1216,11 +1224,16 @@ func fetchHostListeningPorts() -> [UInt16]? {
 
 func startHostPortMirrorLoop() {
     DispatchQueue.global(qos: .utility).async {
+        var known: [UInt16]? = nil
         while true {
+            let asked = ProcessInfo.processInfo.systemUptime
             // This work item never returns, so drain the Foundation objects each pass creates
             // (curl's Process pipes, JSON parsing, strings) instead of letting them pile up.
             autoreleasepool {
-                if let hostPorts = fetchHostListeningPorts() {
+                let answer = fetchHostListeningPorts(known: known)
+                // After a failure, ask without waiting: wsmd may have been replaced.
+                known = answer
+                if let hostPorts = answer {
                     let desired = Set(hostPorts)
                     for p in desired {
                         _ = ensureLocalhostForward(port: p, pinned: false)
@@ -1233,7 +1246,9 @@ func startHostPortMirrorLoop() {
                     }
                 }
             }
-            Thread.sleep(forTimeInterval: 1.5)
+            // An older wsmd answers at once: keep the pace this loop always had.
+            let took = ProcessInfo.processInfo.systemUptime - asked
+            if took < 1.5 { Thread.sleep(forTimeInterval: 1.5 - took) }
         }
     }
 }

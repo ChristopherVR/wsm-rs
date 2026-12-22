@@ -64,6 +64,8 @@ struct InnerState {
     graphics: Option<GraphicsChoice>,
     /// Counts QEMU launches, so a watcher handles each launch's log once.
     launches: u64,
+    /// When the running QEMU last gave memory back to the host while macOS ran.
+    memory_released_at: Option<Instant>,
 }
 
 impl InnerState {
@@ -194,6 +196,7 @@ impl VmLifecycleManager {
                 usb_helper: None,
                 graphics: None,
                 launches: 0,
+                memory_released_at: None,
             })),
             transition: tokio::sync::Mutex::new(()),
             gpu_floor: RwLock::new(GpuFloor::Unknown),
@@ -495,6 +498,7 @@ impl VmLifecycleManager {
         guard.last_command = Some(spec);
         guard.graphics = Some(decision.choice);
         guard.launches += 1;
+        guard.memory_released_at = None;
         guard.started_at = Some(Instant::now());
         guard.state = VmState::Running;
         drop(guard);
@@ -529,9 +533,76 @@ impl VmLifecycleManager {
                 .context("QEMU control socket (QMP) is unreachable; VM not paused")?;
             qmp.pause_vm().await.context("QMP stop failed")?;
         }
-        self.inner.write().state = VmState::Paused;
+        let pid = {
+            let mut guard = self.inner.write();
+            guard.state = VmState::Paused;
+            guard.child.as_ref().and_then(Child::id)
+        };
         info!(vm = %self.config.vm.name, "VM paused");
+        // The WSL2 backend's child is the `wsl.exe` relay, not QEMU.
+        if backend == VmBackendKind::QemuWhpx
+            && self.config.vm.release_memory
+            && let Some(pid) = pid
+        {
+            self.release_memory(pid, VmState::Paused);
+        }
         Ok(())
+    }
+
+    /// Give the RAM a running macOS touched but does not use back to the host, if that is due
+    /// (see [`crate::memory::release_due`]). Cheap to call often.
+    pub fn release_unused_memory(&self) {
+        if !self.config.vm.release_memory {
+            return;
+        }
+        let pid = {
+            let mut guard = self.inner.write();
+            let pid = guard.child.as_ref().and_then(Child::id);
+            let (VmState::Running, VmBackendKind::QemuWhpx, Some(pid), Some(started)) =
+                (guard.state, guard.backend, pid, guard.started_at)
+            else {
+                return;
+            };
+            let Some(resident) = crate::memory::resident(pid) else {
+                return;
+            };
+            let since_release = guard.memory_released_at.map(|t| t.elapsed());
+            if !crate::memory::release_due(
+                started.elapsed(),
+                since_release,
+                resident,
+                self.config.vm.memory_mb,
+            ) {
+                return;
+            }
+            guard.memory_released_at = Some(Instant::now());
+            pid
+        };
+        self.release_memory(pid, VmState::Running);
+    }
+
+    /// Give QEMU's RAM back to the host (see [`crate::memory`]) if the VM is still in `state`.
+    /// It runs on its own: nothing waits for it, and macOS gets each page back when it touches
+    /// it.
+    fn release_memory(&self, pid: u32, state: VmState) {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            // Paused, resumed or stopped in the meantime.
+            let unchanged = {
+                let guard = inner.read();
+                guard.state == state && guard.child.as_ref().and_then(Child::id) == Some(pid)
+            };
+            if !unchanged {
+                return;
+            }
+            match crate::memory::release(pid) {
+                Ok(Some((before, after))) => {
+                    info!(?state, before_mb = before, after_mb = after, "offered the VM's memory to the host");
+                }
+                Ok(None) => {}
+                Err(e) => warn!(error = %e, "could not offer the VM's memory to the host"),
+            }
+        });
     }
 
     pub async fn resume(&self) -> Result<()> {

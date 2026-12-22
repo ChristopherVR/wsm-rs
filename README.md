@@ -285,7 +285,7 @@ For a site running on port 3000 on your host, open the URL directly.
 wsm safari http://localhost:3000
 ```
 
-Orchard starts or resumes macOS when needed. After the last app, shell, command and WebDriver session close, `wsmd` pauses the idle guest. Guest memory stays allocated while paused.
+Orchard starts or resumes macOS when needed. After the last app, shell, command and WebDriver session close, `wsmd` pauses the idle guest. On Windows, the host compresses the memory macOS does not use, which gives about 5 GB of the default 8 GB back; on Linux, the guest keeps it until it stops.
 
 ## Features
 

@@ -1,8 +1,36 @@
 //! Host TCP listening-port discovery for `GET /<token>/host-ports` (lets the guest forward
 //! `localhost:<port>` to host dev servers).
 
+use std::time::Duration;
+
 /// Well-known system ports, never offered to the guest.
 pub(super) const INTERNAL_EXCLUDED_PORTS: [u16; 5] = [22, 53, 135, 139, 445];
+
+/// How often a waiting `/host-ports` request looks at the ports again.
+pub(super) const WAIT_CHECK: Duration = Duration::from_secs(1);
+
+/// Longest time a `/host-ports` request may wait for a change.
+const MAX_WAIT: Duration = Duration::from_secs(25);
+
+/// The `wait` (seconds) and `known` (comma-separated ports) of a `/host-ports` query. Without
+/// both, or with anything that does not parse, the request is answered at once.
+pub(super) fn parse_wait(query: &str) -> (Duration, Option<Vec<u16>>) {
+    let value = |name: &str| {
+        query.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v))
+    };
+    let wait = value("wait").and_then(|v| v.parse().ok()).map_or(Duration::ZERO, Duration::from_secs);
+    let known = value("known").and_then(|v| {
+        let mut ports = v
+            .split(',')
+            .filter(|p| !p.is_empty())
+            .map(|p| p.parse::<u16>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        ports.sort_unstable();
+        ports.dedup();
+        Some(ports)
+    });
+    (wait.min(MAX_WAIT), known)
+}
 
 /// Highest instance index `wsm --import` hands out (see `next_instance_index` in wsm-cli).
 const MAX_INSTANCE_INDEX: u16 = 99;
@@ -135,6 +163,16 @@ fn raw_listening_ports() -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_needs_a_valid_list_of_known_ports() {
+        assert_eq!(parse_wait(""), (Duration::ZERO, None));
+        assert_eq!(parse_wait("wait=20&known=8080,3000,3000"), (Duration::from_secs(20), Some(vec![3000, 8080])));
+        assert_eq!(parse_wait("known=&wait=5"), (Duration::from_secs(5), Some(vec![])));
+        assert_eq!(parse_wait("wait=9999&known=1"), (MAX_WAIT, Some(vec![1])));
+        assert_eq!(parse_wait("wait=20&known=80,x").1, None);
+        assert_eq!(parse_wait("wait=-1&known=99999"), (Duration::ZERO, None));
+    }
 
     #[test]
     fn every_instance_block_is_excluded() {

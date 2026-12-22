@@ -49,7 +49,7 @@ wsm df -h /
 
 ## Shrink the image with `wsm compact`
 
-The `qcow2` file never shrinks on its own: space freed inside macOS stays allocated in the file. `wsm compact` rewrites the image to reclaim what it can:
+When you delete files in macOS, macOS sends TRIM to the disk and Orchard frees the space inside the `qcow2` file, so new data can reuse it. The file itself does not get smaller on Windows. `wsm compact` rewrites the image, which returns the space to the host and compresses the data:
 
 ```bash
 wsm stop
@@ -66,7 +66,7 @@ Things to know:
 
 - **Free space.** The conversion writes a full copy before the original is removed, so the host drive needs room for the compacted image.
 - **`qemu-img`.** It uses `qemu-img` next to the configured `qemu_binary`, then the one in the `reims-vgpu` runtime, then `qemu-img` on `PATH`.
-- **What it can reclaim.** Blocks that are unallocated or contain only zeros, plus whatever compression saves. Files deleted inside macOS leave their old data in place on the virtual disk, and Orchard does not pass TRIM or discard requests from macOS to the image, so deleting files in macOS frees much less in the image than it frees in macOS.
+- **What it can reclaim.** Blocks that are unallocated or contain only zeros, plus whatever compression saves. Files deleted while an Orchard version without TRIM ran the disk left their old data in the image, and `wsm compact` keeps that data.
 - **Compression is not permanent.** Data macOS writes after compaction is stored uncompressed, so the file grows again with use.
 
 ## What `wsm trim` really does
@@ -100,9 +100,10 @@ Some of these changes reduce disk activity (no Spotlight index, no automatic upd
 
 The VM's memory is set by `[vm] memory_mb` (default 8192 MiB; change it with `wsm resources --memory <MiB>`). How it behaves:
 
-- **Idle auto-pause** stops the VM's vCPUs after `idle_pause_secs` (default 300) with nothing using macOS. It saves CPU, not memory.
-- **No memory reclamation while running or paused.** macOS has no VirtIO balloon driver, so Orchard does not attach a balloon device, and the host cannot take RAM back from a running or paused VM.
-- **To release the RAM**, stop the VM: `wsm stop`, `wsm --shutdown`, or automatically with `idle_shutdown_secs` (shut down after the VM has been paused that long).
+- **Idle auto-pause** stops the VM's vCPUs after `idle_pause_secs` (default 300) with nothing using macOS.
+- **On Windows**, Orchard offers the memory macOS does not use to the host, when it is paused and also while it runs. Windows compresses it.
+- **On Linux**, a running or paused VM keeps its RAM.
+- **To release all of the RAM**, stop the VM: `wsm stop`, `wsm --shutdown`, or automatically with `idle_shutdown_secs` (shut down after the VM has been paused that long).
 - With `reims-vgpu` on a Linux host, guest RAM is allocated up front when the VM starts.
 
 See [Idle auto-pause and memory](config.md#idle-auto-pause-and-memory).
@@ -113,7 +114,7 @@ Besides the disk image, the data folder (`%LOCALAPPDATA%\wsm-rs\wsm\data` on Win
 
 | Folder | Contents | Safe to delete? |
 |---|---|---|
-| `runtime/recovery` | The macOS recovery image (`BaseSystem.dmg`) and its bootable conversion (`BaseSystem.img`) | Only used while a disk is still empty (under 2 GiB). Delete after macOS is installed; `wsm install-os` (`wsm --install`) fetches it again. |
+| `runtime/recovery` | The macOS recovery image (`BaseSystem.dmg`) and its bootable conversion (`BaseSystem.img`) | Used while a disk is still empty (under 2 GiB), and by the first-boot setup and `wsm repair` to start macOS Recovery. You can delete it after macOS is installed: `wsm repair` then uses the Recovery on the macOS disk, and `wsm install-os` (`wsm --install`) fetches the image again. |
 | `drops/to-macos` | Copies of files you dropped onto macOS windows | Yes, while no drop is in progress. Not cleaned automatically. |
 | `drops/from-macos` | Files dragged or copied out of macOS | Yes, once you have pasted or dropped them where you want them. Not cleaned automatically. |
 | `cache/shaders`, `icons` | Shader cache and extracted app icons | Yes; they are rebuilt. |

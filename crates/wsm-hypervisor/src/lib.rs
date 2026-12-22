@@ -7,6 +7,7 @@
 
 pub mod keys;
 pub mod lifecycle;
+pub mod memory;
 pub mod qemu;
 pub mod qmp;
 pub mod usb;

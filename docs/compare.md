@@ -71,8 +71,8 @@ For everyday use, see [Basic commands](basic-commands.md).
 | Installing guest software | The distribution's package manager | `wsm install` for `.dmg`, `.pkg`, `.app`, `.zip` and `.xip` from the host, or anything inside macOS |
 | GPU acceleration | GPU compute and Direct3D-backed Mesa | Metal only with the separately installed third-party `reims-vgpu` QEMU device ([details](gpu.md)) |
 | Hardware passthrough | USB through usbipd-win | `wsm devices`: audio output, microphone, Bluetooth, webcam and USB devices by VID:PID ([details](devices.md)) |
-| Idle behavior | The VM shuts down after a timeout and its memory is returned over time | The VM pauses after 300 s idle (`idle_pause_secs`), using no CPU, but keeps its memory; `idle_shutdown_secs` can stop it later to free the memory |
-| Memory reclaim while running | Yes | No: macOS has no VirtIO balloon driver |
+| Idle behavior | The VM shuts down after a timeout and its memory is returned over time | The VM pauses after 300 s idle (`idle_pause_secs`) and uses no CPU. On Windows, the host compresses its memory. `idle_shutdown_secs` can stop it later to free all of it |
+| Memory reclaim while running | Yes | Windows hosts: yes, by letting Windows compress what macOS does not use ([details](config.md#idle-auto-pause-and-memory)). Linux hosts: no |
 | Disk format | `ext4.vhdx` | `macos.qcow2`, compacted with `wsm compact` ([details](disk-space.md)) |
 | Backup and clone | `--export` / `--import` | `--export` / `--import` (`.tar` or `.qcow2`) |
 | Licensing of the guest | Each distribution's own licenses | Apple's macOS license, which only permits running macOS on Apple-branded hardware ([details](legal.md)) |

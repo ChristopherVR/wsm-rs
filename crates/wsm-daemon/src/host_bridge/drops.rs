@@ -16,10 +16,21 @@ pub(super) async fn handle(
         if method != Method::GET && method != Method::HEAD {
             return status(StatusCode::METHOD_NOT_ALLOWED);
         }
-        let excluded = state.excluded_ports.clone();
-        let ports = tokio::task::spawn_blocking(move || ports::listening_host_ports(&excluded))
-            .await
-            .unwrap_or_default();
+        // `?known=80,443&wait=25`: answer when the ports differ from the ones macOS already has,
+        // or after `wait` seconds. The agent then needs one request per change, not one every
+        // 1.5 s, each of which starts a `curl` in macOS.
+        let (wait, known) = ports::parse_wait(req.uri().query().unwrap_or_default());
+        let deadline = tokio::time::Instant::now() + wait;
+        let ports = loop {
+            let excluded = state.excluded_ports.clone();
+            let ports = tokio::task::spawn_blocking(move || ports::listening_host_ports(&excluded))
+                .await
+                .unwrap_or_default();
+            if known.as_ref() != Some(&ports) || tokio::time::Instant::now() >= deadline {
+                break ports;
+            }
+            tokio::time::sleep(ports::WAIT_CHECK).await;
+        };
         let body = serde_json::json!({ "ports": ports }).to_string();
         let mut r = Response::new(full(body));
         r.headers_mut()

@@ -411,7 +411,7 @@
   "Opened {} in the iOS Simulator.": "{} ouvert dans le simulateur iOS.",
   "Opening Safari ({}) in Seamless App-Only Mode...": "Ouverture de Safari ({}) dans une fenêtre intégrée sans afficher le bureau de macOS...",
   "Opening borderless native macOS display window ({})...": "Ouverture de la fenêtre d'affichage native sans bordure macOS ({})...",
-  "Opening native macOS display (use Disk Utility to erase the {} GiB QEMU HARDDISK as APFS, then Install macOS).": "Ouverture de la fenêtre macOS. Dans Utilitaire de disque, effacez QEMU HARDDISK de {} GiB au format APFS, puis sélectionnez « Installer macOS ».",
+  "Opening native macOS display (use Disk Utility to erase the {} GiB APPLE SSD SM1024G as APFS, then Install macOS).": "Ouverture de la fenêtre macOS. Dans Utilitaire de disque, effacez APPLE SSD SM1024G de {} GiB au format APFS, puis sélectionnez « Installer macOS ».",
   "Opening the Apple Account sign-in in System Settings...": "Ouverture de la connexion au compte Apple dans Réglages Système...",
   "Optional USB VID:PID (e.g. 8087:0033) for bluetooth or webcam passthrough": "VID:PID USB facultatif (ex. 8087:0033) pour l’accès direct au Bluetooth ou à la webcam",
   "Optional macOS sudo password for disabling system-level daemons (e.g. PerfPowerServices)": "Mot de passe sudo macOS facultatif pour désactiver des services système (ex. PerfPowerServices)",
