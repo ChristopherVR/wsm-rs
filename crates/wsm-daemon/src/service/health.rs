@@ -120,6 +120,8 @@ impl WsmDaemon {
         let mut offset = 0;
         let mut pressure = Pressure::default();
         let mut handled = false;
+        // A recovery macOS has not shut down for yet, and how often it was asked.
+        let mut pending: Option<(GpuAction, u32)> = None;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let st = self.vm.status();
@@ -129,6 +131,7 @@ impl WsmDaemon {
                 offset = 0;
                 pressure = Pressure::default();
                 handled = false;
+                pending = None;
             }
             if !matches!(st.state, VmState::Running | VmState::Error) {
                 pressure = Pressure::default();
@@ -159,6 +162,10 @@ impl WsmDaemon {
                 } else {
                     pressure = Pressure::default();
                 }
+            }
+            if let Some((action, asked)) = pending {
+                pending = self.recover_from_gpu_fault(launch, action, asked).await;
+                continue;
             }
             if handled || graphics != Some(GraphicsChoice::Reims) {
                 continue;
@@ -203,17 +210,40 @@ impl WsmDaemon {
             if matches!(action, GpuAction::Nothing | GpuAction::TellUser) {
                 continue;
             }
-            if self.vm.status().state == VmState::Running && !self.health_shutdown(launch).await {
-                continue;
+            pending = self.recover_from_gpu_fault(launch, action, 0).await;
+        }
+    }
+
+    /// Shut macOS down after a GPU fault and start it again when `action` says so. Returns what
+    /// is still to do when macOS did not shut down: it stays on a dead GPU until it does.
+    async fn recover_from_gpu_fault(
+        &self,
+        launch: u64,
+        action: GpuAction,
+        asked: u32,
+    ) -> Option<(GpuAction, u32)> {
+        if self.vm.status().state == VmState::Running && !self.health_shutdown(launch).await {
+            if self.vm.launched_graphics().1 != launch {
+                return None;
             }
-            if action != GpuAction::Shutdown
-                && self.vm.launched_graphics().1 == launch
-                && matches!(self.vm.status().state, VmState::Stopped | VmState::Error)
-                && let Err(e) = self.vm.start().await
-            {
-                warn!(error = %e, "restart after GPU fault failed");
+            let asked = asked + 1;
+            if !force_stop_after(asked, self.config.uses_macos27()) {
+                return Some((action, asked));
+            }
+            warn!("macOS did not shut down after its GPU was lost; closing QEMU");
+            if let Err(e) = self.vm.stop(true).await {
+                warn!(error = %e, "could not stop macOS after a GPU fault");
+                return Some((action, asked));
             }
         }
+        if action != GpuAction::Shutdown
+            && self.vm.launched_graphics().1 == launch
+            && matches!(self.vm.status().state, VmState::Stopped | VmState::Error)
+            && let Err(e) = self.vm.start().await
+        {
+            warn!(error = %e, "restart after GPU fault failed");
+        }
+        None
     }
 
     /// Ask for an orderly stop only. Do not use the normal stop timeout's kill path.
@@ -221,18 +251,26 @@ impl WsmDaemon {
         if self.vm.launched_graphics().1 != launch {
             return false;
         }
+        let mut button = None;
         if !self.request_guest_shutdown().await
             && self.vm.launched_graphics().1 == launch
             && let Ok(mut qmp) = QmpClient::connect(&self.vm.qmp_endpoint()).await
         {
             let _ = qmp.system_powerdown().await;
+            button = Some(qmp);
         }
-        for _ in 0..90 {
+        for second in 0..90 {
             if self.vm.launched_graphics().1 != launch {
                 return false;
             }
             if matches!(self.vm.status().state, VmState::Stopped | VmState::Error) {
                 return true;
+            }
+            // macOS 15 and later ignore the power button; see `hold_shutdown_keys`.
+            if second == 10
+                && let Some(mut qmp) = button.take()
+            {
+                let _ = qmp.hold_shutdown_keys().await;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -241,11 +279,24 @@ impl WsmDaemon {
     }
 }
 
+/// Whether to stop QEMU after macOS ignored `asked` shutdown requests on a dead GPU. The
+/// experimental macOS 27 build is only ever asked: a cut-off write there can cost the build.
+fn force_stop_after(asked: u32, macos27: bool) -> bool {
+    asked >= 3 && !macos27
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
 
+    #[test]
+    fn a_hung_guest_is_stopped_only_after_three_requests() {
+        assert!(!force_stop_after(1, false));
+        assert!(!force_stop_after(2, false));
+        assert!(force_stop_after(3, false));
+        assert!(!force_stop_after(30, true));
+    }
     #[test]
     fn scan_detects_buried_split_and_newer_faults() {
         let mut data = vec![0xff; 65530];

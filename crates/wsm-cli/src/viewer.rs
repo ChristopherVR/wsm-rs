@@ -82,6 +82,26 @@ fn affects_view(crop: Option<CropRect>, damage: CropRect) -> bool {
     !damage.is_empty() && crop.is_none_or(|c| c.intersect(&damage).is_some())
 }
 
+/// The points that a changed area of pixels touches.
+#[cfg(any(windows, test))]
+fn to_points(r: CropRect, density: u32) -> CropRect {
+    let (x, y) = (r.x / density, r.y / density);
+    if r.is_empty() {
+        return CropRect::new(x, y, 0, 0);
+    }
+    CropRect::new(x, y, (r.x + r.w).div_ceil(density) - x, (r.y + r.h).div_ceil(density) - y)
+}
+
+/// Copy the top-left `width` x `rows` points of a picture with `density` pixels per point.
+#[cfg(any(windows, test))]
+fn snapshot_points(px: &[u8], px_w: usize, density: usize, width: usize, rows: usize, out: &mut Vec<u8>) {
+    out.resize(width * rows * 4, 0);
+    for (i, p) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let off = (i / width * density * px_w + i % width * density) * 4;
+        p.copy_from_slice(&px[off..off + 4]);
+    }
+}
+
 #[cfg(any(windows, test))]
 fn repaint_overlay(last: Option<CropRect>, source: CropRect, damage: CropRect) -> bool {
     last != Some(source) || affects_view(Some(source), damage)
@@ -100,6 +120,131 @@ fn caption_snapshot_rows(height: usize) -> usize {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
+/// This process's macOS window is out of sight behind the full-screen host desktop: keep the last
+/// picture and send no input.
+#[cfg(windows)]
+static PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static INPUT_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn input_blocked() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    PARKED.load(SeqCst) || HELD.load(SeqCst) || INPUT_OFF.load(SeqCst)
+}
+
+/// The host desktop is opening, sliding in or in front: this app's part of the macOS screen shows
+/// Windows instead. Show the app's last clear picture, never that one.
+#[cfg(windows)]
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static HELD_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While the host desktop is shared: whether window `mine` is off screen or below it, in any size.
+#[cfg(any(windows, test))]
+fn host_desktop_covers(windows: &[crate::agent_client::GuestWindowInfo], mine: Option<u32>) -> bool {
+    let above = windows.iter().take_while(|w| Some(w.id) != mine);
+    match mine {
+        Some(id) if windows.iter().any(|w| w.id == id) => {
+            above.into_iter().any(|w| w.layer == 0 && w.owner == "Screen Sharing")
+        }
+        _ => true,
+    }
+}
+
+/// macOS shows the full-screen host desktop (`wsm host-desktop`), which has its own Space, so
+/// normal app windows are not on screen.
+#[cfg(any(windows, test))]
+pub(crate) fn host_desktop_in_front(windows: &[crate::agent_client::GuestWindowInfo], helper: Option<&str>) -> bool {
+    windows
+        .iter()
+        // The helper that uses the desktop can have a window of its own on it.
+        .find(|w| w.layer == 0 && Some(w.owner.as_str()) != helper)
+        .is_some_and(|w| w.owner == "Screen Sharing" && w.x == 0 && w.y == 0 && w.w >= 1024 && w.h >= 600)
+}
+
+/// A notification area icon, with a message when it appears, while a Mac app's helper can
+/// use this PC: `(helper, app)`, or None to remove it.
+#[cfg(windows)]
+fn sharing_notice(hwnd: isize, on: Option<(&str, &str)>) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Shell::{
+        NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HICON, ICON_SMALL, IDI_APPLICATION, LoadIconW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+    };
+    fn fill(buf: &mut [u16], text: &str) {
+        let room = buf.len() - 1;
+        for (slot, c) in buf[..room].iter_mut().zip(text.encode_utf16()) {
+            *slot = c;
+        }
+    }
+    let hwnd = HWND(hwnd as *mut _);
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    unsafe {
+        let Some((helper, app)) = on else {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            return;
+        };
+        let mut icon = 0usize;
+        SendMessageTimeoutW(hwnd, WM_GETICON, WPARAM(ICON_SMALL as usize), LPARAM(0), SMTO_ABORTIFHUNG, 500, Some(&mut icon));
+        data.hIcon = if icon != 0 { HICON(icon as *mut _) } else { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
+        data.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        fill(&mut data.szTip, &tr!("{} can see and control this PC", helper));
+        fill(&mut data.szInfoTitle, &tr!("{} can see and control this PC", helper));
+        fill(&mut data.szInfo, &tr!("Orchard shares your main display while {} runs. Close {} or {} to stop.", helper, helper, app));
+        let _ = Shell_NotifyIconW(NIM_ADD, &data);
+    }
+}
+
+/// While `wsm host-desktop` shares this PC's desktop, keep this process's windows out of the
+/// captured picture, so macOS does not see itself. They stay visible on the real screen.
+#[cfg(windows)]
+fn hide_from_host_desktop(port: u16, desktop_view: Option<crate::agent_client::AgentClient>) {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn apply(hwnd: HWND, hide: LPARAM) -> BOOL {
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == std::process::id() {
+                let _ = SetWindowDisplayAffinity(hwnd, if hide.0 != 0 { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+            }
+        }
+        true.into()
+    }
+
+    std::thread::spawn(move || {
+        let mut hidden = false;
+        loop {
+            let shared = wsm_daemon::host_desktop::is_shared(port);
+            // Repeated while shared: menus and popups open new windows.
+            if shared || hidden {
+                let _ = unsafe { EnumWindows(Some(apply), LPARAM(isize::from(shared))) };
+                hidden = shared;
+            }
+            // `wsm view` shows whatever is in front in macOS. While that is the host desktop, its
+            // input would move the real pointer, which moves the macOS one, and so on.
+            if let Some(agent) = &desktop_view {
+                let front = shared && agent.window_stack().is_ok_and(|s| host_desktop_in_front(&s.windows, None));
+                INPUT_OFF.store(front, std::sync::atomic::Ordering::SeqCst);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
+}
+
 pub(crate) fn viewer_config() -> wsm_core::WsmConfig {
     let path = crate::CONFIG_PATH.get().cloned().unwrap_or_else(wsm_core::default_config_path);
     wsm_core::WsmConfig::load_or_default(&path).unwrap_or_default()
@@ -276,7 +421,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE, SetProcessDpiAwarenessContext,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         DragDetect, GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL,
@@ -288,8 +433,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_DBLCLKS, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyWindow,
-        DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetForegroundWindow,
-        GetSystemMetrics, GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
+        DispatchMessageW, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetCursorPos, GetForegroundWindow,
+        GetMessageExtraInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
         HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT,
         HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW,
         IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, IsZoomed,
@@ -298,10 +443,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         SM_CYMAXTRACK, SM_CYSCREEN, SW_HIDE,
         SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor,
-        SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
-        WINDOW_EX_STYLE, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+        SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
+        WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
         WNDCLASSW, WM_ACTIVATE,
-        WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
+        WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ENTERSIZEMOVE,
         WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
         WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
@@ -324,9 +469,15 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         }
     }
 
-    // Enable Per-Monitor DPI v2 BEFORE creating any window so Windows never blurry-scales pixels
+    // Set BEFORE creating any window. macOS draws at 1x, so an app window works in macOS pixels
+    // and Windows scales it to each monitor: text gets the size it has in Windows apps, also when
+    // the window moves to a monitor with another scale. The full desktop scales itself.
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = SetProcessDpiAwarenessContext(if opts.seamless_app.is_some() {
+            DPI_AWARENESS_CONTEXT_UNAWARE
+        } else {
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        });
     }
 
     // Request 1 ms Windows multimedia timer resolution for smooth 60 Hz VNC streaming & input pacing
@@ -362,7 +513,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     _ => return Ok(()),
                 }
             } else {
-                match ag.launch_app(app_name, opts.seamless_url.as_deref()) {
+                let launched = match ag.launch_app(app_name, opts.seamless_url.as_deref()) {
+                    // No answer in time: macOS is still opening it.
+                    Err(e) if e.downcast_ref::<std::io::Error>().is_some() => Ok(None),
+                    other => other,
+                };
+                match launched {
                     Ok(Some(win)) => {
                         tracked_win_id = Some(win.id);
                         tracked_owner = Some(win.owner.clone());
@@ -370,7 +526,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     }
                     Ok(None) => {
                         let mut found = None;
-                        for _ in 0..20 {
+                        // Right after macOS has started, a large app needs far longer than usual.
+                        let asked = Instant::now();
+                        while asked.elapsed() < Duration::from_secs(90) {
                             std::thread::sleep(Duration::from_millis(250));
                             if let Ok(Some(win)) = ag.get_window(app_name) {
                                 tracked_win_id = Some(win.id);
@@ -443,8 +601,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     // ServerInit
     let mut init_hdr = [0u8; 24];
     stream.read_exact(&mut init_hdr)?;
-    let init_w = u16::from_be_bytes([init_hdr[0], init_hdr[1]]) as u32;
-    let init_h = u16::from_be_bytes([init_hdr[2], init_hdr[3]]) as u32;
+    let init_px_w = (u16::from_be_bytes([init_hdr[0], init_hdr[1]]) as u32).max(640);
+    let init_px_h = (u16::from_be_bytes([init_hdr[2], init_hdr[3]]) as u32).max(480);
+    // Everything but the picture itself is in macOS points, as macOS reports its windows.
+    let density = crate::agent_client::display_density(opts.agent_addr.as_deref(), init_px_w);
+    let (init_w, init_h) = (init_px_w / density, init_px_h / density);
     let name_len =
         u32::from_be_bytes([init_hdr[20], init_hdr[21], init_hdr[22], init_hdr[23]]) as usize;
     let mut name_buf = vec![0u8; name_len];
@@ -472,8 +633,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     }
 
     struct FrameState {
+        // In points. `pixels` holds `density` pixels per point: 2 on a Retina display.
         width: u32,
         height: u32,
+        density: u32,
+        px_w: u32,
+        px_h: u32,
         pixels: Vec<u8>,
         crop: Option<CropRect>,
         // Only the title bar rows needed by hit_caption.
@@ -501,6 +666,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         overlay_damage: CropRect,
         // Active macOS dropdown/context menu popups (layer >= 20)
         active_popups: Vec<PopupWin>,
+        // Floating panels of the helper that uses the host desktop, and the bars seen in them.
+        helper_panels: Vec<CropRect>,
+        helper_bars: Vec<CropRect>,
         // Live edge-resize state (WSM pattern: real HID edge-drag + anchor_right, zero stretch)
         in_size_move: bool,
         pre_move_size: (i32, i32),
@@ -518,6 +686,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
     enum InputEv {
         Pointer { mask: u8, x: u16, y: u16 },
+        /// The user points at a helper's bar, which stays usable while the host desktop is in front.
+        Bar { mask: u8, x: u16, y: u16 },
         Key { down: bool, keysym: u32 },
         DelayMs(u64),
     }
@@ -828,9 +998,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     });
 
     let fb = Arc::new(Mutex::new(FrameState {
-        width: init_w.max(640),
-        height: init_h.max(480),
-        pixels: vec![0u8; (init_w.max(640) as usize) * (init_h.max(480) as usize) * 4],
+        width: init_w,
+        height: init_h,
+        density,
+        px_w: init_px_w,
+        px_h: init_px_h,
+        pixels: vec![0u8; (init_px_w as usize) * (init_px_h as usize) * 4],
         crop: init_crop_rect,
         last_crop_w: 0,
         last_crop_h: 0,
@@ -851,6 +1024,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         menu_focus: MenuFocus::default(),
         overlay_damage: CropRect::default(),
         active_popups: Vec::new(),
+        helper_panels: Vec::new(),
+        helper_bars: Vec::new(),
         in_size_move: false,
         pre_move_size: (0, 0),
         sizing_edge: 0,
@@ -891,7 +1066,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         is_seamless,
         borderless: !opts.windows_frame,
         use_dcomp,
-        fb_dims: AtomicU64::new(pack_dims(init_w.max(640), init_h.max(480))),
+        fb_dims: AtomicU64::new(pack_dims(init_w, init_h)),
     });
 
     let send_macos_chord = |tx: &Sender<InputEv>, keysyms: &[u32]| {
@@ -921,12 +1096,13 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     let fb_writer = Arc::clone(&fb);
     let frame_tx_reader = frame_tx.clone();
     std::thread::spawn(move || {
+        let mut held_ptr = (0u8, 0u16, 0u16);
         // Request full screen initially + incremental full screen afterwards: QEMU VNC only transmits
         // changed rects, so this costs zero extra bandwidth while keeping the macOS menu bar strip
         // (y=0..32) and any dropdown menu popups (layer 101) fresh at 60 FPS!
         let (fw, fh) = {
             let g = fb_writer.lock().unwrap_or_else(|e| e.into_inner());
-            (g.width as u16, g.height as u16)
+            (g.px_w as u16, g.px_h as u16)
         };
         let _ = writer_stream.write_all(&build_fb_update_req(false, 0, 0, fw, fh));
 
@@ -936,15 +1112,32 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         ready.recv(&input_rx);
         ready.recv(&frame_rx);
         loop {
-            if fb_writer.lock().unwrap_or_else(|e| e.into_inner()).closed {
-                break;
-            }
+            let density = {
+                let g = fb_writer.lock().unwrap_or_else(|e| e.into_inner());
+                if g.closed {
+                    break;
+                }
+                g.density as u16
+            };
             let mut did_work = false;
             let mut latest_ptr: Option<(u8, u16, u16)> = None;
             while let Ok(ev) = input_rx.try_recv() {
                 did_work = true;
                 match ev {
-                    InputEv::Pointer { mask, x, y } => {
+                    // The host desktop is in front in macOS: this input is not for it.
+                    InputEv::Pointer { .. } if input_blocked() => {
+                        latest_ptr = None;
+                        if held_ptr.0 != 0 {
+                            held_ptr.0 = 0;
+                            if write_ptr(&mut writer_stream, 0, held_ptr.1, held_ptr.2).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    InputEv::Key { down: true, .. } if input_blocked() => {}
+                    InputEv::Pointer { mask, x, y } | InputEv::Bar { mask, x, y } => {
+                        let (x, y) = (x.saturating_mul(density), y.saturating_mul(density));
+                        held_ptr = (mask, x, y);
                         if let Some((pm, px, py)) = latest_ptr
                             && pm != mask
                             && write_ptr(&mut writer_stream, pm, px, py).is_err()
@@ -996,7 +1189,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 // so 60 Hz QEMU updates + 2 ms GPU-interrupt kicks stream at full frame rate.
                 let (fw, fh) = {
                     let g = fb_writer.lock().unwrap_or_else(|e| e.into_inner());
-                    (g.width as u16, g.height as u16)
+                    (g.px_w as u16, g.px_h as u16)
                 };
                 if writer_stream
                     .write_all(&build_fb_update_req(inc, 0, 0, fw, fh))
@@ -1038,18 +1231,21 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         let rw = u16::from_be_bytes([rh[4], rh[5]]) as u32;
                         let rh_px = u16::from_be_bytes([rh[6], rh[7]]) as u32;
                         let enc = i32::from_be_bytes([rh[8], rh[9], rh[10], rh[11]]);
-                        if ry < 48 {
+                        if ry < 96 {
                             top_band_touched = true;
                         }
 
                         if enc == -223 {
                             let mut g = fb_reader.lock().unwrap_or_else(|e| e.into_inner());
-                            g.width = rw.max(1);
-                            g.height = rh_px.max(1);
+                            g.px_w = rw.max(1);
+                            g.px_h = rh_px.max(1);
+                            g.density = crate::agent_client::usual_density(g.px_w);
+                            g.width = (g.px_w / g.density).max(1);
+                            g.height = (g.px_h / g.density).max(1);
                             shared_reader
                                 .fb_dims
                                 .store(pack_dims(g.width, g.height), Ordering::Relaxed);
-                            g.pixels = vec![0u8; (g.width as usize) * (g.height as usize) * 4];
+                            g.pixels = vec![0u8; (g.px_w as usize) * (g.px_h as usize) * 4];
                             g.dirty = true;
                             g.overlay_damage = CropRect::new(0, 0, g.width, g.height);
                         } else if enc == 1 {
@@ -1060,8 +1256,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             let sx = u16::from_be_bytes([src_xy[0], src_xy[1]]) as usize;
                             let sy = u16::from_be_bytes([src_xy[2], src_xy[3]]) as usize;
                             let mut g = fb_reader.lock().unwrap_or_else(|e| e.into_inner());
-                            let fw = g.width as usize;
-                            let fh = g.height as usize;
+                            let fw = g.px_w as usize;
+                            let fh = g.px_h as usize;
                             let w_px = (rw as usize)
                                 .min(fw.saturating_sub(rx as usize))
                                 .min(fw.saturating_sub(sx));
@@ -1079,7 +1275,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 g.pixels[off..off + w_px * 4]
                                     .copy_from_slice(&tmp[row * w_px * 4..(row + 1) * w_px * 4]);
                             }
-                            let damage = CropRect::new(rx, ry, w_px as u32, h_px as u32);
+                            let damage = to_points(CropRect::new(rx, ry, w_px as u32, h_px as u32), g.density);
                             g.overlay_damage = g.overlay_damage.union(&damage);
                             if affects_view(g.crop, damage) {
                                 g.dirty = true;
@@ -1089,9 +1285,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             // A rect larger than the whole framebuffer is a protocol violation:
                             // skip its payload instead of allocating up to 16 GiB for it.
                             let fb_bytes = {
-                                let (fw, fh) =
-                                    unpack_dims(shared_reader.fb_dims.load(Ordering::Relaxed));
-                                (fw as usize) * (fh as usize) * 4
+                                let g = fb_reader.lock().unwrap_or_else(|e| e.into_inner());
+                                (g.px_w as usize) * (g.px_h as usize) * 4
                             };
                             if byte_len > fb_bytes {
                                 let skip = if enc == 0 {
@@ -1158,8 +1353,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             };
 
                             let mut g = fb_reader.lock().unwrap_or_else(|e| e.into_inner());
-                            let fw = g.width as usize;
-                            let fh = g.height as usize;
+                            let fw = g.px_w as usize;
+                            let fh = g.px_h as usize;
                             for row in 0..(rh_px as usize) {
                                 let dst_y = (ry as usize) + row;
                                 if dst_y >= fh {
@@ -1178,7 +1373,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             }
                             // Keep the entire guest framebuffer current for popups and future
                             // crops. A clock tick or a change in another app need not re-blit ours.
-                            let damage = CropRect::new(rx, ry, rw, rh_px);
+                            let damage = to_points(CropRect::new(rx, ry, rw, rh_px), g.density);
                             g.overlay_damage = g.overlay_damage.union(&damage);
                             if affects_view(g.crop, damage) {
                                 g.dirty = true;
@@ -1189,9 +1384,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     // Detect macOS menu bar height and app menu span (between Apple logo and status icons)
                     if top_band_touched {
                         let mut g = fb_reader.lock().unwrap_or_else(|e| e.into_inner());
-                        let fw = g.width as usize;
-                        let fh = g.height as usize;
-                        if fw > 200 && fh > 100 && g.pixels.len() >= fw * fh * 4 {
+                        let fw = g.px_w as usize;
+                        let fh = g.px_h as usize;
+                        let d = g.density as usize;
+                        if fw > 200 * d && fh > 100 * d && g.pixels.len() >= fw * fh * 4 {
                             let mid_off = (fw + fw / 2) * 4;
                             let bg = [g.pixels[mid_off], g.pixels[mid_off + 1], g.pixels[mid_off + 2]];
                             let same = |off: usize| -> bool {
@@ -1200,10 +1396,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                     && (g.pixels[off + 2] as i32 - bg[2] as i32).abs() < 12
                             };
                             let mut bar_h = 0usize;
-                            while bar_h < fh.min(48) && same((bar_h * fw + fw / 2) * 4) {
+                            while bar_h < fh.min(48 * d) && same((bar_h * fw + fw / 2) * 4) {
                                 bar_h += 1;
                             }
-                            if bar_h >= 18 {
+                            if bar_h >= 18 * d {
                                 let mut runs: Vec<(usize, usize)> = Vec::new();
                                 let mut start: Option<usize> = None;
                                 for x in 0..(fw * 3 / 4) {
@@ -1224,20 +1420,20 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                         runs.push((sx, x - 1));
                                     }
                                 }
-                                if runs.len() >= 2 && runs[0].0 < 60 {
-                                    let x0 = (runs[0].1 + 10).min(fw.saturating_sub(1));
+                                if runs.len() >= 2 && runs[0].0 < 60 * d {
+                                    let x0 = (runs[0].1 + 10 * d).min(fw.saturating_sub(1));
                                     let mut x1 = runs[1].1;
                                     for r in &runs[2..] {
-                                        if r.0.saturating_sub(x1) >= 120 {
+                                        if r.0.saturating_sub(x1) >= 120 * d {
                                             break;
                                         }
                                         x1 = r.1;
                                     }
-                                    x1 = (x1 + 14).min(fw);
-                                    if x1 > x0 + 40 {
-                                        g.menubar_x0 = x0 as u32;
-                                        g.menubar_x1 = x1 as u32;
-                                        g.menubar_h = bar_h as u32;
+                                    x1 = (x1 + 14 * d).min(fw);
+                                    if x1 > x0 + 40 * d {
+                                        g.menubar_x0 = (x0 / d) as u32;
+                                        g.menubar_x1 = (x1 / d) as u32;
+                                        g.menubar_h = (bar_h / d) as u32;
                                     }
                                 }
                             }
@@ -1318,7 +1514,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         let instance_addr = opts.vnc_addr.clone();
         std::thread::spawn(move || {
             let mut missing_streak = 0u32;
-            let mut handoffs = crate::handoff::Handoffs::default();
+            let mut back_streak = 0u32;
+            let host_desktop_port = viewer_config().daemon.host_desktop_port();
+            let mut handoffs = crate::handoff::Handoffs::new(viewer_config().interop);
             let mut spawned_children: HashSet<u32> = HashSet::new();
             let mut last_stack_sig = String::new();
             let mut last_order = Vec::new();
@@ -1370,9 +1568,37 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     select_primary_window_index(&normal_wins, &app_lower)
                 };
 
+                let hold = wsm_daemon::host_desktop::is_shared(host_desktop_port)
+                    && host_desktop_covers(all_wins, my_pos.map(|i| normal_wins[i].id));
+                if HELD.load(Ordering::SeqCst) != hold {
+                    // Parked before the switch: the picture on screen is still the app's own.
+                    HELD_DRAWN.store(hold && PARKED.load(Ordering::SeqCst), Ordering::SeqCst);
+                    HELD.store(hold, Ordering::SeqCst);
+                    fb_track.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+                }
+
+                if let Some(helper) = crate::host_desktop::helper().filter(|_| !is_child_viewer) {
+                    let on = wsm_daemon::host_desktop::is_shared(host_desktop_port)
+                        && host_desktop_in_front(all_wins, Some(helper));
+                    let mut g = fb_track.lock().unwrap_or_else(|e| e.into_inner());
+                    let screen = (g.width, g.height);
+                    g.helper_panels = if on { crate::helper_bar::panels(all_wins, helper, screen) } else { Vec::new() };
+                }
+
                 if let Some(my_idx) = my_pos {
                     missing_streak = 0;
                     let win = normal_wins[my_idx];
+                    if PARKED.load(Ordering::SeqCst) {
+                        // Wait for the slide between Spaces to end, or its frames would show.
+                        back_streak += 1;
+                        if back_streak < 4 || (win.layer == 0 && host_desktop_in_front(all_wins, crate::host_desktop::helper())) {
+                            continue;
+                        }
+                        PARKED.store(false, Ordering::SeqCst);
+                        fb_track.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+                        let _ = frame_tx_track.send(false);
+                    }
+                    back_streak = 0;
                     let switched = current_wid != Some(win.id);
                     current_wid = Some(win.id);
                     app_lower = win.owner.to_ascii_lowercase();
@@ -1666,8 +1892,22 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     }
                 } else {
                     fb_track.lock().unwrap_or_else(|e| e.into_inner()).menu_focus.observe(poll_started, false);
+                    back_streak = 0;
+                    let shared = wsm_daemon::host_desktop::is_shared(host_desktop_port);
+                    if shared && host_desktop_in_front(all_wins, crate::host_desktop::helper()) {
+                        // Behind the host desktop, not closed.
+                        PARKED.store(true, Ordering::SeqCst);
+                        missing_streak = 0;
+                        continue;
+                    }
                     missing_streak += 1;
-                    let threshold = if is_child_viewer { 2 } else { 3 };
+                    let threshold = if shared || PARKED.load(Ordering::SeqCst) {
+                        15 // The slide between Spaces lists neither window for a moment.
+                    } else if is_child_viewer {
+                        2
+                    } else {
+                        3
+                    };
                     if missing_streak >= threshold {
                         fb_track.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
                         break;
@@ -1693,15 +1933,17 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         overlay.presented = None;
         let hwnd = overlay.hwnd;
         let CropRect { x: gx, y: gy, w: gw, h: gh } = source;
-        let (cw, ch) = {
+        let (cw, ch, density) = {
             let g = match fb.try_lock() {
                 Ok(g) => g,
                 Err(_) => return,
             };
-            let fw = g.width as usize;
-            let fh = g.height as usize;
-            let cw = (gw as usize).min(fw.saturating_sub(gx as usize));
-            let ch = (gh as usize).min(fh.saturating_sub(gy as usize));
+            let d = g.density as usize;
+            let (gx, gy, gw, gh) = (gx as usize * d, gy as usize * d, gw as usize * d, gh as usize * d);
+            let fw = g.px_w as usize;
+            let fh = g.px_h as usize;
+            let cw = gw.min(fw.saturating_sub(gx));
+            let ch = gh.min(fh.saturating_sub(gy));
             if cw == 0 || ch == 0 {
                 return;
             }
@@ -1711,14 +1953,14 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 scratch.resize(need, 0);
             }
             for row in 0..ch {
-                let src = ((gy as usize + row) * fw + gx as usize) * 4;
+                let src = ((gy + row) * fw + gx) * 4;
                 let dst = row * row_bytes;
                 if src + row_bytes <= g.pixels.len() && dst + row_bytes <= scratch.len() {
                     scratch[dst..dst + row_bytes]
                         .copy_from_slice(&g.pixels[src..src + row_bytes]);
                 }
             }
-            (cw, ch)
+            (cw, ch, d)
         };
 
         let mut bounds = RECT::default();
@@ -1726,7 +1968,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             return;
         }
         if let Some(dev) = dcomp_dev {
-            apply_opaque_and_round_corners(scratch, cw, ch, 8.0);
+            apply_opaque_and_round_corners(scratch, cw, ch, 8.0 * density as f64);
             if overlay.surf.is_none() {
                 overlay.surf = dev.create_surface(hwnd, cw as u32, ch as u32);
             }
@@ -1788,7 +2030,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         force: bool,
     ) -> bool {
         let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
-        let (src_w, src_h, anchor_right, edge_bg) = {
+        let (src_w, src_h, density, anchor_right, edge_bg) = {
+            let held = HELD.load(Ordering::SeqCst);
+            if PARKED.load(Ordering::SeqCst) && !held {
+                return false;
+            }
             let mut g = match shared.fb.try_lock() {
                 Ok(g) => g,
                 Err(_) => return false,
@@ -1799,20 +2045,33 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             g.dirty = false;
             let anchor_r = g.anchor_right;
 
-            if let Some(c) = g.crop {
-                let fw = g.width as usize;
-                let cw = (c.w as usize).min(fw.saturating_sub(c.x as usize));
-                let ch = (c.h as usize).min((g.height as usize).saturating_sub(c.y as usize));
-                if cw == 0 || ch == 0 {
+            if held {
+                let (w, h) = (g.clean_w * g.density, g.clean_h * g.density);
+                if HELD_DRAWN.swap(true, Ordering::SeqCst)
+                    || g.clean_px.is_empty()
+                    || g.clean_px.len() != (w * h * 4) as usize
+                {
                     return false;
                 }
+                scratch.clear();
+                scratch.extend_from_slice(&g.clean_px);
+                (w as i32, h as i32, g.density as i32, anchor_r, COLORREF(0x00ECECEC))
+            } else if let Some(c) = g.crop {
+                let d = g.density as usize;
+                let fw = g.px_w as usize;
+                let pt_w = (c.w as usize).min((g.width as usize).saturating_sub(c.x as usize));
+                let pt_h = (c.h as usize).min((g.height as usize).saturating_sub(c.y as usize));
+                if pt_w == 0 || pt_h == 0 {
+                    return false;
+                }
+                let (cw, ch) = (pt_w * d, pt_h * d);
                 let row_bytes = cw * 4;
                 let need = row_bytes * ch;
                 if scratch.len() != need {
                     scratch.resize(need, 0);
                 }
                 for row in 0..ch {
-                    let src = ((c.y as usize + row) * fw + c.x as usize) * 4;
+                    let src = ((c.y as usize * d + row) * fw + c.x as usize * d) * 4;
                     let dst = row * row_bytes;
                     if src + row_bytes <= g.pixels.len() && dst + row_bytes <= scratch.len() {
                         scratch[dst..dst + row_bytes]
@@ -1824,8 +2083,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 // to the window's uncovered background color (WSM histogram pattern) so overlapping
                 // windows (like a detaching Web Inspector) NEVER bleed through even for 1 frame!
                 if !g.cover_rects.is_empty() {
-                    let have_clean = g.clean_w == cw as u32
-                        && g.clean_h == ch as u32
+                    let have_clean = g.clean_w == pt_w as u32
+                        && g.clean_h == pt_h as u32
                         && g.clean_px.len() == need;
                     let mut fill = [236u8, 236, 236, 255];
                     if !have_clean {
@@ -1837,10 +2096,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             let mut col = 0usize;
                             while col < cw {
                                 let covered = g.cover_rects.iter().any(|rc| {
-                                    col >= rc.x0 as usize
-                                        && col < rc.x1 as usize
-                                        && row >= rc.y0 as usize
-                                        && row < rc.y1 as usize
+                                    let (x, y) = ((col / d) as u32, (row / d) as u32);
+                                    x >= rc.x0 && x < rc.x1 && y >= rc.y0 && y < rc.y1
                                 });
                                 if !covered {
                                     let off = (row * cw + col) * 4;
@@ -1860,10 +2117,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         }
                     }
                     for rc in &g.cover_rects {
-                        let x0 = (rc.x0 as usize).min(cw);
-                        let x1 = (rc.x1 as usize).min(cw);
-                        let y0 = (rc.y0 as usize).min(ch);
-                        let y1 = (rc.y1 as usize).min(ch);
+                        let x0 = (rc.x0 as usize * d).min(cw);
+                        let x1 = (rc.x1 as usize * d).min(cw);
+                        let y0 = (rc.y0 as usize * d).min(ch);
+                        let y1 = (rc.y1 as usize * d).min(ch);
                         if x0 < x1 {
                             let span = (x1 - x0) * 4;
                             for row in y0..y1 {
@@ -1890,24 +2147,22 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 }
 
                 // Snapshot for WM_NCHITTEST pixel classifier
-                let rows = caption_snapshot_rows(ch);
-                let caption_bytes = rows * row_bytes;
-                g.last_crop_w = cw as u32;
+                let rows = caption_snapshot_rows(pt_h);
+                g.last_crop_w = pt_w as u32;
                 g.last_crop_h = rows as u32;
-                g.last_crop_px.resize(caption_bytes, 0);
-                g.last_crop_px.copy_from_slice(&scratch[..caption_bytes]);
+                snapshot_points(scratch, cw, d, pt_w, rows, &mut g.last_crop_px);
 
                 // Detect yellow (minimize) and green (zoom) traffic-light centroids in top-left 110x56
-                let scan_h = ch.min(CAPTION_HEIGHT);
-                let scan_w = cw.min(110);
+                let scan_h = pt_h.min(CAPTION_HEIGHT);
+                let scan_w = pt_w.min(110);
                 let (mut yx, mut yy, mut yn) = (0i64, 0i64, 0i64);
                 let (mut gx, mut gy, mut gn) = (0i64, 0i64, 0i64);
                 for ry in 0..scan_h {
                     for rx in 0..scan_w {
-                        let off = (ry * cw + rx) * 4;
-                        let b = scratch[off] as i32;
-                        let gr = scratch[off + 1] as i32;
-                        let r = scratch[off + 2] as i32;
+                        let off = (ry * pt_w + rx) * 4;
+                        let b = g.last_crop_px[off] as i32;
+                        let gr = g.last_crop_px[off + 1] as i32;
+                        let r = g.last_crop_px[off + 2] as i32;
                         if r > 220 && gr > 150 && gr < 215 && b < 110 {
                             yx += rx as i64;
                             yy += ry as i64;
@@ -1939,14 +2194,14 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     COLORREF(0x00ECECEC)
                 };
 
-                (cw as i32, ch as i32, anchor_r, bg_col)
+                (cw as i32, ch as i32, d as i32, anchor_r, bg_col)
             } else {
                 if g.pixels.is_empty() {
                     return false;
                 }
                 scratch.resize(g.pixels.len(), 0);
                 scratch.copy_from_slice(&g.pixels);
-                (g.width as i32, g.height as i32, false, COLORREF(0x00181818))
+                (g.px_w as i32, g.px_h as i32, g.density as i32, false, COLORREF(0x00181818))
             }
         };
 
@@ -1960,18 +2215,19 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             let radius = if !shared.is_seamless || zoomed {
                 0.0
             } else {
-                12.0
+                12.0 * density as f64
             };
             apply_opaque_and_round_corners(scratch, src_w as usize, src_h as usize, radius);
 
             let (offset_x, offset_y, scale_x, scale_y) = if shared.is_seamless && !zoomed {
-                // Strict 1:1 non-stretching render (right-anchored on left-edge drags)
+                // One point per window unit, never stretched (right-anchored on left-edge drags).
+                // Windows then scales the window to its monitor, using every pixel macOS drew.
                 let ox = if anchor_right {
-                    (dst_w - src_w) as f32
+                    (dst_w - src_w / density) as f32
                 } else {
                     0.0
                 };
-                (ox, 0.0f32, 1.0f32, 1.0f32)
+                (ox, 0.0f32, 1.0 / density as f32, 1.0 / density as f32)
             } else {
                 // Uniform aspect-preserving scale (centered, razor-sharp 2x integer on 4K)
                 let (ox, oy, vw, _vh) =
@@ -2020,7 +2276,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             };
             let hdc = GetDC(Some(hwnd));
             if !hdc.is_invalid() {
-                if shared.is_seamless && !zoomed {
+                if shared.is_seamless && !zoomed && density == 1 {
                     let dst_x = if anchor_right { dst_w - src_w } else { 0 };
                     let _ = SetDIBitsToDevice(
                         hdc,
@@ -2085,6 +2341,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 } else {
                     let _ = SetStretchBltMode(hdc, HALFTONE);
                     let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                    let (dst_w, dst_h) = if shared.is_seamless && !zoomed {
+                        (src_w / density, src_h / density)
+                    } else {
+                        (dst_w, dst_h)
+                    };
                     let _ = StretchDIBits(
                         hdc,
                         0,
@@ -2137,6 +2398,52 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     PROG_RESIZE_H.store(0, Ordering::SeqCst);
     *ACTIVE_VIEWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&shared));
 
+    /// The windows that show a helper's bars, and the part of the macOS screen each one shows.
+    static BARS: Mutex<Vec<(isize, CropRect)>> = Mutex::new(Vec::new());
+
+    fn bar_source(hwnd: HWND) -> Option<CropRect> {
+        BARS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|b| b.0 == hwnd.0 as isize).map(|b| b.1)
+    }
+
+    /// Pass the user's mouse on a helper's bar to macOS.
+    fn bar_input(hwnd: HWND, source: CropRect, msg: u32, lparam: LPARAM) {
+        // Not the helper's own pointer, which moves over the desktop below the bar.
+        if unsafe { GetMessageExtraInfo() }.0 as usize == wsm_daemon::host_desktop::INPUT_MARK {
+            return;
+        }
+        let Some(s) = ACTIVE_VIEWER.try_lock().ok().and_then(|g| g.as_ref().cloned()) else { return };
+        let mut bounds = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut bounds) }.is_err() || bounds.right <= 0 || bounds.bottom <= 0 {
+            return;
+        }
+        let (fw, fh) = unpack_dims(s.fb_dims.load(Ordering::Relaxed));
+        // Past the edges while a button is held, so the bar can be dragged.
+        let at = |start: u32, size: u32, v: i32, len: i32, max: u32| {
+            (i64::from(start) + i64::from(v) * i64::from(size) / i64::from(len)).clamp(0, i64::from(max.max(1)) - 1) as u16
+        };
+        let x = at(source.x, source.w, i32::from(lparam.0 as i16), bounds.right, fw);
+        let y = at(source.y, source.h, i32::from((lparam.0 >> 16) as i16), bounds.bottom, fh);
+        let held = s.held_buttons.load(Ordering::Relaxed);
+        let mask = match msg {
+            WM_LBUTTONDOWN => held | 1,
+            WM_LBUTTONUP => held & !1,
+            WM_RBUTTONDOWN => held | 4,
+            WM_RBUTTONUP => held & !4,
+            _ => held,
+        };
+        if mask != held {
+            s.held_buttons.store(mask, Ordering::Relaxed);
+            unsafe {
+                if mask == 0 {
+                    let _ = ReleaseCapture();
+                } else {
+                    SetCapture(hwnd);
+                }
+            }
+        }
+        let _ = s.input_tx.send(InputEv::Bar { mask, x, y });
+    }
+
     // Overlay window proc (non-activating topmost macOS menu bar strip & dropdown menu popups)
     unsafe extern "system" fn overlay_wnd_proc(
         hwnd: HWND,
@@ -2145,6 +2452,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         lparam: LPARAM,
     ) -> LRESULT {
         std::panic::catch_unwind(|| unsafe {
+            if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP)
+                && let Some(source) = bar_source(hwnd)
+            {
+                bar_input(hwnd, source, msg, lparam);
+                return LRESULT(0);
+            }
             match msg {
                 WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
                 WM_ERASEBKGND => LRESULT(1),
@@ -2294,14 +2607,6 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
-            WM_DPICHANGED => {
-                // Keep 1:1 macOS pixel size when moving between monitors of different DPI scales
-                // (e.g. 4K 150% primary <-> 1080p 100% secondary) so layout never distorts or clips.
-                if shared_opt.as_ref().map(|s| s.is_seamless).unwrap_or(false) {
-                    return LRESULT(0);
-                }
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
             WM_NCHITTEST => {
                 let Some(s) = &shared_opt else {
                     return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -2405,7 +2710,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     map_client_to_source(layout, pt.x, pt.y, cw, ch, fw, fh, false)
                     && gy < DESKTOP_MENUBAR_SRC_H
                     && let Some(g) = lock_within(&s.fb, UI_LOCK_BUDGET)
-                    && desktop_menubar_is_empty(&g.pixels, g.width, g.height, gx, gy)
+                    && desktop_menubar_is_empty(&g.pixels, (g.width, g.height), g.density, gx, gy)
                 {
                     return LRESULT(HTCAPTION as isize);
                 }
@@ -2947,6 +3252,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         icon
     };
 
+    crate::launch_notice::opened();
     let class_str = if let Some(app_name) = &opts.seamless_app {
         let clean: String = app_name
             .chars()
@@ -3010,7 +3316,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             (c.h as i32).clamp(160, (screen_h - 40).max(160)),
         )
     } else {
-        compute_desktop_initial_size(init_w, init_h, screen_w, screen_h)
+        // As large as a Windows app of that size would be on this monitor, if it fits.
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+        compute_desktop_initial_size(init_w * dpi / 96, init_h * dpi / 96, screen_w, screen_h)
     };
     let win_x = ((screen_w - win_w) / 2).max(0);
     let win_y = ((screen_h - win_h) / 2).max(0);
@@ -3048,6 +3356,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         );
     }
     unsafe {
+        // macOS has its own input sources. A Windows input method (Pinyin, Japanese, Korean) would
+        // swallow every key as VK_PROCESSKEY before it reaches macOS.
+        windows::Win32::UI::Input::Ime::ImmAssociateContext(hwnd, windows::Win32::UI::Input::Ime::HIMC::default());
         DragAcceptFiles(hwnd, true);
         if let Some(ic) = app_icon {
             let _ = SendMessageW(
@@ -3122,10 +3433,19 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             }));
     }
 
+    /// The window in front belongs to a `wsm` process, so to a macOS app.
+    fn foreground_is_orchard() -> bool {
+        let mut class = [0u16; 64];
+        let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(GetForegroundWindow(), &mut class) };
+        String::from_utf16_lossy(&class[..n.max(0) as usize]).starts_with("Orchard")
+    }
+
+    let host_desktop_port = viewer_config().daemon.host_desktop_port();
     // Dedicated non-blocking programmatic resize (Maximize/Restore/Snap) & focus worker
     enum AgentAction {
         Resize(u32, u32),
         Focus,
+        ShowHostDesktop,
     }
     let (agent_tx, agent_rx) = unbounded::<AgentAction>();
     // Detached windows need their guest app's menu bar too. Only the primary
@@ -3142,16 +3462,29 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 }
                 let mut latest_resize: Option<(u32, u32)> = None;
                 let mut want_focus = false;
+                let mut show_host = false;
                 let mut handle_ev = |ev: AgentAction| match ev {
                     AgentAction::Resize(w, h) => latest_resize = Some((w, h)),
                     AgentAction::Focus => want_focus = true,
+                    AgentAction::ShowHostDesktop => show_host = true,
                 };
                 handle_ev(first);
                 while let Ok(more) = agent_rx.try_recv() {
                     handle_ev(more);
                 }
+                if show_host && !want_focus {
+                    // Let a menu, sheet or helper window of a macOS app take over first.
+                    std::thread::sleep(Duration::from_millis(400));
+                    if !foreground_is_orchard() && wsm_daemon::host_desktop::is_shared(host_desktop_port) {
+                        PARKED.store(true, Ordering::SeqCst);
+                        crate::host_desktop::switch_space(&ag, None);
+                    }
+                }
                 // A resize can delay this request past an Alt+Tab to another application.
                 if want_focus && unsafe { GetForegroundWindow() }.0 as isize == app_hwnd {
+                    if PARKED.load(Ordering::SeqCst) {
+                        crate::host_desktop::switch_space(&ag, Some(&app_name));
+                    }
                     let _ = ag.focus_app(&app_name);
                     // macOS raises the app's windows just after activation returns.
                     std::thread::sleep(Duration::from_millis(60));
@@ -3175,6 +3508,62 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     g.dirty = true;
                     let _ = frame_tx_act.send(false);
                 }
+            }
+        });
+    }
+
+    hide_from_host_desktop(host_desktop_port, agent.clone().filter(|_| !is_seamless));
+    let helper_sharing = opts.seamless_app.as_deref().filter(|_| !is_child_viewer && agent.is_some()).and_then(|app| {
+        let notice_hwnd = hwnd.0 as isize;
+        let name = app.to_string();
+        crate::host_desktop::HelperSharing::start(app, viewer_config(), move |helper| {
+            sharing_notice(notice_hwnd, helper.map(|h| (h, name.as_str())));
+        })
+    });
+
+    if helper_sharing.is_some() {
+        let fb_bars = Arc::clone(&fb);
+        std::thread::spawn(move || {
+            let mut display: Option<wsm_daemon::host_desktop::MainDisplay> = None;
+            let mut finder = crate::helper_bar::Finder::default();
+            loop {
+                std::thread::sleep(Duration::from_millis(if display.is_some() { 120 } else { 300 }));
+                let (panels, density, screen, guest) = {
+                    let mut g = fb_bars.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.closed {
+                        return;
+                    }
+                    let Some(area) = crate::helper_bar::Finder::area(&g.helper_panels) else {
+                        g.helper_bars.clear();
+                        drop(g);
+                        finder = Default::default();
+                        // Read the display's size again next time.
+                        display = None;
+                        continue;
+                    };
+                    let (d, stride) = (g.density as usize, g.px_w as usize);
+                    let (x, w) = (area.x as usize * d, area.w as usize * d);
+                    let rows = area.y as usize * d..(area.y + area.h) as usize * d;
+                    let px: Vec<u8> = rows
+                        .filter_map(|y| g.pixels.get((y * stride + x) * 4..(y * stride + x + w) * 4))
+                        .flatten()
+                        .copied()
+                        .collect();
+                    (g.helper_panels.clone(), g.density, (g.width, g.height), (px, w))
+                };
+                if display.is_none() {
+                    display = wsm_daemon::host_desktop::MainDisplay::new().ok();
+                }
+                let (Some(shot), Some(area)) = (display.as_mut(), crate::helper_bar::Finder::area(&panels)) else { continue };
+                let (dw, dh) = (shot.size().0 as i32, shot.size().1 as i32);
+                let fit = crate::helper_bar::Fit::new(screen, (dw as u32, dh as u32));
+                let (l, t, r, b) = fit.to_host(area);
+                let part = (l.clamp(0, dw), t.clamp(0, dh), r.clamp(0, dw), b.clamp(0, dh));
+                let (w, h) = ((part.2 - part.0) as usize, (part.3 - part.1) as usize);
+                let Ok(host) = shot.part(part.0 as usize, part.1 as usize, w, h) else { continue };
+                let picture = |px, w| crate::helper_bar::Picture { px, w };
+                let bars = finder.observe(&panels, density, &picture(&guest.0, guest.1), fit, part, &picture(&host, w));
+                fb_bars.lock().unwrap_or_else(|e| e.into_inner()).helper_bars = bars;
             }
         });
     }
@@ -3328,6 +3717,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     let mut menubar_edge_since: Option<Instant> = None;
     let mut menubar_edge_last: Option<Instant> = None;
     let mut popup_ovs: HashMap<u32, OverlayWin> = HashMap::new();
+    let mut bar_ovs: Vec<OverlayWin> = Vec::new();
+    let mut bars_lowered: Option<Instant> = None;
     let mut overlay_scratch: Vec<u8> = Vec::new();
     let mut last_overlay_tick = Instant::now() - Duration::from_millis(50);
 
@@ -3406,6 +3797,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             NEEDS_FOCUS.store(true, Ordering::Relaxed);
         } else if !is_foreground && was_foreground {
             fb.lock().unwrap_or_else(|e| e.into_inner()).menu_focus.set_focus(false);
+            if focus_waits {
+                let _ = agent_tx.send(AgentAction::ShowHostDesktop);
+            }
         }
         was_foreground = is_foreground;
         if NEEDS_FOCUS.swap(false, Ordering::Relaxed) && is_foreground {
@@ -3636,8 +4030,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             );
                             if is_button_down && focus_waits {
                                 // The click that activated this window: bring its app to the
-                                // front in macOS first.
-                                if NEEDS_FOCUS.swap(false, Ordering::Relaxed) || !was_foreground {
+                                // front in macOS first. One that kept the focus may be behind the
+                                // host desktop there.
+                                if NEEDS_FOCUS.swap(false, Ordering::Relaxed)
+                                    || !was_foreground
+                                    || PARKED.load(Ordering::SeqCst)
+                                {
                                     fb.lock().unwrap_or_else(|e| e.into_inner()).menu_focus.set_focus(true);
                                     FOCUS_PENDING.store(true, Ordering::SeqCst);
                                     let _ = agent_tx.send(AgentAction::Focus);
@@ -3990,6 +4388,18 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                     {
                                         let seq = windows_clipboard_seq();
                                         if let Some(wtxt) = read_windows_clipboard_text() {
+                                            // Password prompts can ignore Cmd+V: type instead.
+                                            if !shift_down
+                                                && let Some(steps) = crate::paste::typed_for_prompt(ag, &wtxt)
+                                            {
+                                                for step in steps {
+                                                    let _ = input_tx.send(match step {
+                                                        crate::paste::Step::Key { down, keysym } => InputEv::Key { down, keysym },
+                                                        crate::paste::Step::DelayMs(ms) => InputEv::DelayMs(ms),
+                                                    });
+                                                }
+                                                continue 'pump;
+                                            }
                                             let need_push = clip_sync
                                                 .lock()
                                                 .map(|g| g.0 != seq || g.2 != wtxt)
@@ -4315,6 +4725,58 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 ov.visible = false;
             }
 
+            // The helper's bars, at the same place on the real main display.
+            let bars = fb.lock().unwrap_or_else(|e| e.into_inner()).helper_bars.clone();
+            let logical = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+            let fit = crate::helper_bar::Fit::new(fb_size, (logical.0 as u32, logical.1 as u32));
+            for ov in bar_ovs.drain(bars.len().min(bar_ovs.len())..) {
+                BARS.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| b.0 != ov.hwnd.0 as isize);
+                unsafe {
+                    let _ = DestroyWindow(ov.hwnd);
+                }
+            }
+            // A click made by the helper sends a bar in its way to the back.
+            let lowered = bar_ovs.iter().any(|o| unsafe { GetWindowLongW(o.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 == 0);
+            bars_lowered = lowered.then(|| bars_lowered.unwrap_or_else(Instant::now));
+            let raise = bars_lowered.is_some_and(|t| t.elapsed() > Duration::from_millis(600));
+            for (i, source) in bars.iter().copied().enumerate() {
+                let (l, t, r, b) = fit.to_host(source);
+                let rect = (l, t, r - l, b - t);
+                if i == bar_ovs.len() {
+                    let Some(h) = create_overlay_hwnd(rect.0, rect.1, rect.2, rect.3) else { break };
+                    unsafe {
+                        // Before it is first shown, or macOS would see its own bar.
+                        let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+                    }
+                    bar_ovs.push(OverlayWin { hwnd: h, surf: None, presented: None, rect: (0, 0, 0, 0), visible: false });
+                }
+                let ov = &mut bar_ovs[i];
+                {
+                    let mut known = BARS.lock().unwrap_or_else(|e| e.into_inner());
+                    known.retain(|b| b.0 != ov.hwnd.0 as isize);
+                    known.push((ov.hwnd.0 as isize, source));
+                }
+                if ov.rect != rect || raise {
+                    if (ov.rect.2, ov.rect.3) != (rect.2, rect.3) {
+                        ov.surf = None;
+                    }
+                    ov.rect = rect;
+                    ov.presented = None;
+                    unsafe {
+                        let _ = SetWindowPos(ov.hwnd, Some(HWND_TOPMOST), rect.0, rect.1, rect.2, rect.3, SWP_NOACTIVATE);
+                    }
+                }
+                if let Ok(p) = main_presenter.lock() {
+                    present_overlay_crop(ov, p.dev.as_ref(), &fb, source, damage, &mut overlay_scratch);
+                }
+                if !ov.visible {
+                    ov.visible = true;
+                    unsafe {
+                        let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
+
             // Reconcile non-activating dropdown / context menu popups (layer >= 20)
             let alive_popup_ids: HashSet<u32> = popups.iter().map(|p| p.id).collect();
             let dead_ids: Vec<u32> = popup_ovs
@@ -4425,6 +4887,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         }
     }
 
+    for ov in bar_ovs.drain(..) {
+        unsafe {
+            let _ = DestroyWindow(ov.hwnd);
+        }
+    }
     // Clean up floating menu bar & popup overlay windows immediately
     if let Some(ov) = menubar_ov.take() {
         unsafe {
@@ -4445,8 +4912,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     // Terminate spawned child viewer windows IMMEDIATELY before closing macOS windows
     if !is_child_viewer && let Ok(mut procs) = child_procs.lock() {
         for mut p in procs.drain(..) {
+            // Not waited for: the display driver can take seconds to release a killed process,
+            // and the macOS app below would stay open that long.
             let _ = p.kill();
-            let _ = p.wait();
         }
     }
 
@@ -4475,6 +4943,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_millis(120));
         }
     } else if let (Some(app_name), Some(ag)) = (&opts.seamless_app, &agent) {
+        if let Some(sharing) = &helper_sharing {
+            sharing.finish();
+            sharing_notice(hwnd.0 as isize, None);
+        }
         let _ = ag.close_app(app_name);
     }
 
@@ -5289,18 +5761,18 @@ pub(crate) const DESKTOP_MENUBAR_HALF_W: i32 = 14;
 /// around `x` there are no edges (no Apple logo, menu titles, status icons or clock). Only such
 /// spots may act as `HTCAPTION`; everything else in the menu bar must reach macOS.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn desktop_menubar_is_empty(px: &[u8], fw: u32, fh: u32, x: i32, y: i32) -> bool {
-    let fw = fw as i32;
-    let fh = fh as i32;
+pub(crate) fn desktop_menubar_is_empty(px: &[u8], size: (u32, u32), density: u32, x: i32, y: i32) -> bool {
+    let (fw, fh) = (size.0 as i32, size.1 as i32);
+    let d = density as usize;
     let bar_h = DESKTOP_MENUBAR_SRC_H.min(fh);
     if fw <= 0 || bar_h < 4 || x < 0 || y < 0 || x >= fw || y >= bar_h {
         return false;
     }
-    if px.len() < (fw as usize) * (bar_h as usize) * 4 {
+    if px.len() < (fw as usize * d) * (bar_h as usize * d) * 4 {
         return false;
     }
     let at = |xx: i32, yy: i32| -> &[u8] {
-        let off = ((yy * fw + xx) * 4) as usize;
+        let off = (yy as usize * d * fw as usize * d + xx as usize * d) * 4;
         &px[off..off + 3]
     };
     let diff = |a: &[u8], b: &[u8]| -> i32 {
@@ -5360,6 +5832,23 @@ mod tests {
         syschar_should_type,
     };
     use crate::agent_client::GuestWindowInfo;
+
+    #[test]
+    fn retina_pixels_map_to_points() {
+        use super::{CropRect, snapshot_points, to_points};
+        // Partly touched points count as damaged, also at the far edge.
+        assert_eq!(to_points(CropRect::new(3, 4, 4, 1), 2), CropRect::new(1, 2, 3, 1));
+        assert_eq!(to_points(CropRect::new(0, 0, 3840, 2160), 2), CropRect::new(0, 0, 1920, 1080));
+        assert_eq!(to_points(CropRect::new(3, 4, 5, 6), 1), CropRect::new(3, 4, 5, 6));
+        assert!(to_points(CropRect::new(3, 4, 0, 1), 2).is_empty());
+
+        let px: Vec<u8> = (0..4 * 4).flat_map(|i| [i as u8; 4]).collect();
+        let mut out = Vec::new();
+        snapshot_points(&px, 4, 2, 2, 2, &mut out);
+        assert_eq!(out, [[0u8; 4], [2; 4], [8; 4], [10; 4]].concat());
+        snapshot_points(&px, 4, 1, 4, 2, &mut out);
+        assert_eq!(out, px[..32]);
+    }
 
     #[test]
     fn damage_redraws_only_the_destination_view() {
@@ -5882,20 +6371,20 @@ mod tests {
         draw_glyph(&mut px, w, 40, 70);
         draw_glyph(&mut px, w, 360, 372);
         // Empty middle of the bar is a drag area at any height within the bar.
-        assert!(desktop_menubar_is_empty(&px, w, h, 200, 2));
-        assert!(desktop_menubar_is_empty(&px, w, h, 200, 12));
+        assert!(desktop_menubar_is_empty(&px, (w, h), 1, 200, 2));
+        assert!(desktop_menubar_is_empty(&px, (w, h), 1, 200, 12));
         // On a title, or within the padding around it, macOS must get the click.
-        assert!(!desktop_menubar_is_empty(&px, w, h, 55, 12));
-        assert!(!desktop_menubar_is_empty(&px, w, h, 70 + DESKTOP_MENUBAR_HALF_W - 1, 3));
-        assert!(desktop_menubar_is_empty(&px, w, h, 70 + DESKTOP_MENUBAR_HALF_W + 2, 3));
-        assert!(!desktop_menubar_is_empty(&px, w, h, 366, 12));
+        assert!(!desktop_menubar_is_empty(&px, (w, h), 1, 55, 12));
+        assert!(!desktop_menubar_is_empty(&px, (w, h), 1, 70 + DESKTOP_MENUBAR_HALF_W - 1, 3));
+        assert!(desktop_menubar_is_empty(&px, (w, h), 1, 70 + DESKTOP_MENUBAR_HALF_W + 2, 3));
+        assert!(!desktop_menubar_is_empty(&px, (w, h), 1, 366, 12));
         // Below the menu bar is never a caption.
-        assert!(!desktop_menubar_is_empty(&px, w, h, 200, DESKTOP_MENUBAR_SRC_H));
-        assert!(!desktop_menubar_is_empty(&px, w, h, 200, 80));
+        assert!(!desktop_menubar_is_empty(&px, (w, h), 1, 200, DESKTOP_MENUBAR_SRC_H));
+        assert!(!desktop_menubar_is_empty(&px, (w, h), 1, 200, 80));
         // Out of range / short buffers are rejected.
-        assert!(!desktop_menubar_is_empty(&px, w, h, -1, 5));
-        assert!(!desktop_menubar_is_empty(&px, w, h, w as i32, 5));
-        assert!(!desktop_menubar_is_empty(&px[..100], w, h, 200, 5));
+        assert!(!desktop_menubar_is_empty(&px, (w, h), 1, -1, 5));
+        assert!(!desktop_menubar_is_empty(&px, (w, h), 1, w as i32, 5));
+        assert!(!desktop_menubar_is_empty(&px[..100], (w, h), 1, 200, 5));
     }
 
     #[test]
@@ -5910,7 +6399,7 @@ mod tests {
                 px[off..off + 3].copy_from_slice(&[v, v, v]);
             }
         }
-        assert!(desktop_menubar_is_empty(&px, w, h, 150, 10));
+        assert!(desktop_menubar_is_empty(&px, (w, h), 1, 150, 10));
     }
 
     #[test]
@@ -5977,5 +6466,56 @@ mod tests {
         })
         .join();
         assert!(lock_within(&m, Duration::from_millis(1)).is_some());
+    }
+}
+
+#[cfg(test)]
+mod host_desktop_tests {
+    use super::{host_desktop_covers, host_desktop_in_front};
+
+    #[test]
+    fn an_app_window_never_shows_the_host_desktop() {
+        let window = |id, owner: &str, layer, w, h| crate::agent_client::GuestWindowInfo {
+            id,
+            owner: owner.into(),
+            title: String::new(),
+            x: 0,
+            y: 0,
+            w,
+            h,
+            layer,
+        };
+        // As listed by macOS 26.7.5 while ChatGPT voice runs.
+        let panel = window(133, "ChatGPT", 3, 1138, 2069);
+        let app = window(131, "ChatGPT", 0, 1280, 820);
+        let opening = window(240, "Screen Sharing", 0, 1614, 960);
+        let full = window(240, "Screen Sharing", 0, 1920, 1080);
+        assert!(!host_desktop_covers(&[panel.clone(), app.clone(), opening.clone()], Some(131)));
+        assert!(host_desktop_covers(&[panel.clone(), opening, app], Some(131)));
+        assert!(host_desktop_covers(&[panel.clone(), full], None));
+        assert!(host_desktop_covers(&[panel], Some(131)), "between Spaces");
+    }
+
+    #[test]
+    fn only_a_full_screen_host_desktop_parks_windows() {
+        let window = |owner: &str, layer, y, h| crate::agent_client::GuestWindowInfo {
+            id: 1,
+            owner: owner.into(),
+            title: String::new(),
+            x: 0,
+            y,
+            w: 1920,
+            h,
+            layer,
+        };
+        let host = window("Screen Sharing", 0, 0, 1080);
+        // Skydive's floating bar stays above it.
+        assert!(host_desktop_in_front(&[window("Skydive", 3, 40, 80), host.clone()], None));
+        let welcome = [window("Skydive", 0, 210, 600), host.clone()];
+        assert!(host_desktop_in_front(&welcome, Some("Skydive")));
+        assert!(!host_desktop_in_front(&welcome, None));
+        assert!(!host_desktop_in_front(&[window("ChatGPT", 0, 30, 820), host], Some("Skydive")));
+        assert!(!host_desktop_in_front(&[window("Screen Sharing", 0, 30, 1050)], None));
+        assert!(!host_desktop_in_front(&[], None));
     }
 }

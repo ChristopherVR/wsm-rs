@@ -85,12 +85,16 @@ fn safe_owner(owner: &str) -> bool {
         && !matches!(
             name,
             "loginwindow" | "Window Server" | "Dock" | "SystemUIServer" | "Notification Center"
+                // The host desktop itself (`wsm host-desktop`).
+                | "Screen Sharing"
         )
         && ![".dmg", ".app", ".pkg"].iter().any(|ext| name.to_ascii_lowercase().ends_with(ext))
 }
 
 #[derive(Default)]
 struct Transition {
+    /// Background helper of the source app (`[interop] share_desktop_with`).
+    helper: Option<String>,
     last_front: Option<u32>,
     visible: Vec<u32>,
     armed: Option<Instant>,
@@ -136,9 +140,7 @@ impl Transition {
                     wins.iter().filter(external).filter(appeared).find(|w| {
                         eligible(w)
                             && (stack.owns_menu(w)
-                                || ((owner.eq_ignore_ascii_case("ChatGPT")
-                                    || owner.eq_ignore_ascii_case("Codex"))
-                                    && w.owner.eq_ignore_ascii_case("Skydive")))
+                                || self.helper.as_ref().is_some_and(|h| w.owner.eq_ignore_ascii_case(h)))
                     })
                 };
                 front.filter(external).or_else(panel).or_else(behind)
@@ -169,13 +171,17 @@ impl Transition {
     }
 }
 
-#[derive(Default)]
 pub struct Handoffs {
+    interop: wsm_core::config::InteropConfig,
     transition: Transition,
     viewers: HashMap<u32, Child>,
 }
 
 impl Handoffs {
+    pub fn new(interop: wsm_core::config::InteropConfig) -> Self {
+        Self { interop, transition: Transition::default(), viewers: HashMap::new() }
+    }
+
     pub fn poll(
         &mut self,
         stack: &GuestWindowStack,
@@ -185,6 +191,7 @@ impl Handoffs {
         windows_frame: bool,
         vnc_addr: &str,
     ) {
+        self.transition.helper = self.interop.screen_helper(owner).map(String::from);
         self.viewers.retain(|_, child| matches!(child.try_wait(), Ok(None)));
         let input = activation.consume(&mut self.transition);
         let Some(target) = self.transition.observe(stack, source, owner, input, Instant::now()) else {
@@ -263,7 +270,7 @@ mod tests {
     #[test]
     fn a_click_shows_one_browser_or_helper_even_without_menu_ownership() {
         for name in ["Safari", "Skydive", "System Settings"] {
-            let mut tracker = Transition::default();
+            let mut tracker = Transition { helper: Some("Skydive".into()), ..Default::default() };
             let now = Instant::now();
             let mut other = stack(vec![window(2, name, 0)]);
             if name == "Skydive" {
@@ -304,7 +311,7 @@ mod tests {
     fn a_new_accessory_can_appear_behind_its_caller() {
         let now = Instant::now();
         for name in ["Skydive", "Unrelated"] {
-            let mut t = Transition::default();
+            let mut t = Transition { helper: Some("Skydive".into()), ..Default::default() };
             let mut behind = stack(vec![]);
             behind.windows.push(serde_json::from_value(window(2, name, 0)).unwrap());
             t.observe(&stack(vec![]), 1, "ChatGPT", false, now);

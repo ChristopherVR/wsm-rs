@@ -244,6 +244,10 @@ fn norm(p: &Path) -> PathBuf {
 
 /// The mounted volume holding `path`: `(mount point, available bytes)`.
 pub fn volume_for(path: &Path) -> Option<(String, u64)> {
+    volume_with(path, |d| (d.mount_point().display().to_string(), d.available_space()))
+}
+
+fn volume_with<T>(path: &Path, read: impl Fn(&sysinfo::Disk) -> T) -> Option<T> {
     let target = norm(&existing_ancestor(path));
     let disks = sysinfo::Disks::new_with_refreshed_list();
     disks
@@ -254,7 +258,7 @@ pub fn volume_for(path: &Path) -> Option<(String, u64)> {
             !m.as_os_str().is_empty() && target.starts_with(&m)
         })
         .max_by_key(|d| d.mount_point().components().count())
-        .map(|d| (d.mount_point().display().to_string(), d.available_space()))
+        .map(read)
 }
 
 /// `(available RAM MiB, committable MiB)`: free RAM, and free RAM plus free swap / page file.
@@ -283,6 +287,22 @@ pub fn kvm_permission_denied() -> bool {
     }
 }
 
+/// A disk image grows past 4 GiB, the largest file FAT holds: the install would fail midway.
+pub fn check_file_system_with(volume: &str, file_system: &str, msg: FormatMessage) -> Option<PreflightCheck> {
+    let fat = matches!(
+        file_system.to_ascii_lowercase().as_str(),
+        "fat" | "fat16" | "fat32" | "vfat" | "msdos"
+    );
+    fat.then(|| {
+        PreflightCheck::new(
+            "Disk space",
+            CheckStatus::Fail,
+            msg("{} is formatted as {}, which cannot hold files larger than 4 GB such as the macOS disk", &[&volume, &file_system]),
+            Some(msg("Use a folder on an NTFS drive (Windows) or an ext4, Btrfs or XFS one (Linux).", &[])),
+        )
+    })
+}
+
 /// Run every install preflight check for a disk image at `disk_image` of `disk_gb` GiB, with
 /// the recovery files in `recovery_dir` (skip its space when `recovery_cached`).
 pub fn install_preflight(
@@ -307,6 +327,13 @@ pub fn install_preflight_with(
     msg: FormatMessage,
 ) -> Vec<PreflightCheck> {
     let mut checks = Vec::new();
+
+    checks.extend(
+        volume_with(disk_image, |d| {
+            (d.mount_point().display().to_string(), d.file_system().to_string_lossy().into_owned())
+        })
+        .and_then(|(volume, fs)| check_file_system_with(&volume, &fs, msg)),
+    );
 
     let existing = std::fs::metadata(disk_image).map(|m| m.len()).unwrap_or(0);
     let disk_need = disk_bytes_needed(disk_gb, existing);
@@ -345,6 +372,17 @@ pub fn install_preflight_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fat_volumes_cannot_hold_the_disk() {
+        for fs in ["FAT32", "vfat", "FAT"] {
+            let c = check_file_system_with("E:", fs, render).unwrap();
+            assert_eq!(c.status, CheckStatus::Fail);
+        }
+        for fs in ["NTFS", "ext4", "exFAT", "ReFS", "btrfs", ""] {
+            assert!(check_file_system_with("E:", fs, render).is_none(), "{fs}");
+        }
+    }
 
     #[test]
     fn translated_checks_preserve_limits_and_literal_paths() {

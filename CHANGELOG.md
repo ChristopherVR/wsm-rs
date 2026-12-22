@@ -3,6 +3,54 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+- Windows: open ChatGPT and start Skydive, and Orchard shares your main display with it by itself. No `wsm host-desktop` is needed. Sharing ends when Skydive or ChatGPT closes, and a notification area icon shows while it is on. **Skydive then has the same control of Windows as you.** The apps and their helpers are a setting, `[interop.share_desktop_with]`, so any Mac app that operates the screen can be added. Leave the table empty to turn this off.
+- Windows: the control bar of ChatGPT Skydive, or of another helper named in `share_desktop_with`, floats on your Windows desktop while it uses it. Click and drag it there.
+- `wsm gpu install --download` sets up GPU acceleration without building reims-vgpu yourself. It downloads a ready-built release from GitHub, checks its SHA-256 and installs it. `--from` also accepts an unpacked release.
+- On hosts with an NVIDIA GPU, macOS 26 can get the low-latency H.264 encoder that ChatGPT Skydive and video calls open, through reims-vgpu builds from 2026-12-17 on. `wsm gpu info` shows whether your setup has it, and `wsm gpu encoder` tests it in macOS and says what is missing. Skydive runs on macOS 26.7.5 with a GeForce RTX 5080. See [Low-latency video encoding](https://christophervr.github.io/wsm-rs/gpu/#low-latency-video-encoding).
+
+### Changed
+- Windows: Mac app windows follow the scale of the monitor they are on, so on a 4K display at 150% their text and controls have the size they have in Windows apps. Before, they were drawn at 100% and looked small. `wsm view` opens at the matching size too.
+- Windows: a Mac app's window keeps its own last picture while your desktop is shared. It could show your Windows desktop instead when ChatGPT voice started Skydive.
+- Windows, with `reims-vgpu`: when a monitor is scaled above 100%, macOS starts with a Retina (2x) display, so the enlarged windows have the detail to stay sharp. It is chosen each time macOS starts. `wsm resources --ui-scale 100` keeps the 1x display, `200` always uses 2x. A display size set to anything but 1920x1080 is left as it is.
+- Windows: an app opened from its shortcut shows that macOS is starting, and says why if it could not open. It also waits for apps that need longer to open right after macOS starts, where it used to give up.
+- Start Menu and desktop shortcuts for a named instance open that instance and carry its name. Before, they opened the default one.
+- `wsm autologin` uses the account that `wsm install-os` saved, so it does not ask for the password.
+- `wsm host-desktop` fills the hidden macOS screen with your desktop, so ChatGPT Skydive and other Mac apps can work on it without a Screen Sharing window or `wsm view` on your screen. Orchard's own windows are left out of the picture.
+- Mac app windows stay open while `wsm host-desktop` shares your desktop. Before, Orchard took them as closed and quit the app, which also ended a ChatGPT Skydive session. Click an app's window to use it. Click any Windows window to go back to sharing your desktop.
+- When a Mac app clicks a spot on your shared desktop that an Orchard window covers, that window moves behind the others first, so the click reaches the window the Mac app sees.
+- Windows: closing a Mac app that has a second window open, such as Web Inspector, no longer waits up to several seconds for the display driver before the app quits.
+- `wsm host-desktop` shares only the main display, so text stays readable for Mac apps on PCs with several displays. Use `--all-displays` for the previous behavior.
+- With reims-vgpu, macOS maps GPU memory in larger pieces (`clump_size=16`), which reims-vgpu measured as about 40% fewer mappings. Run `wsm gpu install` again to add it to an existing Mac.
+- New macOS 27 builds no longer wait 240 seconds for the graphics system at every boot, and boot without printing kernel messages (from WSM 0.2.9).
+- `wsm resources --resolution` says when the current graphics cannot use the resolution.
+
+### Fixed
+- An app opened while macOS is off appears up to a minute sooner. macOS reopened the last session's apps at login and held Orchard's agent back until they had all answered, or for 60 seconds. Orchard now turns that off with macOS's `ApplePersistence` setting, from the second start on. Mac apps also stop reopening their previous windows; to get that back, run `wsm exec defaults write -g ApplePersistence -bool true`.
+- ChatGPT Skydive no longer times out the first time you start it. Orchard hid it for about five seconds while it was starting, because it was putting your desktop on the hidden macOS screen.
+- Sharing your desktop works when Skydive has a window of its own open, such as its welcome window.
+- When another program uses Orchard's control port, or Windows has reserved it, `wsm` says so instead of reporting only a failed connection.
+- `wsm view` opens while macOS is starting or waiting at its sign-in screen, instead of giving up after 3 minutes.
+- Pasting a password with Ctrl+V into the macOS lock screen or an administrator prompt types it, because those prompts can ignore Cmd+V. This covers US keyboard characters, up to 128 of them.
+- Stopping macOS 15 or later without a working orchard-agent now uses macOS's shutdown keys when it ignores the power button. If macOS still does not stop, QEMU closes its disk before it exits instead of being killed.
+- After the host GPU is lost, Orchard asks a hung macOS to shut down again instead of giving up after one try, and closes QEMU after the third. macOS 27 is only asked.
+- Typing works in macOS windows while a Windows input method such as Pinyin is active.
+- `wsm macos27` no longer turns off the services behind iCloud and the App Store. Run `wsm trim` to turn them back on in an existing Mac.
+- `wsm install` no longer opens the developer tools prompt when it checks an app, and accepts Apple silicon apps on macOS 27.
+- Closing menus no longer leave a faded copy behind. Run `wsm agent install` to update to orchard-agent 2.2.2.
+- On Linux without a running PipeWire server (SSH, containers), macOS starts without host audio instead of failing.
+- `wsm install-os` no longer fails with "Macintosh HD is not mounted and writable" when a command typed into Recovery arrives garbled. Recovery checks each command before it runs, and Orchard types a garbled one again, slower.
+- `wsm agent install` no longer leaves macOS without a running agent when a command is still running in macOS during the update.
+- `wsm install-os` checks the Apple SMC key before it downloads macOS, instead of failing after the download.
+- `wsm install-os` stops early when the disk would go on a FAT32 drive, which cannot hold it.
+- The QEMU log of the previous run is kept as `qemu-previous.log` and included in diagnostics.
+- When Windows blocks QEMU, the error names Smart App Control, Group Policy or antivirus as the cause.
+
+### Documentation
+- New guide: [ChatGPT Skydive on Windows](https://christophervr.github.io/wsm-rs/tutorials/chatgpt-skydive/), also for other Mac apps that operate the screen.
+
 ## [0.1.23] - 2026-12-17
 
 ### Changed

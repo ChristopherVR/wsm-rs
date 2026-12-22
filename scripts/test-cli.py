@@ -519,7 +519,8 @@ if __name__ == "__main__":
     # Keep the desktop, files and instance selection private to this run.
     if len(sys.argv) == 2:
         binary = Path(sys.argv[1]).resolve()
-        with tempfile.TemporaryDirectory(prefix="orchard-display-") as home:
+        # Windows can hold files of a viewer that was just closed for a few seconds.
+        with tempfile.TemporaryDirectory(prefix="orchard-display-", ignore_cleanup_errors=True) as home:
             env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "SystemRoot", "WINDIR") if k in os.environ}
             env.update(HOME=home, USERPROFILE=home, APPDATA=home, LOCALAPPDATA=home, TMP=home, TEMP=home,
                        XDG_RUNTIME_DIR=home, WSM_LANG="en")

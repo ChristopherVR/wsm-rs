@@ -1555,6 +1555,9 @@ impl App {
         let ks = keymap::remap_keysym(ks, self.swap_active());
         let cmd = self.guest_cmd_held();
         if cmd && (ks == b'v' as u32 || ks == b'V' as u32) {
+            if !m.shift_key() && self.type_into_password_prompt() {
+                return;
+            }
             self.push_host_clipboard_now();
         }
         if matches!(ks, 0xff0d | 0xff8d | 0x20) {
@@ -1566,6 +1569,39 @@ impl App {
             && let Some(tx) = &self.clip_tx {
                 let _ = tx.send(ClipCmd::PollMacSoon);
             }
+    }
+
+    /// Password prompts can ignore Cmd+V, so the host clipboard is typed into them instead.
+    fn type_into_password_prompt(&mut self) -> bool {
+        if self.clip_tx.is_none() {
+            return false;
+        }
+        let Some(ag) = self.agent.clone() else {
+            return false;
+        };
+        if self.host_clip.is_none() {
+            self.host_clip = arboard::Clipboard::new().ok();
+        }
+        let Some(steps) = self
+            .host_clip
+            .as_mut()
+            .and_then(|c| c.get_text().ok())
+            .and_then(|text| crate::paste::typed_for_prompt(&ag, &text))
+        else {
+            return false;
+        };
+        let w = self.writer();
+        std::thread::spawn(move || {
+            for step in steps {
+                match step {
+                    crate::paste::Step::Key { down, keysym } => {
+                        let _ = w.key_event(down, keysym);
+                    }
+                    crate::paste::Step::DelayMs(ms) => std::thread::sleep(Duration::from_millis(ms)),
+                }
+            }
+        });
+        true
     }
 
     /// Cmd+V pre-sync: make sure the host clipboard is in the macOS pasteboard first.

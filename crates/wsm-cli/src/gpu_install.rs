@@ -2,8 +2,9 @@
 //! (<https://github.com/steelbrain/reims-vgpu>), which runs it on any host GPU with a Vulkan 1.3
 //! driver (NVIDIA, AMD, Intel) on Windows (WHPX) and Linux (KVM).
 //!
-//! reims-vgpu is built and installed by its own installer. This command copies what Orchard
-//! needs from that install into Orchard's runtime folder ([`WsmConfig::reims_runtime_dir`]), so
+//! reims-vgpu is built and installed by its own installer, or `--download` fetches one of its
+//! ready-built releases ([`wsm_integration::reims_release`]). This command copies what Orchard
+//! needs from that into Orchard's runtime folder ([`WsmConfig::reims_runtime_dir`]), so
 //! an update of reims-vgpu never changes a VM under Orchard's feet:
 //! - its QEMU (`reims-ctl/qemu/current` in the user's data folder), checked for the
 //!   `reims-graphics-pci` device;
@@ -34,13 +35,18 @@ fn home() -> Option<PathBuf> {
 fn find_tree(from: Option<PathBuf>) -> Result<PathBuf> {
     let tree = match from {
         Some(p) => p,
-        None => home().context("no home folder")?.join("reims-vgpu"),
+        None => {
+            let tree = home().context("no home folder")?.join("reims-vgpu");
+            // Its Windows installer clones to the drive's root when the user folder has a space.
+            let root = PathBuf::from(r"C:\reims-vgpu");
+            if cfg!(windows) && !tree.is_dir() && root.is_dir() { root } else { tree }
+        }
     };
     if !tree.join("firmware").join("prebuilt").join("ReimsGraphics.rom").is_file() {
         bail!(
             "{}",
             tr!(
-                "reims-vgpu was not found at {}. Install it first (https://reims-vgpu.com/docs/), or pass --from with its folder.",
+                "reims-vgpu was not found at {}. Run `wsm gpu install --download` to get a ready-built release, install it yourself (https://reims-vgpu.com/docs/), or pass --from with its folder.",
                 tree.display()
             )
         );
@@ -55,6 +61,9 @@ fn find_qemu(qemu: Option<PathBuf>) -> Result<PathBuf> {
         Some(p) => vec![p],
         None => {
             let mut v = Vec::new();
+            if let Some(x) = std::env::var_os("REIMS_CTL_DATA_DIR") {
+                v.push(PathBuf::from(x).join("qemu").join("current"));
+            }
             if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
                 v.push(PathBuf::from(x).join("reims-ctl").join("qemu").join("current"));
             }
@@ -131,6 +140,60 @@ fn replace_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// QEMU inside a ready-built reims-vgpu release, next to its `firmware` and `guest` folders.
+fn bundled_qemu(tree: &Path) -> Option<PathBuf> {
+    let dir = tree.join("qemu");
+    dir.join("bin").join(qemu_exe()).is_file().then_some(dir)
+}
+
+/// Download the newest ready-built release with the low-latency encoder into `dir` and return
+/// its unpacked folder.
+async fn download_release(dir: &Path) -> Result<PathBuf> {
+    use wsm_integration::reims_release;
+    let (release, asset) = reims_release::find().await?;
+    println!(
+        "{}",
+        tr!("Downloading reims-vgpu {} ({} MiB) from {}...", release.tag_name, asset.size >> 20, "github.com/steelbrain/reims-vgpu")
+    );
+    // The archive, its unpacked files and Orchard's copy of them.
+    let need = asset.size * 10;
+    if let Some((vol, free)) = wsm_core::preflight::volume_for(dir)
+        && free < need
+    {
+        bail!("{}", tr!("not enough space on {}: {} MiB needed, {} MiB free", vol, need >> 20, free >> 20));
+    }
+    let shown = std::cell::Cell::new(0);
+    reims_release::fetch(&asset, dir, |done, total| {
+        let step = done * 10 / total.max(1);
+        if step > shown.replace(step) {
+            println!("      {:>3}%  {} / {} MiB", step * 10, done >> 20, total >> 20);
+        }
+    })
+    .await
+}
+
+/// Whether macOS gets the low-latency H.264 encoder that ChatGPT Skydive and video calls open.
+/// `None` when macOS does not run on reims-vgpu.
+pub fn low_latency_status(config: &WsmConfig, gpu_vendor: Option<u32>) -> Option<(bool, &'static str)> {
+    const NVIDIA: u32 = 0x10de;
+    let kexts = config.reims_guest_kexts()?;
+    // <qemu folder>/bin/qemu-system-x86_64
+    let qemu = config.vm.qemu_binary.as_deref()?.parent()?.parent()?;
+    Some(if gpu_vendor != Some(NVIDIA) {
+        (false, tr!("not available: it needs an NVIDIA GPU"))
+    } else if !wsm_integration::reims_release::has_low_latency_encoder(qemu, &kexts) {
+        (false, tr!("not available: this reims-vgpu is too old. Run `wsm gpu install --download`"))
+    } else {
+        (true, tr!("offered to macOS 26 through NVENC (test it with `wsm gpu encoder`)"))
+    })
+}
+
+/// reims-vgpu's QEMU refuses Linux before 7.2, where huge guest pages reach the GPU malformed.
+fn kernel_too_old(release: &str) -> bool {
+    let mut v = release.trim().split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().ok());
+    matches!((v.next().flatten(), v.next().flatten()), (Some(major), Some(minor)) if (major, minor) < (7, 2))
+}
+
 fn is_wsl_path(p: &Path) -> bool {
     let s = p.to_string_lossy().to_ascii_lowercase();
     s.starts_with(r"\\wsl.localhost\") || s.starts_with(r"\\wsl$\")
@@ -152,6 +215,7 @@ pub async fn install(
     cfg_path: &Path,
     from: Option<PathBuf>,
     qemu: Option<PathBuf>,
+    download: bool,
     running: bool,
 ) -> Result<()> {
     if running {
@@ -160,8 +224,9 @@ pub async fn install(
     if config.uses_macos27() {
         bail!("{}", tr!("the macOS 27 build manages its own boot images; reims-vgpu is not set up for it here."));
     }
-    let tree = find_tree(from)?;
-    let qemu_dir = find_qemu(qemu)?;
+    let downloads = wsm_core::default_data_dir().join("cache").join("reims-vgpu");
+    let tree = if download { download_release(&downloads).await? } else { find_tree(from)? };
+    let qemu_dir = find_qemu(qemu.or_else(|| bundled_qemu(&tree)))?;
     let qemu_bin = qemu_dir.join("bin").join(qemu_exe());
     println!("{}", tr!("reims-vgpu source: {}", tree.display()));
     println!("{}", tr!("reims-vgpu QEMU:   {}", qemu_dir.display()));
@@ -195,7 +260,15 @@ pub async fn install(
     println!("{}", tr!("Rebuilding the OpenCore boot image with {} reims-vgpu kexts (same Mac identity)...", kexts.len()));
     crate::provision_opencore(config, true).await?;
     config.save(cfg_path)?;
+    if download {
+        let _ = std::fs::remove_dir_all(&downloads);
+    }
 
+    if let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        && kernel_too_old(&release)
+    {
+        println!("{}", tr!("Warning: reims-vgpu needs Linux 7.2 or newer, and this PC runs {}. macOS may not start with the GPU until you update the kernel.", release.trim()));
+    }
     println!("{}", tr!("reims-vgpu is installed. macOS starts with a Metal GPU on the host's graphics card."));
     if cfg!(windows) && !wsm_core::capabilities::whpx_usable() {
         println!(
@@ -249,6 +322,26 @@ mod tests {
         assert!(is_wsl_path(Path::new(r"\\wsl.localhost\Orchard\var\lib\orchard\macos.qcow2")));
         assert!(is_wsl_path(Path::new(r"\\WSL$\Orchard\x.qcow2")));
         assert!(!is_wsl_path(Path::new(r"C:\Users\me\macos.qcow2")));
+    }
+
+    #[test]
+    fn knows_kernels_reims_vgpu_refuses() {
+        assert!(kernel_too_old("6.6.87.2-microsoft-standard-WSL2"));
+        assert!(kernel_too_old("7.1.9-arch1-1\n"));
+        assert!(!kernel_too_old("7.2.0"));
+        assert!(!kernel_too_old("8.0-rc1"));
+        assert!(!kernel_too_old("unknown"));
+    }
+
+    #[test]
+    fn uses_the_qemu_inside_a_release() {
+        let base = std::env::temp_dir().join(format!("wsm-gpu-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("qemu").join("bin")).unwrap();
+        assert_eq!(bundled_qemu(&base), None);
+        std::fs::write(base.join("qemu").join("bin").join(qemu_exe()), b"x").unwrap();
+        assert_eq!(bundled_qemu(&base), Some(base.join("qemu")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

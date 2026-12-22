@@ -4,7 +4,8 @@
 
 <p align="center">
   <strong>Run macOS apps on Windows and Linux.</strong><br>
-  Open Safari beside your editor, build SwiftUI apps from a host folder, or run macOS commands in your terminal.
+  Open Safari beside your editor, build SwiftUI apps from a host folder, run macOS commands in your terminal,<br>
+  or let ChatGPT Skydive for Mac work in your Windows apps.
 </p>
 
 <p align="center">
@@ -31,6 +32,7 @@
 | Task | Reference |
 | --- | --- |
 | Get started | [Demos](#see-it-in-action) · [Quick start](#quick-start) · [Features](#features) · [Platform support](#project-status) |
+| Let Mac apps use your PC | [ChatGPT Skydive and similar apps](#chatgpt-skydive-and-other-mac-apps-that-use-your-pc) |
 | Work in the terminal | [WSL equivalents](#using-wsm-like-wsl) · [CLI reference](#cli-reference) |
 | Build and test | [iOS Simulator](#ios-simulator-wsm-ios) · [Safari MCP](#ai-agents-driving-safari-wsm-mcp) · [Audio and host desktop](#audio-and-the-host-desktop) · [Docker and CI](#docker-and-ci-support) |
 | Explore the project | [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Releases](#releases-and-ci) · [License](#license) |
@@ -109,6 +111,19 @@ Keep the source on Windows, compile it with the macOS toolchain and launch the a
 [![Building and running a SwiftUI app](docs/media/build-swiftui-app.gif)](docs/media/build-swiftui-app.mp4)
 
 </details>
+
+## ChatGPT Skydive and other Mac apps that use your PC
+
+Mac apps that see the screen and use the mouse and keyboard for you can work in your **Windows** apps. ChatGPT with Skydive is set up by default.
+
+Double-click ChatGPT and start Skydive. Orchard starts macOS in the background, opens ChatGPT in its own Windows window and shows Skydive your main display while it runs. Skydive's control bar floats on your Windows desktop, and its clicks and typing go to your real Windows apps. No Mac desktop appears. Sharing stops when you close Skydive or ChatGPT.
+
+- **Needs** a Windows host with an NVIDIA GPU, `wsm gpu install --download` and macOS 26. AMD and Intel GPUs do not work for Skydive.
+- **While it runs, Skydive has the same control of Windows as you.** An icon near the clock shows when sharing is on.
+- **Works for other apps too.** Add an app and its helper to [`share_desktop_with`](docs/config.md), or empty the list to turn sharing off.
+- OpenAI ends support for ChatGPT on Intel Macs, the version Orchard runs, on January 15, 2027.
+
+[Set up ChatGPT Skydive on Windows](https://christophervr.github.io/wsm-rs/tutorials/chatgpt-skydive/)
 
 ## Quick start
 
@@ -282,6 +297,7 @@ Orchard starts or resumes macOS when needed. After the last app, shell, command 
 | Translate a host path into a path under `/Volumes/Host` | `wsm path C:\src` |
 | Register Windows Explorer actions for Apple packages | `wsm register-shell` |
 | Run [Safari WebDriver tests](https://christophervr.github.io/wsm-rs/tutorials/safari-webdriver/) | `wsm safari http://localhost:3000 --webdriver` |
+| Open ChatGPT, ready for [Skydive to work in Windows apps](https://christophervr.github.io/wsm-rs/tutorials/chatgpt-skydive/) (or double-click its shortcut) | `wsm run ChatGPT` |
 | Check the background runtime | `wsm status` |
 | Sign in to iCloud, Messages and FaceTime | `wsm apple-id sign-in` |
 | AirDrop files to and from iPhones (supported Wi-Fi card needed) | `wsm airdrop send photo.jpg` |
@@ -305,6 +321,9 @@ See [AirDrop and Apple Account](https://christophervr.github.io/wsm-rs/airdrop/)
 | App shortcuts and icons | Start menu | XDG `.desktop` entries |
 | Drag and drop | Both directions | Both directions, without a drag preview when dragging out of macOS |
 | Safari, WebDriver and MCP | Working | Working |
+| ChatGPT Skydive | Working on macOS 26 with an NVIDIA GPU and `reims-vgpu` | Not tested |
+| Mac apps that use your host apps (`wsm host-desktop`) | Working, automatic for ChatGPT Skydive | Not available |
+| App windows match the monitor scale | Working, with a Retina picture on `reims-vgpu` | Follows the compositor |
 | Host drives, clipboard and localhost forwarding | Working | Working |
 | Swift and SwiftUI with Command Line Tools | Working | Working |
 | Metal 3 acceleration | Optional `reims-vgpu` | Optional `reims-vgpu` |
@@ -407,11 +426,11 @@ The first tool call boots or resumes macOS if needed, which can take a few minut
 Orchard gives macOS a microphone and speakers, and can show your Windows desktop inside macOS so Mac apps that operate the screen can use Windows windows.
 
 1. **Audio.** QEMU's sound cards have no macOS driver, so without Orchard Audio macOS has no audio devices at all. `wsm agent install` (or `wsm update`) installs it: a Core Audio plug-in, with no kernel extension and no SIP change. Check it with `wsm exec -- system_profiler SPAudioDataType`, which should list **Orchard Audio** as the default input and output. wsmd opens the host microphone only while a Mac app records, and plays Mac audio on the host's default speakers. The first time an app records, allow the microphone when macOS asks.
-2. **Host desktop.** Run `wsm host-desktop`. Your Windows desktop opens in macOS Screen Sharing, where Mac apps can see it and use the mouse and keyboard. Mac Command becomes the Windows key and Option becomes Alt. `wsm host-desktop --stop` ends the session. It needs interop on (`[interop] enabled = true`), listens only on loopback through Orchard's relay, and uses a new random password each time. Windows hosts only for now.
+2. **Host desktop.** Run `wsm host-desktop`. Your main Windows display fills the hidden macOS screen, where Mac apps, including ChatGPT Skydive, can see it and use the mouse and keyboard. You keep working on your normal desktop, with no window showing macOS. Add `--all-displays` to share every display; the picture is then smaller and harder for an app to read. The app gets the same control of Windows as you, so share only while you need it. Orchard's own windows are left out of the shared picture. Mac Command becomes the Windows key and Option becomes Alt. `wsm host-desktop --stop` ends the session. It needs interop on (`[interop] enabled = true`), listens only on loopback through Orchard's relay, and uses a new random password each time. Windows hosts only for now.
 
 Notes:
 
-- ChatGPT Skydive does not work in Orchard. It needs a low-latency hardware H.264 encoder, which macOS offers only on Apple silicon and on Intel Macs with Intel graphics. See [Low-latency video encoding](https://christophervr.github.io/wsm-rs/gpu/#low-latency-video-encoding).
+- ChatGPT Skydive shares your desktop by itself, so it needs no `wsm host-desktop`. See [ChatGPT Skydive and other Mac apps that use your PC](#chatgpt-skydive-and-other-mac-apps-that-use-your-pc). Its video needs a low-latency hardware H.264 encoder, which macOS 26 gets from reims-vgpu on a host with an NVIDIA GPU. Check it with `wsm gpu encoder`. Tested on macOS 26.7.5 with a GeForce RTX 5080. See [Low-latency video encoding](https://christophervr.github.io/wsm-rs/gpu/#low-latency-video-encoding).
 - Without reims-vgpu, macOS in Orchard draws without a GPU, so apps that sample the screen under the pointer (Digital Color Meter, Magnifier) crash macOS's window server, which signs you out. orchard-agent quits them as soon as they start on a Mac without a GPU. With an older agent, hold Shift while you sign in if you are signed out repeatedly: macOS then skips reopening the apps from your last session.
 
 ## CLI reference
@@ -424,7 +443,7 @@ Run `wsm help` to browse commands or `wsm help macos27 startup` for a specific c
 | --- | --- |
 | `wsm run <app\|dmg\|pkg\|bundle-id> [args...]` | Launch a macOS app seamlessly (auto-resumes & waits past boot) |
 | `wsm safari [url] [--webdriver]` | Launch Safari for WebKit testing (+ optional safaridriver :4444) |
-| `wsm host-desktop [--stop]` | Show the host desktop in macOS Screen Sharing so Mac apps can operate host windows |
+| `wsm host-desktop [--all-displays] [--stop]` | Show the host desktop in macOS Screen Sharing so Mac apps can operate host windows |
 | `wsm shell [--gui]` | Open an inline macOS zsh shell (or seamless Terminal.app with --gui) |
 | `wsm apps [--sync-shortcuts]` | List installed macOS apps & sync Start Menu / .desktop launchers |
 | `wsm install <file.dmg\|pkg\|app\|zip\|xip>` | Install Apple packages into macOS. Open Xcode to review its license or opt in with `--accept-xcode-license` |
@@ -469,7 +488,8 @@ Run `wsm help` to browse commands or `wsm help macos27 startup` for a specific c
 | `wsm vm-cmd` | Print the exact configured QEMU WHPX/KVM command line |
 | `wsm diagnostics` | Generate a redacted diagnostics bundle for troubleshooting |
 | `wsm gpu info \| bench` | Inspect Vulkan vGPU & run multi-threaded benchmarks |
-| `wsm gpu install [--remove]` | Give macOS a Metal GPU on the host graphics card with reims-vgpu (installed separately) |
+| `wsm gpu install [--download] [--remove]` | Give macOS a Metal GPU on the host graphics card with reims-vgpu, from its install or a downloaded release |
+| `wsm gpu encoder` | Test the low-latency video encoder in macOS that ChatGPT Skydive and video calls need |
 | `wsm bench-apps [dir] [--frames N]` | Measure package inspection and simulated frame throughput |
 
 ## Docker and CI support

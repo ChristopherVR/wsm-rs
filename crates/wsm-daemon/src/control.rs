@@ -79,6 +79,9 @@ pub enum DaemonRequest {
     /// Start (`enable`) or stop the host-desktop server macOS Screen Sharing connects to.
     HostDesktop {
         enable: bool,
+        /// Share every display instead of the main one.
+        #[serde(default)]
+        all_displays: bool,
     },
 }
 

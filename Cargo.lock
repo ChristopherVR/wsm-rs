@@ -4364,6 +4364,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "windows 0.61.3",
  "wsm-core",
 ]
 
@@ -4372,6 +4373,7 @@ name = "wsm-integration"
 version = "0.1.23"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "crc32fast",
  "directories",
  "fatfs",

@@ -229,9 +229,10 @@ impl DCompSurface {
         scale_y: f32,
     ) {
         if let Some(v) = &self.visual {
-            // Use crisp nearest-neighbor for exact integer scaling (1x or 2x on 4K displays)
-            // so text stays razor-sharp, and smooth linear filtering for fractional scales.
-            let near_int = (scale_x - scale_x.round()).abs() < 0.02
+            // Whole pixels only for an exact enlargement (2x on a 4K display). At 1x Windows may
+            // still scale the window to its monitor, where whole pixels look jagged; without
+            // that, both modes draw the same.
+            let near_int = scale_x > 1.5 && (scale_x - scale_x.round()).abs() < 0.02
                 && (scale_y - scale_y.round()).abs() < 0.02
                 && (scale_x - scale_y).abs() < 0.02;
             let mode = if near_int {

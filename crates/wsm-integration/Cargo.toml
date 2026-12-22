@@ -32,5 +32,8 @@ wsm-core.workspace = true
 wsm-proto.workspace = true
 zip.workspace = true
 
+[dev-dependencies]
+base64.workspace = true
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

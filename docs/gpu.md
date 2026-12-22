@@ -20,6 +20,16 @@ Orchard involves the GPU in two different places, and it helps to keep them apar
 
 ### Install
 
+The short way, on Windows or Linux (x86_64): stop macOS with `wsm shutdown`, then run
+
+```sh
+wsm gpu install --download
+```
+
+It downloads a ready-built release from [reims-vgpu's release page](https://github.com/steelbrain/reims-vgpu/releases) (about 370 MB; 4 GB of free space needed while it installs), checks it against the SHA-256 GitHub lists, and installs it as described in step 2 below. It takes the newest weekly release, or the newest nightly build when the weekly one has no [low-latency encoder](#low-latency-video-encoding). On Windows, the [Windows Hypervisor Platform](https://learn.microsoft.com/virtualization/api/) feature must be on; the command says how to turn it on. The Linux build needs glibc 2.41 or later (Debian 13, Ubuntu 25.04).
+
+To build reims-vgpu yourself instead:
+
 1. Install reims-vgpu with its own installer ([reims-vgpu.com/docs](https://reims-vgpu.com/docs/)). It clones its source into `reims-vgpu` in your home folder and builds its QEMU into `~/.local/share/reims-ctl/qemu/` (on Windows, in your user folder's `.local\share`). On Windows it also turns on the Windows Hypervisor Platform, which needs a restart.
 2. Stop macOS (`wsm shutdown`), then run:
 
@@ -42,30 +52,43 @@ Orchard involves the GPU in two different places, and it helps to keep them apar
 3. On Windows, if the macOS disk is inside WSL (`\\wsl.localhost\...`), copy it to a Windows folder and point `disk_image` at the copy: reims-vgpu runs on Windows, and reading the disk through WSL is slow.
 4. Check with `wsm gpu info`, then `wsm start`.
 
-`--from <dir>` and `--qemu <dir>` name a reims-vgpu source folder and QEMU folder elsewhere. `wsm gpu install --remove` undoes the install: basic graphics, and the boot image without the kexts.
+On Linux, reims-vgpu needs kernel 7.2 or newer: its QEMU refuses older ones, where large guest memory pages reach the GPU malformed.
+
+`--from <dir>` and `--qemu <dir>` name a reims-vgpu source folder and QEMU folder elsewhere. `--from` also takes an unpacked release, whose QEMU is used unless `--qemu` names another. Run the command again after each update of reims-vgpu: the QEMU and the macOS drivers must come from the same version. `wsm gpu install --remove` undoes the install: basic graphics, and the boot image without the kexts.
 
 When `[vm] reims_rom` points to an existing file and the graphics choice below is `reims-vgpu`, Orchard starts QEMU with the `reims-graphics-pci` device at the resolution set by `wsm resources --resolution`, and macOS gets Metal acceleration on your host's Vulkan GPU with a 60 Hz display. With more than one GPU, reims-vgpu uses the first discrete GPU. On Windows, Orchard runs macOS on WHPX when `reims-vgpu`, a Vulkan loader and WHPX are all present. `wsm doctor` reports `reims-vgpu: installed (<path>)` when the ROM is in the data directory.
 
 ### Low-latency video encoding
 
-With a running macOS guest, run **wsm gpu encoder**. The updated orchard-agent asks VideoToolbox to encode one generated black frame as low-latency hardware H.264. It checks for a nonempty H.264 sample and times out if none arrives. The command does not start the guest, capture its screen or call Skydive. Older probes may confirm just session preparation; the command says when frames were not verified.
+Apps that stream the screen live, such as ChatGPT Skydive and video calls, open a low-latency H.264 session in VideoToolbox (`kVTVideoEncoderSpecification_EnableLowLatencyRateControl`). macOS gets a hardware encoder for it when all of these are true:
 
-[reims-vgpu #285](https://github.com/steelbrain/reims-vgpu/pull/285) added a narrow upstream path for x86-64 macOS Tahoe with compatible NVIDIA NVENC hardware. The contributor measured encoded frames on macOS 26.7.3 (25G342) with a Windows NVIDIA driver. This change is on upstream master, not in the 2026-12-14 upstream release. Its result is not evidence that another macOS build or a Skydive session works. Use the probe to distinguish these cases without changing system settings.
+| Needed | Why |
+|---|---|
+| An NVIDIA GPU on the host | reims-vgpu implements this encoder with NVENC only. On AMD and Intel hosts, ordinary H.264 works but low latency does not. |
+| reims-vgpu from 2026-12-17 or later | [reims-vgpu #285](https://github.com/steelbrain/reims-vgpu/pull/285) added the encoder, and a follow-up opened it to every macOS 26 build. The 2026-12-14 weekly release does not have it. `wsm gpu install --download` picks a release that does. |
+| macOS 26 Tahoe in the VM | The driver offers it from macOS 26 on. |
 
-With reims-vgpu, ordinary hardware H.264 and HEVC encoding works: screen recording, video export and VideoToolbox sessions that do not ask for low latency. Sessions that set `kVTVideoEncoderSpecification_EnableLowLatencyRateControl` fail with `kVTCouldNotFindVideoEncoderErr` (-12908) and `-12903`, and the log shows `AVFQTXENC_CreateInstance fails with error -12915, unsupported usage 1`. ChatGPT Skydive asks for such a session, so on the setup measured below it ended with **Connection lost**. Video calls and screen streaming apps that require low latency are affected the same way.
+`wsm gpu info` shows a `Low-latency video` line that says whether the first two are met. To test the encoder itself, start macOS and run:
 
-The earlier failure was observed on macOS 26.7.4 with reims-vgpu on an NVIDIA RTX 5080 (2026-12-17), without a verified working upstream interactive path:
+```sh
+wsm gpu encoder
+```
 
-- macOS's real-time H.264 encoder (AppleGVA's `Flow_Encoder0` and `Branch_Encoder0`) exists only for Intel Quick Sync, in its `VDENC` and `VME`/`PAK` variants. Before it starts, it checks that the video driver lists an Intel encode unit (encode function sub-ID `0x400`, or `0x40` with `0x80`) and an Intel processing unit (sub-ID `0x800`). If they are missing, it refuses the session without asking the driver.
-- reims-vgpu presents the host GPU as an AMD Radeon in an iMac20,1. macOS drives normal encoding there through its AMD path (`Branch_Encoder1_AMD2`), which reims-vgpu implements. A real iMac20,1 also has Intel UHD 630 graphics, and that is what encodes in real time. Apple silicon Macs use Apple's media engine instead.
-- When the two Intel units are added to the driver's capability list, macOS accepts the real-time flow and starts creating driver contexts. The upstream interactive NVENC path translates supported per-frame requests into host encoder calls. Orchard alone cannot add that capability to an older QEMU and guest driver pair.
+orchard-agent asks VideoToolbox to encode one generated black frame as low-latency hardware H.264, and checks for a nonempty sample. It does not capture the screen or call Skydive.
 
-Two other routes were ruled out:
+**What has been tested.** The reims-vgpu contributor measured 1,800 of 1,800 frames encoded at 1024x576 (the size Skydive uses) on macOS 26.7.3 with a Windows NVIDIA driver. In Orchard, on macOS 26.7.5 with a GeForce RTX 5080 on Windows, a test program opened the session Skydive opens (1024x576, hardware, low latency). It encoded 300 of 300 generated frames, and 279 frames of a 20-second live screen capture, and every frame decoded again without errors. A signed-in Skydive session also ran on that setup. Orchard shares the Windows desktop with it as described in [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md).
 
-- **A VideoToolbox encoder plug-in** in `/Library/Video/Plug-Ins` that accepts low-latency sessions and hands frames to the working hardware encoder. CoreMedia checks the code signature of every plug-in outside the sealed system volume. It requires Apple's anchor, or Apple's generic anchor with a `com.apple.` bundle identifier and an Apple certificate extension. The `figregistry_ignore_codesign` setting that skips the check is honoured only on Apple-internal builds, so no third-party encoder plug-in loads.
-- **Patching the check in AppleGVA.** It runs inside `VTEncoderXPCService`, a platform binary under SIP, and the code lives in the signed dyld shared cache, so it cannot be patched in place.
+#### Set up ChatGPT Skydive
 
-To see AppleGVA's own reasons for a refused encoder session, run `defaults write com.apple.GVAEncoder gvaEncoderInfo YES` in macOS. It logs errors it otherwise keeps silent, such as `fail to create encoder data path`. Remove it with `defaults delete com.apple.GVAEncoder gvaEncoderInfo`.
+Follow [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md). It covers the encoder, permissions, sharing your Windows desktop and its limits.
+
+#### If it still fails
+
+Without the encoder, `VTCompressionSessionCreate` returns `-12903` or `-12908`, and Skydive ends with **Connection lost** or keeps retrying. Skydive falls back to ordinary hardware encoding only on `-12908`, and macOS 26 returns `-12903`, so it does not recover by itself ([reims-vgpu #289](https://github.com/steelbrain/reims-vgpu/issues/289)).
+
+To see AppleGVA's own reasons for a refused session, run `defaults write com.apple.GVAEncoder gvaEncoderInfo YES` in macOS. It logs errors it otherwise keeps silent, such as `fail to create encoder data path`. Remove it with `defaults delete com.apple.GVAEncoder gvaEncoderInfo`.
+
+Orchard cannot supply this encoder without reims-vgpu. CoreMedia loads VideoToolbox plug-ins from `/Library/Video/Plug-Ins` only with Apple's signature, and AppleGVA's own check runs in a platform binary under SIP.
 
 ### Offline check of a proposed Reims lab
 
@@ -101,7 +124,7 @@ wsm gpu info    # shows "basic (vmware-svga) ... automatic fallback after device
 wsm gpu reset   # forget the fallback; the next start uses the GPU again
 ```
 
-On AMD integrated graphics, more GPU memory usually stops the device losses: in the BIOS/UEFI set **UMA Frame Buffer Size** to 2 GB or 4 GB (often under AMD CBS > NBIO Common Options > GFX Configuration, or Advanced > Graphics). On Intel, raise **DVMT Pre-Allocated** or **iGPU Memory** if the BIOS offers it. Then run `wsm gpu reset`.
+On AMD integrated graphics, more GPU memory usually stops the device losses: in the BIOS/UEFI set **UMA Frame Buffer Size** to 2 GB or 4 GB (often under AMD CBS > NBIO Common Options > GFX Configuration, or Advanced > Graphics). Newer reims-vgpu builds also fix some of these losses: with macOS stopped, run `wsm gpu install --download` to get the latest one. On Intel, raise **DVMT Pre-Allocated** or **iGPU Memory** if the BIOS offers it. Then run `wsm gpu reset`.
 
 The log markers and the "restart once, then switch" rule come from [WSM](https://github.com/mxhm11cr/WSM) (Apache-2.0).
 

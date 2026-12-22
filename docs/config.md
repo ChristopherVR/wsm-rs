@@ -127,7 +127,7 @@ Every key the current code defines. "Required" keys must be present in the file;
 | `ovmf_vars` | path | `OVMF_VARS.fd` in the firmware folder | UEFI variable store (writable). When `ovmf_code` is the firmware installed with QEMU, a private copy is made from its template on first start. Required. |
 | `qemu_binary` | path | none (Orchard finds QEMU itself; see `wsm doctor`) | QEMU executable to use. Optional. |
 | `reims_rom` | path | `ReimsGraphics.rom` if the `reims-vgpu` runtime is installed | Enables the third-party `reims-vgpu` Metal device. See [GPU acceleration](gpu.md). Optional. |
-| `display_resolution` | string | `"1920x1080"` | Virtual display size, `WxH`. Applied only with `reims-vgpu`; without it, set the resolution inside macOS. Optional. |
+| `display_resolution` | string | `"1920x1080"` | Virtual display size, `WxH`. Applied only with `reims-vgpu`. With basic graphics macOS keeps the size the firmware sets at boot and offers no other. Optional. |
 | `network_mode` | string | `"user-slirp"` | `user-slirp`, `bridged` or `virtio-vhost`. Only `user-slirp` works with Orchard's integration. See [Networking](networking.md#other-network-modes). Required. |
 | `idle_pause_secs` | integer | `300` | Pause the idle VM after this many seconds. `0` disables auto-pause. Required. |
 | `idle_shutdown_secs` | integer | `0` | Shut down a VM that has been auto-paused this many seconds. `0` disables. Optional. |
@@ -165,7 +165,7 @@ All keys required except `ui_scale`.
 | `remap_exempt_bundles` | list of strings | `["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable"]` | Bundle IDs where Ctrl is never swapped (terminals need a real Ctrl). Linux viewer only, as above. |
 | `clipboard_sync` | boolean | `true` | Sync the clipboard while a macOS window is open. Read by the Linux viewer; the Windows viewer always syncs. |
 | `sync_desktop_shortcuts` | boolean | `true` | Not used. Create launchers with `wsm apps --sync-shortcuts`. |
-| `ui_scale` | string | `"auto"` | Window scaling, `auto` or `100` to `300`. Saved by `wsm resources --ui-scale`, but not read by the current viewers. Optional. |
+| `ui_scale` | string | `"auto"` | Detail of the macOS display on Windows with `reims-vgpu`. `auto` uses Retina (2x) when a monitor is scaled above 100%, a number above `100` always does, and `100` never does. Needs `display_resolution` 1920x1080 and applies when macOS starts. The size of the windows always follows the monitor they are on. Not used on Linux. Optional. |
 
 ### `[audio]`
 
@@ -231,6 +231,7 @@ Optional section.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `enabled` | boolean | `true` | Let macOS run host programs (`wsmhost`, `*.exe` in zsh). Any software in macOS can then run programs on the host as you. See [Interoperability](interop.md). |
+| `share_desktop_with` | table | `ChatGPT = "Skydive"`, `Codex = "Skydive"` | Windows: Mac apps whose helper operates the screen, as `App = "process name of the helper"`. While the app is open in its own window and the helper runs, the main display is shared with macOS. The helper can then see and control Windows as you, so only add apps you trust with that. An app that operates the screen itself is its own helper. A table you write replaces the default one. Needs `enabled`. With `{}`, share by hand with `wsm host-desktop`. |
 
 ### `[automount]`
 
@@ -311,6 +312,7 @@ read_only = false
 
 [interop]
 enabled = true
+share_desktop_with = { ChatGPT = "Skydive", Codex = "Skydive" }
 
 [automount]
 enabled = true

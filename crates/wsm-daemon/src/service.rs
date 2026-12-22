@@ -457,7 +457,7 @@ impl WsmDaemon {
                     message: e.to_string(),
                 },
             },
-            DaemonRequest::HostDesktop { enable } => self.host_desktop_request(enable),
+            DaemonRequest::HostDesktop { enable, all_displays } => self.host_desktop_request(enable, all_displays),
             DaemonRequest::StopVm { force } => match self.stop_vm(force).await {
                 Ok(()) => DaemonResponse::Ok {
                     message: "VM stopped".into(),
@@ -746,7 +746,7 @@ impl WsmDaemon {
 
     /// Start or stop the host-desktop server. It has the reach of interop (macOS controls the
     /// host as you), so it is refused while interop is off.
-    fn host_desktop_request(&self, enable: bool) -> DaemonResponse {
+    fn host_desktop_request(&self, enable: bool, all_displays: bool) -> DaemonResponse {
         let mut slot = self.host_desktop.lock();
         if !enable {
             let was_on = slot.take().is_some();
@@ -760,12 +760,14 @@ impl WsmDaemon {
             };
         }
         if slot.is_none() {
-            match crate::host_desktop::HostDesktop::start(self.config.daemon.host_desktop_port()) {
+            match crate::host_desktop::HostDesktop::start(self.config.daemon.host_desktop_port(), all_displays) {
                 Ok(server) => *slot = Some(server),
                 Err(e) => return DaemonResponse::Error { message: format!("{e:#}") },
             }
         }
         let server = slot.as_ref().expect("started above");
+        // Applies to the viewer that opens next, which replaces the current one.
+        server.all_displays.store(all_displays, std::sync::atomic::Ordering::Relaxed);
         DaemonResponse::HostDesktop { port: server.port, password: server.password.clone() }
     }
 

@@ -20,3 +20,4 @@ wsm-core.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 socket2.workspace = true
+windows.workspace = true

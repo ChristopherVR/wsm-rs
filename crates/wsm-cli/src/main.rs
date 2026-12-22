@@ -9,6 +9,10 @@ mod wsl_store;
 #[cfg(any(windows, target_os = "linux"))]
 mod gpu_install;
 mod handoff;
+#[cfg(any(windows, test))]
+mod helper_bar;
+#[cfg(windows)]
+mod launch_notice;
 mod host_desktop;
 mod ios;
 mod login;
@@ -20,6 +24,7 @@ mod mcp;
 #[cfg(target_os = "windows")]
 mod ole_drag;
 mod parity;
+mod paste;
 mod provision;
 mod setup_text;
 mod rfb;
@@ -298,6 +303,9 @@ enum Commands {
         /// Stop sharing the host desktop with macOS.
         #[arg(long)]
         stop: bool,
+        /// Share every display instead of only the main one.
+        #[arg(long, conflicts_with = "stop")]
+        all_displays: bool,
     },
     /// Mount all Windows host drives (/Volumes/Host/C, D, ...) and sync WSL-style network config inside macOS.
     MountHost,
@@ -603,6 +611,9 @@ enum GpuCommands {
         /// reims-vgpu's installed QEMU folder, the one holding bin (default: reims-ctl/qemu/current in your data folder).
         #[arg(long, value_name = "DIR")]
         qemu: Option<PathBuf>,
+        /// Download a ready-built reims-vgpu release from GitHub instead of using an installed one.
+        #[arg(long, conflicts_with_all = ["from", "qemu", "remove"])]
+        download: bool,
         /// Undo the install: basic graphics and the boot image without reims-vgpu's drivers.
         #[arg(long)]
         remove: bool,
@@ -746,7 +757,19 @@ async fn send_with_startup_retries(config: &WsmConfig, req: &DaemonRequest) -> R
         }
     }
 
-    send_daemon_request(&config.daemon.control_addr, req).await
+    send_daemon_request(&config.daemon.control_addr, req).await.map_err(|e| {
+        match control_port_problem(&config.daemon.control_addr) {
+            Some(why) => e.context(why),
+            None => e,
+        }
+    })
+}
+
+/// Why wsmd cannot use its control port, when that is the reason it does not answer.
+fn control_port_problem(addr: &str) -> Option<String> {
+    // Binding fails while another program has the port, and for ports Windows reserved.
+    let e = std::net::TcpListener::bind(addr).err()?;
+    Some(tr!("wsmd cannot use its control port {}: {}. Close the program that uses it, or set another `control_addr` under `[daemon]` in wsm.toml.", addr, e))
 }
 
 // Cold macOS 27 boots can take half an hour. A paused guest has already booted.
@@ -887,6 +910,28 @@ async fn prepare_app_launch(config: &WsmConfig, status: Option<VmStatusReport>) 
     };
     reply.wake_display_if_needed().await?;
     Ok(true)
+}
+
+/// Whether orchard-agent answers. When it does not, make sure macOS runs and report false
+/// without waiting: the agent starts at sign-in, and signing in needs the `wsm view` window.
+async fn guest_signed_in(config: &WsmConfig) -> Result<bool> {
+    use wsm_hypervisor::VmState;
+    let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
+    if ReadyGuest::probe(&agent, Probe::Agent).await.is_some() {
+        return Ok(true);
+    }
+    let state = guest_status(config).await?.state;
+    match state {
+        VmState::Paused => return Ok(true),
+        VmState::Stopped => {
+            eprintln!("{}", messages().start);
+            await_vm_transition(send_daemon_request(&config.daemon.control_addr, &DaemonRequest::StartVm { gui: false }))
+                .await?;
+        }
+        _ => check_boot_state(state, None)?,
+    }
+    println!("{}", tr!("macOS is starting or waiting for you to sign in. Sign in in the window that opens."));
+    Ok(false)
 }
 
 /// After StartVm was acknowledged, observe that boot without trying to start it again.
@@ -1090,6 +1135,8 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             cli_help::print_runtime_error(&error);
+            #[cfg(windows)]
+            launch_notice::failed(&error);
             std::process::ExitCode::FAILURE
         }
     }
@@ -1265,7 +1312,7 @@ async fn run(cli: Cli) -> Result<()> {
             let local = !no_wait && (addr.starts_with("127.0.0.1:") || addr.starts_with("localhost:"));
             let agent = agent_client::AgentClient::new(&config.daemon.guest_agent_addr);
             let mut desktop_shown = false;
-            if local {
+            if local && guest_signed_in(&config).await? {
                 let _ = ensure_guest_display_ready(&config).await;
                 if desktop {
                     desktop_shown = desktop_mode::show(&agent);
@@ -1469,7 +1516,9 @@ async fn run(cli: Cli) -> Result<()> {
                 return shell::run_inline_macos_shell(&config.daemon.guest_agent_addr, None);
             }
             #[cfg(target_os = "windows")]
-            release_private_console();
+            if release_private_console() && window_id.is_none() {
+                launch_notice::begin(&target);
+            }
             let candidate = PathBuf::from(&target);
             let ext = candidate
                 .extension()
@@ -1584,7 +1633,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Browser { mode } => browser::configure(&config, mode).await,
-        Commands::HostDesktop { stop } => host_desktop::run(&config, stop).await,
+        Commands::HostDesktop { stop, all_displays } => host_desktop::run(&config, stop, all_displays).await,
         Commands::Login(login) => {
             let instance = INSTANCE_NAME.get().map(String::as_str).unwrap_or(wsl::DEFAULT_INSTANCE);
             let registered = cfg_path == wsl::instance_config_path(instance);
@@ -1681,7 +1730,10 @@ async fn run(cli: Cli) -> Result<()> {
             password,
             disable,
         } => {
-            let pw = match password {
+            // Wake a paused macOS first.
+            let _ = ensure_guest_reply(&config, initial_status).await;
+            let saved = || provision::load_account(&config.data_dir()).filter(|a| a.user == user).map(|a| a.password);
+            let pw = match password.or_else(saved) {
                 Some(p) => p,
                 None => read_password_masked(tr!("macOS password: "))?,
             };
@@ -1835,9 +1887,23 @@ async fn run(cli: Cli) -> Result<()> {
                         Some(p) => tr!("FAIL: {}", p),
                     }));
                 print_graphics_choice(&config, &caps, &info);
+                if let Some((_, status)) = gpu_install::low_latency_status(&config, info.selected().map(|d| d.vendor_id)) {
+                    println!("{}", tr!("  Low-latency video:  {}", status));
+                }
                 Ok(())
             }
-            GpuCommands::Encoder => probe_guest_encoder(&config).await,
+            GpuCommands::Encoder => {
+                let result = probe_guest_encoder(&config).await;
+                if result.is_err() {
+                    let vendor = wsm_gpu::probe_vulkan().selected().map(|d| d.vendor_id);
+                    match gpu_install::low_latency_status(&config, vendor) {
+                        Some((false, why)) => eprintln!("{}", tr!("  Low-latency video:  {}", why)),
+                        Some((true, _)) => {}
+                        None => eprintln!("{}", tr!("Low-latency video needs reims-vgpu graphics: see `wsm gpu info`.")),
+                    }
+                }
+                result
+            }
             GpuCommands::Reset => {
                 use wsm_core::gpu_fallback::GpuFallbackState;
                 let path = config.gpu_state_path();
@@ -1852,12 +1918,12 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Ok(())
             }
-            GpuCommands::Install { from, qemu, remove } => {
+            GpuCommands::Install { from, qemu, download, remove } => {
                 let running = current_vm_status(&config).await.is_some_and(|s| s.pid.is_some());
                 if remove {
                     gpu_install::remove(&mut config, &cfg_path, running).await
                 } else {
-                    gpu_install::install(&mut config, &cfg_path, from, qemu, running).await
+                    gpu_install::install(&mut config, &cfg_path, from, qemu, download, running).await
                 }
             }
             GpuCommands::Bench {
@@ -2093,6 +2159,21 @@ fn install_preflight(
                 tr!("Install your distribution's QEMU utilities (Debian/Ubuntu: `sudo apt install qemu-utils`).").into()
             }),
         }
+    });
+    // The VM does not start without the key: say so before the long download, not after it.
+    checks.push(match wsm_core::smc_key::load_apple_smc_key() {
+        Ok(_) => PreflightCheck {
+            name: "SMC key",
+            status: CheckStatus::Ok,
+            detail: "READY".into(),
+            fix: None,
+        },
+        Err(e) => PreflightCheck {
+            name: "SMC key",
+            status: CheckStatus::Fail,
+            detail: e.to_string().replace('\n', "\n                     "),
+            fix: None,
+        },
     });
     println!("{}", tr!("Preflight:"));
     for c in &checks {
@@ -3055,6 +3136,26 @@ fn windows_start_menu_dir() -> Option<PathBuf> {
     })
 }
 
+/// The arguments that make a launcher open this instance, and the name it carries after the app's.
+#[cfg(target_os = "windows")]
+fn shortcut_instance() -> (String, String) {
+    let name = INSTANCE_NAME.get().cloned().unwrap_or_else(wsl::default_instance);
+    let config = CONFIG_PATH.get().cloned().unwrap_or_else(default_config_path);
+    shortcut_selection(&name, &config)
+}
+
+#[cfg(target_os = "windows")]
+fn shortcut_selection(name: &str, config: &Path) -> (String, String) {
+    if config == default_config_path() {
+        let select = if wsl::default_instance().eq_ignore_ascii_case("macOS") { "" } else { "--instance macOS " };
+        (select.into(), "macOS".into())
+    } else if config == wsl::instance_config_path(name) {
+        (format!("--instance {name} "), name.to_string())
+    } else {
+        (format!("--config \"{}\" ", config.display()), "macOS".into())
+    }
+}
+
 /// Create `.lnk` launchers, each with the macOS app's own icon, that open the app as a seamless
 /// window (`wsm run <app>`). Each carries the app's AppUserModelID, the same one its running
 /// windows use, so the shortcut and the windows share one taskbar button.
@@ -3078,6 +3179,7 @@ fn create_windows_app_shortcuts(
         let start_menu = windows_start_menu_dir().context(tr!("APPDATA is not set"))?;
         std::fs::create_dir_all(&start_menu)?;
         let mut created = Vec::new();
+        let (select, suffix) = shortcut_instance();
         for app in apps {
             let label = app_shortcut_label(app);
             let ico = app_icon_ico_path(app);
@@ -3086,14 +3188,14 @@ fn create_windows_app_shortcuts(
                 None => ico.is_file(),
             };
             // "(macOS)" tells it apart from a Windows app of the same name (Calculator, Maps...).
-            let mut targets = vec![start_menu.join(format!("{label} (macOS).lnk"))];
+            let mut targets = vec![start_menu.join(format!("{label} ({suffix}).lnk"))];
             // Older versions named Start Menu launchers without the suffix.
             let _ = std::fs::remove_file(start_menu.join(format!("{label}.lnk")));
             if include_desktop && let Some(profile) = std::env::var_os("USERPROFILE") {
-                targets.push(PathBuf::from(profile).join("Desktop").join(format!("{label} (macOS).lnk")));
+                targets.push(PathBuf::from(profile).join("Desktop").join(format!("{label} ({suffix}).lnk")));
             }
             let app_arg = app.replace('"', "");
-            let arguments = format!("run \"{app_arg}\"");
+            let arguments = format!("{select}run \"{app_arg}\"");
             let description = tr!("Open {} from macOS (Orchard)", app_arg);
             let app_id = app_user_model_id(app);
             for lnk in targets {
@@ -3118,6 +3220,7 @@ fn create_windows_app_shortcuts(
 #[cfg(target_os = "windows")]
 fn sync_windows_shortcuts(apps: &[String], agent_addr: &str) -> Result<()> {
     let created = create_windows_app_shortcuts(apps, false, agent_addr)?;
+    let suffix = format!("({})", shortcut_instance().1);
     // Drop launchers for apps that are no longer installed in macOS.
     let mut removed = 0usize;
     if let Some(dir) = windows_start_menu_dir()
@@ -3126,7 +3229,11 @@ fn sync_windows_shortcuts(apps: &[String], agent_addr: &str) -> Result<()> {
         for e in entries.flatten() {
             let p = e.path();
             let is_lnk = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"));
-            if is_lnk && !created.contains(&p) && std::fs::remove_file(&p).is_ok() {
+            // Another instance's launchers end in its own name.
+            let own = p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                s.ends_with(&suffix) || (suffix == "(macOS)" && !s.ends_with(')'))
+            });
+            if is_lnk && own && !created.contains(&p) && std::fs::remove_file(&p).is_ok() {
                 removed += 1;
             }
         }
@@ -3151,12 +3258,14 @@ fn sync_windows_shortcuts(apps: &[String], agent_addr: &str) -> Result<()> {
 /// shortcut). Release it, so a seamless macOS app has no console window or taskbar button
 /// beside it. Started from a terminal the console is shared, and nothing changes.
 #[cfg(target_os = "windows")]
-fn release_private_console() {
+fn release_private_console() -> bool {
     use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
     let mut pids = [0u32; 4];
-    if unsafe { GetConsoleProcessList(&mut pids) } == 1 {
+    let private = unsafe { GetConsoleProcessList(&mut pids) } == 1;
+    if private {
         let _ = unsafe { FreeConsole() };
     }
+    private
 }
 
 async fn cmd_devices(mut config: WsmConfig, cfg_path: &Path, action: DeviceCommands) -> Result<()> {
@@ -3602,11 +3711,38 @@ fn human_duration(secs: u64) -> String {
 }
 
 #[cfg(test)]
+mod control_port_tests {
+    #[test]
+    fn names_a_port_that_is_taken() {
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = other.local_addr().unwrap().to_string();
+        assert!(super::control_port_problem(&addr).unwrap().contains(&addr));
+        drop(other);
+        assert_eq!(super::control_port_problem(&addr), None);
+    }
+}
+
+#[cfg(test)]
 mod human_duration_tests {
     #[test]
     fn formats_like_a_person_would() {
         assert_eq!(super::human_duration(42), "42s");
         assert_eq!(super::human_duration(17 * 60 + 37), "17m 37s");
         assert_eq!(super::human_duration(3600 + 2 * 60 + 5), "1h 02m");
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn launchers_open_the_instance_they_were_made_for() {
+        assert_eq!(shortcut_selection("macOS", &default_config_path()).1, "macOS");
+        assert_eq!(
+            shortcut_selection("lab", &wsl::instance_config_path("lab")),
+            ("--instance lab ".to_string(), "lab".to_string())
+        );
+        assert_eq!(shortcut_selection("macOS", Path::new(r"D:\my vm\wsm.toml")).0, r#"--config "D:\my vm\wsm.toml" "#);
     }
 }

@@ -144,7 +144,10 @@ fn prepare_unix_socket(path: &std::path::Path) -> Result<()> {
 /// How long `stop` waits for macOS to power off after an ACPI shutdown request.
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// How long `stop(force)` waits for QEMU to exit after QMP `quit` before killing it.
+/// How long macOS gets to react to the ACPI request before `stop` holds the shutdown keys.
+const POWER_BUTTON_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long `stop` waits for QEMU to exit after QMP `quit` before killing it.
 const QUIT_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Thread-safe VM lifecycle manager orchestrating QEMU (WHPX/KVM) or the in-process simulator.
@@ -431,8 +434,7 @@ impl VmLifecycleManager {
             wsl_cmd.args(&wsl_args).kill_on_drop(true);
             // QEMU's errors go to logs/qemu.log, as on the native backend ("see the QEMU log").
             let log_dir = self.config.data_dir().join("logs");
-            let _ = std::fs::create_dir_all(&log_dir);
-            if let Ok(file) = std::fs::File::create(log_dir.join("qemu.log"))
+            if let Ok(file) = new_qemu_log(&log_dir)
                 && let Ok(err_file) = file.try_clone()
             {
                 wsl_cmd
@@ -465,14 +467,13 @@ impl VmLifecycleManager {
                     .unwrap_or_else(|| spec.binary.clone())
             };
             let log_dir = self.config.data_dir().join("logs");
-            let _ = std::fs::create_dir_all(&log_dir);
             let log_path = log_dir.join("qemu.log");
             let mut cmd = Command::new(&binary);
             cmd.args(&spec.args)
                 .env("REIMS_VGPU_WINDOW", if gui { "1" } else { "0" })
                 .env("REIMS_VGPU_LOG", "info")
                 .kill_on_drop(true);
-            if let Ok(file) = std::fs::File::create(&log_path)
+            if let Ok(file) = new_qemu_log(&log_dir)
                 && let Ok(err_file) = file.try_clone() {
                     cmd.stdout(std::process::Stdio::from(file));
                     cmd.stderr(std::process::Stdio::from(err_file));
@@ -482,8 +483,9 @@ impl VmLifecycleManager {
                 Ok(c) => c,
                 Err(e) => {
                     self.inner.write().state = VmState::Error;
+                    let hint = blocked_program_hint(&e);
                     return Err(e)
-                        .with_context(|| format!("failed to spawn QEMU binary {}", binary.display()));
+                        .with_context(|| format!("failed to spawn QEMU binary {}{hint}", binary.display()));
                 }
             }
         };
@@ -572,41 +574,39 @@ impl VmLifecycleManager {
         };
 
         if backend != VmBackendKind::InProcessSimulator {
-            let mut graceful = false;
-            let mut quit_sent = false;
-            if let Ok(mut qmp) = QmpClient::connect(&self.qmp_endpoint()).await {
-                if force {
-                    // Stop the vCPUs first so the guest writes nothing more, then let QEMU quit
-                    // on its own: it flushes and closes the qcow2 image on the way out. Killing
-                    // the process instead can lose qcow2 metadata written moments before.
-                    let _ = qmp.pause_vm().await;
-                    quit_sent = qmp.quit().await.is_ok();
-                } else {
-                    graceful = qmp.system_powerdown().await.is_ok();
+            let endpoint = self.qmp_endpoint();
+            let mut child = self.inner.write().child.take();
+            let mut exited = false;
+            // Give macOS time to flush APFS and power off on its own.
+            if !force
+                && let Ok(mut qmp) = QmpClient::connect(&endpoint).await
+                && qmp.system_powerdown().await.is_ok()
+            {
+                exited = exits_within(&mut child, POWER_BUTTON_TIMEOUT).await;
+                if !exited {
+                    let _ = qmp.hold_shutdown_keys().await;
+                    exited = exits_within(&mut child, GRACEFUL_SHUTDOWN_TIMEOUT - POWER_BUTTON_TIMEOUT).await;
+                }
+                if !exited {
+                    warn!(vm = %self.config.vm.name, "macOS did not shut down in time; closing QEMU");
                 }
             }
-            let child = self.inner.write().child.take();
-            if let Some(mut c) = child {
-                // Give macOS time to flush APFS and power off on its own (or QEMU time to close
-                // its disks after `quit`): killing QEMU right away risks corrupting the
-                // writeback-cached disk image.
-                let wait_for = if graceful {
-                    Some(GRACEFUL_SHUTDOWN_TIMEOUT)
-                } else if quit_sent {
-                    Some(QUIT_EXIT_TIMEOUT)
-                } else {
-                    None
-                };
-                let exited = match wait_for {
-                    Some(t) => matches!(tokio::time::timeout(t, c.wait()).await, Ok(Ok(_))),
-                    None => false,
-                };
-                if !exited {
-                    if graceful || quit_sent {
-                        warn!(vm = %self.config.vm.name, "QEMU did not exit in time; killing it");
-                    }
-                    let _ = c.kill().await;
+            // Stop the vCPUs so the guest writes nothing more, then let QEMU quit on its own: it
+            // flushes and closes the qcow2 image on the way out. Killing the process instead can
+            // lose qcow2 metadata written moments before, so that is the last resort.
+            if !exited
+                && let Ok(mut qmp) = QmpClient::connect(&endpoint).await
+            {
+                let _ = qmp.pause_vm().await;
+                if qmp.quit().await.is_ok() {
+                    exited = exits_within(&mut child, QUIT_EXIT_TIMEOUT).await;
                 }
+            }
+            if !exited
+                && let Some(mut c) = child
+            {
+                warn!(vm = %self.config.vm.name, "QEMU did not exit; killing it");
+                let _ = c.kill().await;
             }
         }
 
@@ -616,6 +616,35 @@ impl VmLifecycleManager {
         guard.usb_helper = None;
         info!(vm = %self.config.vm.name, "VM stopped");
         Ok(())
+    }
+}
+
+/// Whether QEMU exits within `limit`. Without a process to wait for there is nothing to do.
+async fn exits_within(child: &mut Option<tokio::process::Child>, limit: Duration) -> bool {
+    match child {
+        Some(c) => matches!(tokio::time::timeout(limit, c.wait()).await, Ok(Ok(_))),
+        None => true,
+    }
+}
+
+/// Create `qemu.log` in `dir` for a new run, keeping the last run's as `qemu-previous.log`: the
+/// reason a VM stopped is usually wanted after it was started again.
+fn new_qemu_log(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let _ = std::fs::create_dir_all(dir);
+    let log = dir.join("qemu.log");
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > 0) {
+        let _ = std::fs::copy(&log, dir.join("qemu-previous.log"));
+    }
+    std::fs::File::create(log)
+}
+
+/// What to do about Windows refusing to run a program, which it reports only as a number.
+fn blocked_program_hint(e: &std::io::Error) -> &'static str {
+    match e.raw_os_error() {
+        Some(4551) if cfg!(windows) => " (blocked by Smart App Control or an App Control policy; see Windows Security > App & browser control)",
+        Some(1260) if cfg!(windows) => " (blocked by a Group Policy on this PC)",
+        Some(225 | 226) if cfg!(windows) => " (blocked by antivirus; see Windows Security > Protection history)",
+        _ => "",
     }
 }
 
@@ -643,6 +672,38 @@ mod tests {
         assert!(wsl_disk_needs_wsl(&cfg, HypervisorKind::Whpx).is_some());
         cfg.vm.disk_image = r"D:\Orchard\macos.qcow2".into();
         assert!(wsl_disk_needs_wsl(&cfg, HypervisorKind::Whpx).is_none());
+    }
+
+    #[test]
+    fn a_new_run_keeps_the_last_log() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("wsm-qemu-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        new_qemu_log(&dir).unwrap().write_all(b"first").unwrap();
+        assert!(!dir.join("qemu-previous.log").exists());
+        drop(new_qemu_log(&dir).unwrap());
+        assert_eq!(std::fs::read(dir.join("qemu-previous.log")).unwrap(), b"first");
+        // An empty log (QEMU never ran) does not replace a useful one.
+        drop(new_qemu_log(&dir).unwrap());
+        assert_eq!(std::fs::read(dir.join("qemu-previous.log")).unwrap(), b"first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_qemu_notices_exit_and_timeout() {
+        let spawn = |windows: &[&str], unix: &str| {
+            if cfg!(windows) {
+                Command::new("cmd").arg("/C").args(windows).kill_on_drop(true).spawn().unwrap()
+            } else {
+                Command::new("sh").args(["-c", unix]).kill_on_drop(true).spawn().unwrap()
+            }
+        };
+        assert!(exits_within(&mut None, Duration::ZERO).await);
+        let mut quick = Some(spawn(&["exit 0"], "exit 0"));
+        assert!(exits_within(&mut quick, Duration::from_secs(20)).await);
+        let mut slow = Some(spawn(&["ping -n 30 127.0.0.1 >nul"], "sleep 30"));
+        assert!(!exits_within(&mut slow, Duration::from_millis(100)).await);
+        slow.unwrap().kill().await.unwrap();
     }
 
     fn simulator() -> Arc<VmLifecycleManager> {

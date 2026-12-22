@@ -4,7 +4,8 @@
 //! the whole Terminal turns green (exit 0), blue (exit 3, "not available here") or red (any
 //! other exit, with the last lines of the step log printed on it). A second line typed after
 //! the command paints magenta when the command never ran because the shell could not parse
-//! what arrived (lost keystrokes): the host then types it again, slower.
+//! what arrived (lost keystrokes): the host then types it again, slower. The command itself is
+//! checked against its checksum before it runs, because a garbled line can still be valid shell.
 //!
 //! With the setup stick attached, the command is a short call into `orchard-setup.sh`;
 //! without it, a compact typed equivalent of the install steps (no secrets are ever typed).
@@ -28,13 +29,33 @@ pub fn reset_line() -> String {
     format!("\nunset ORAN; {COLOUR_FNS} printf '\\033[0m\\033[2J\\033[3J\\033[H'\n")
 }
 
-/// The full typed text for `command` (ends with a newline).
+/// The full typed text for `command` (ends with a newline). A command that arrived changed
+/// paints magenta and does not run; a Recovery without `cksum` runs it unchecked.
 pub fn command_line(command: &str) -> String {
+    let quoted = command.replace('\'', "'\\''");
+    let crc = posix_cksum(command.as_bytes());
     format!(
-        "{COLOUR_FNS} printf '\\033[0m\\033[2J\\033[H'; ORAN=1 && ( {command}\n) </dev/null >{STEP_LOG} 2>&1; c=$?; \
-if [ $c = 0 ]; then G; elif [ $c = 3 ]; then F 44; else R; printf '\\033[H'; tail -n 20 {STEP_LOG}; fi\n\
+        "{COLOUR_FNS} printf '\\033[0m\\033[2J\\033[H'; O='{quoted}'; K=$(printf %s \"$O\"|cksum 2>/dev/null); ORAN=1; \
+if [ \"${{K:-{crc} }}\" = \"${{K#{crc} }}\" ]; then F 45; else ( eval \"$O\"\n) </dev/null >{STEP_LOG} 2>&1; c=$?; \
+if [ $c = 0 ]; then G; elif [ $c = 3 ]; then F 44; else R; printf '\\033[H'; tail -n 20 {STEP_LOG}; fi; fi\n\
 [ -n \"$ORAN\" ] || F 45\n"
     )
+}
+
+/// The checksum the `cksum` tool prints (POSIX CRC-32, which includes the length).
+fn posix_cksum(data: &[u8]) -> u32 {
+    let step = |crc: u32, byte: u8| {
+        (0..8).fold(crc ^ (u32::from(byte) << 24), |c, _| {
+            if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04c1_1db7 } else { c << 1 }
+        })
+    };
+    let mut crc = data.iter().fold(0, |c, b| step(c, *b));
+    let mut len = data.len();
+    while len > 0 {
+        crc = step(crc, (len & 0xff) as u8);
+        len >>= 8;
+    }
+    !crc
 }
 
 /// One install or setup step.
@@ -145,7 +166,8 @@ mod tests {
     #[test]
     fn wrapper_paints_each_outcome_and_checks_the_parse() {
         let l = command_line("true");
-        assert!(l.contains("ORAN=1 && ( true\n)"));
+        assert!(l.contains("O='true'; "));
+        assert!(l.contains("( eval \"$O\"\n)"));
         assert!(l.contains("then G;"));
         assert!(l.contains("[ $c = 3 ]; then F 44"));
         assert!(l.contains("else R; printf '\\033[H'; tail -n 20 /tmp/orchard-step.log"));
@@ -153,6 +175,31 @@ mod tests {
         // The reset clears the marker so a previous command's run cannot hide a garbled line.
         assert!(reset_line().contains("unset ORAN;"));
         assert!(reset_line().starts_with('\n'));
+    }
+
+    #[test]
+    fn checksum_matches_the_cksum_tool() {
+        assert_eq!(posix_cksum(b"123456789"), 930_766_865);
+        assert_eq!(posix_cksum(b""), 4_294_967_295);
+    }
+
+    /// Runs what is typed in a real shell: a changed command must not run at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_garbled_but_valid_command_does_not_run() {
+        let run = |typed: &str| {
+            let typed = typed.replace(STEP_LOG, "/dev/null");
+            let out = std::process::Command::new("bash").arg("-c").arg(typed).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            ["42", "41", "44", "45"].into_iter().find(|c| text.contains(&format!("\x1b[{c}m")))
+        };
+        assert_eq!(run(&command_line("S='a b'; [ \"$S\" = 'a b' ]")), Some("42"));
+        assert_eq!(run(&command_line("exit 3")), Some("44"));
+        assert_eq!(run(&command_line("false")), Some("41"));
+        let file = std::env::temp_dir().join(format!("orchard-garbled-{}", std::process::id()));
+        let line = command_line(&format!("S=1; touch {}", file.display()));
+        assert_eq!(run(&line.replace("S=1", "S+1")), Some("45"));
+        assert!(!file.exists());
     }
 
     #[test]

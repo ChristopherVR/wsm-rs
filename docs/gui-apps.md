@@ -103,6 +103,10 @@ wsm windows
 
 It prints each window's macOS window id, owning app, size, position and title, as reported by `orchard-agent`. The id is what `wsm run <app> --window-id <id>` takes.
 
+## Mac apps that use your Windows apps
+
+Mac apps that operate the screen, such as ChatGPT Skydive, can work on your Windows desktop (Windows hosts). Open ChatGPT from its shortcut and start Skydive: Orchard shares your main display while Skydive runs, and Skydive's control bar floats on your Windows desktop. See [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md) for setup, limits and how to add other apps.
+
 ## The full macOS desktop
 
 Sometimes you need the whole desktop: a system dialog, System Settings, or a permission prompt that no app window shows. Two commands open it in one window:

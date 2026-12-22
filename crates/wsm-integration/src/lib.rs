@@ -23,6 +23,7 @@ pub mod mac_serial;
 pub mod opencore;
 pub mod path_bridge;
 pub mod provision;
+pub mod reims_release;
 pub mod shortcuts;
 pub mod sign_in_browser;
 #[cfg(target_os = "windows")]

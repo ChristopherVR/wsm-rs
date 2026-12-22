@@ -59,7 +59,7 @@ Writes a report named `Orchard-diagnostics-<timestamp>.txt` to your Desktop (or 
 | Agent log (inside macOS) | `/tmp/orchard-agent.log` | same |
 | `safaridriver` log (inside macOS) | `/tmp/safaridriver.log` | same |
 
-`qemu.log` is rewritten each time a VM starts, and all instances share the file, so it shows the most recently started VM. To read a macOS log from the host, run for example `wsm tail -n 50 /tmp/orchard-agent.log`.
+`qemu.log` is rewritten each time a VM starts, and all instances share the file, so it shows the most recently started VM. The log of the run before it is kept as `qemu-previous.log`. To read a macOS log from the host, run for example `wsm tail -n 50 /tmp/orchard-agent.log`.
 
 `wsmd`, when started automatically, does not write a log file. To watch its output, start it yourself in a terminal before running other commands, while no `wsmd` is running yet:
 
@@ -195,7 +195,7 @@ macOS asks before an app may use certain folders or devices. In seamless mode th
 
 - **Host drives and your Desktop, Documents and Downloads folders.** After `wsm agent install`, macOS asks whether `orchard-agent` may use them. `wsm agent install` checks this and, if access is still pending, opens the macOS desktop for you with the message `Opening the macOS desktop: click Allow on each prompt`. Click **Allow** on each one. The agent is signed with a certificate created on your Mac, so macOS remembers these answers across agent updates. If something is still blocked, open `wsm view` and allow it, or go to **System Settings > Privacy & Security > Files and Folders** in macOS.
 - **"Background Items Added".** macOS shows this notification when the agent's launch item is installed or changed. It is informational.
-- **Local Network.** macOS 15 and later ask before a non-Apple program may connect to devices on the local network, which includes the host at `10.0.2.2`. The agent routes its own host connections through Apple's tools, so it does not need this permission. A program of your own that talks to the host may trigger the prompt; allow it in **System Settings > Privacy & Security > Local Network**.
+- **Local Network.** macOS 15 and later ask before a non-Apple program may connect to devices on the local network, which includes the host at `10.0.2.2`. Click **Allow** when macOS asks for `orchard-agent`. The agent routes its host connections through Apple's tools, but on macOS 26 those are refused too once you click **Don't Allow**, and connections to the host fail with `Couldn't connect to server`. To undo that, turn `orchard-agent` on in **System Settings > Privacy & Security > Local Network**. A program of your own that talks to the host may trigger the same prompt.
 - **Safari automation.** WebDriver and `wsm mcp` need **Safari > Settings > Developer > Allow remote automation**.
 
 When anything seems stuck, `wsm view` shows the whole macOS desktop, including any dialog waiting for you.
@@ -219,6 +219,7 @@ For [Windows sign-in](interop.md#chatgpt-and-codex-sign-in), check `wsm browser`
 With `reims-vgpu`, a GPU driver that resets its Vulkan device ("device lost") leaves every macOS window black until QEMU restarts. This happens mostly on AMD (and some Intel) integrated graphics with little memory of their own. `wsmd` watches the QEMU log: after the first loss it restarts macOS on the GPU, and after a second loss within a day it switches to basic graphics (VMware SVGA) and records that in `gpu-fallback.json` in the data folder. A GPU below `reims-vgpu`'s floor (QEMU refuses to start) switches at once.
 
 - `wsm gpu info` shows the switch and its reason.
+- A newer reims-vgpu build can fix the cause. With macOS stopped, run `wsm gpu install --download`, then `wsm gpu reset`.
 - To get GPU acceleration back, raise the integrated GPU's memory in the BIOS/UEFI ("UMA Frame Buffer Size" 2 GB or 4 GB on AMD, "DVMT Pre-Allocated" or "iGPU Memory" on Intel), then run `wsm gpu reset` and restart macOS (`wsm stop`, then any command).
 - `[gpu] backend = "reims"` keeps the GPU regardless; `[gpu] backend = "basic"` never uses it. See [GPU acceleration](gpu.md#automatic-fallback-to-basic-graphics).
 

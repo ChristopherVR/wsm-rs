@@ -22,25 +22,62 @@ use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 const TILE: usize = 64;
+
+/// `dwExtraInfo` of the mouse and keyboard input macOS sends to the host, so Orchard's own
+/// windows can tell it from the user's.
+pub const INPUT_MARK: usize = 0x4F72_6368;
+
+/// The main display without Orchard's windows, as macOS gets it while it is shared.
+#[cfg(windows)]
+pub struct MainDisplay(platform::Screen);
+
+#[cfg(windows)]
+impl MainDisplay {
+    /// Makes the calling thread per-monitor DPI aware: use one of its own.
+    pub fn new() -> Result<Self> {
+        Ok(Self(platform::Screen::new(false)?))
+    }
+
+    /// Width and height in physical pixels.
+    pub fn size(&self) -> (usize, usize) {
+        self.0.size()
+    }
+
+    /// BGRA pixels of the part at `(x, y)`, which must lie on the display.
+    pub fn part(&mut self, x: usize, y: usize, w: usize, h: usize) -> Result<Vec<u8>> {
+        let (sw, sh) = self.size();
+        if x + w > sw || y + h > sh {
+            bail!("{w}x{h} at {x},{y} is not on the display");
+        }
+        self.0.part(x, y, w, h)
+    }
+}
+
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A running host-desktop server.
 pub struct HostDesktop {
     pub port: u16,
     pub password: String,
+    /// Share every display instead of the main one. Read when a viewer connects.
+    pub all_displays: Arc<AtomicBool>,
+    _shared: platform::SharedSignal,
     stop: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
 }
 
 impl HostDesktop {
     /// Bind `127.0.0.1:port` and serve one Screen Sharing client at a time.
-    pub fn start(port: u16) -> Result<Self> {
+    pub fn start(port: u16, all_displays: bool) -> Result<Self> {
         platform::check_supported()?;
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
             .with_context(|| format!("binding the host desktop server on 127.0.0.1:{port}"))?;
         let password = random_password()?;
+        let shared = platform::SharedSignal::new(port)?;
         let stop = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(0));
+        let all_displays = Arc::new(AtomicBool::new(all_displays));
+        let all = Arc::clone(&all_displays);
         let (pw, st, gen_) = (password.clone(), Arc::clone(&stop), Arc::clone(&generation));
         std::thread::Builder::new().name("wsm-host-desktop".into()).spawn(move || {
             for conn in listener.incoming() {
@@ -51,9 +88,10 @@ impl HostDesktop {
                 // A new viewer replaces the previous one.
                 let mine = gen_.fetch_add(1, Ordering::SeqCst) + 1;
                 let (pw, st, gen_) = (pw.clone(), Arc::clone(&st), Arc::clone(&gen_));
+                let all = all.load(Ordering::Relaxed);
                 let _ = std::thread::Builder::new().name("wsm-host-desktop-client".into()).spawn(move || {
                     let live = || !st.load(Ordering::Relaxed) && gen_.load(Ordering::SeqCst) == mine;
-                    match serve_client(stream, &pw, &live) {
+                    match serve_client(stream, &pw, all, &live) {
                         Ok(()) => debug!("host desktop viewer disconnected"),
                         Err(e) => debug!(error = %e, "host desktop viewer ended"),
                     }
@@ -61,7 +99,7 @@ impl HostDesktop {
             }
         })?;
         info!(port, "host desktop server listening");
-        Ok(Self { port, password, stop, generation })
+        Ok(Self { port, password, all_displays, _shared: shared, stop, generation })
     }
 }
 
@@ -72,6 +110,12 @@ impl Drop for HostDesktop {
         // Wake the accept loop so it sees the stop flag.
         let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], self.port)), Duration::from_millis(200));
     }
+}
+
+/// Whether a wsmd on this PC is sharing the host desktop on `port`. Orchard's own windows use it
+/// to stay out of the picture macOS gets, which would otherwise show macOS inside itself.
+pub fn is_shared(port: u16) -> bool {
+    platform::SharedSignal::exists(port)
 }
 
 /// 8 characters (VNC passwords are at most 8 bytes) from a 62-letter alphabet.
@@ -202,7 +246,7 @@ fn client_minor_version(version: &[u8]) -> Option<u32> {
     Some(minor.min(8))
 }
 
-fn serve_client(mut s: TcpStream, password: &str, live: &dyn Fn() -> bool) -> Result<()> {
+fn serve_client(mut s: TcpStream, password: &str, all_displays: bool, live: &dyn Fn() -> bool) -> Result<()> {
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
     s.write_all(b"RFB 003.008\n")?;
@@ -236,7 +280,7 @@ fn serve_client(mut s: TcpStream, password: &str, live: &dyn Fn() -> bool) -> Re
     s.write_all(&0u32.to_be_bytes())?;
     let _shared = read_exact(&mut s, 1)?;
 
-    let screen = platform::Screen::new()?;
+    let screen = platform::Screen::new(all_displays)?;
     let (w, h) = screen.size();
     let mut init = Vec::new();
     init.extend_from_slice(&(w as u16).to_be_bytes());
@@ -411,7 +455,10 @@ pub fn keysym_to_vk(sym: u32) -> Option<(u16, bool)> {
 mod platform {
     use super::keysym_to_vk;
     use anyhow::{Result, anyhow};
-    use windows::Win32::Foundation::{HWND, POINT};
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::{CloseHandle, HWND, POINT};
+    use windows::Win32::System::Threading::{CreateEventW, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+    use windows::core::HSTRING;
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
         DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
@@ -426,14 +473,41 @@ mod platform {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, ICONINFO,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
 
     pub fn check_supported() -> Result<()> {
         Ok(())
     }
 
-    fn dpi_aware() {
+    /// A named event that exists while the desktop is shared. Windows removes it with wsmd.
+    pub struct SharedSignal {
+        _event: OwnedHandle,
+    }
+
+    impl SharedSignal {
+        fn name(port: u16) -> HSTRING {
+            HSTRING::from(format!("Local\\Orchard.HostDesktop.{port}"))
+        }
+
+        pub fn new(port: u16) -> Result<Self> {
+            let event = unsafe { CreateEventW(None, true, false, &Self::name(port)) }?;
+            // SAFETY: CreateEventW returned a handle this value now owns.
+            Ok(Self { _event: unsafe { OwnedHandle::from_raw_handle(event.0) } })
+        }
+
+        pub fn exists(port: u16) -> bool {
+            match unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &Self::name(port)) } {
+                Ok(event) => {
+                    let _ = unsafe { CloseHandle(event) };
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    pub(super) fn dpi_aware() {
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
@@ -455,11 +529,20 @@ mod platform {
     unsafe impl Send for Screen {}
 
     impl Screen {
-        pub fn new() -> Result<Self> {
+        pub fn new(all_displays: bool) -> Result<Self> {
             dpi_aware();
             unsafe {
-                let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
-                let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+                // The main display always starts at (0, 0).
+                let (x, y, w, h) = if all_displays {
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                    )
+                } else {
+                    (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+                };
                 if w <= 0 || h <= 0 || w > u16::MAX as i32 || h > u16::MAX as i32 {
                     return Err(anyhow!("no desktop to capture ({w}x{h})"));
                 }
@@ -489,6 +572,18 @@ mod platform {
 
         pub fn origin(&self) -> (i32, i32) {
             (self.x, self.y)
+        }
+
+        pub fn part(&mut self, x: usize, y: usize, w: usize, h: usize) -> Result<Vec<u8>> {
+            let (px, py) = (x as i32, y as i32);
+            // SAFETY: the bitmap is `self.w` x `self.h` and the caller's part lies inside it.
+            let bits = unsafe {
+                BitBlt(self.mem_dc, px, py, w as i32, h as i32, Some(self.screen_dc), self.x + px, self.y + py, SRCCOPY | CAPTUREBLT)
+                    .map_err(|e| anyhow!("BitBlt: {e}"))?;
+                std::slice::from_raw_parts(self.bits, self.w as usize * self.h as usize * 4)
+            };
+            let row = self.w as usize * 4;
+            Ok((y..y + h).flat_map(|r| &bits[r * row + x * 4..r * row + (x + w) * 4]).copied().collect())
         }
 
         pub fn capture(&mut self) -> Result<Vec<u8>> {
@@ -554,11 +649,39 @@ mod platform {
         }
     }
 
+    /// Orchard's windows are left out of the picture macOS gets, so a click made from it is never
+    /// meant for them. Move any at `at` behind the other windows, and the click lands on what the
+    /// picture showed there. Returns how many were moved.
+    pub(super) fn uncover(at: POINT) -> usize {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GA_ROOT, GetAncestor, GetClassNameW, GetWindowDisplayAffinity, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WindowFromPoint,
+        };
+        dpi_aware();
+        for moved in 0..16 {
+            unsafe {
+                let top = GetAncestor(WindowFromPoint(at), GA_ROOT);
+                let mut class = [0u16; 32];
+                let n = GetClassNameW(top, &mut class).max(0) as usize;
+                let mut affinity = 0u32;
+                if !String::from_utf16_lossy(&class[..n]).starts_with("Orchard")
+                    || GetWindowDisplayAffinity(top, &mut affinity).is_err()
+                    || affinity != WDA_EXCLUDEFROMCAPTURE.0
+                    || SetWindowPos(top, Some(HWND_BOTTOM), 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER).is_err()
+                {
+                    return moved;
+                }
+            }
+        }
+        16
+    }
+
     fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
         INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
-                mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+                mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: super::INPUT_MARK },
             },
         }
     }
@@ -567,7 +690,7 @@ mod platform {
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+                ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: super::INPUT_MARK },
             },
         }
     }
@@ -614,6 +737,9 @@ mod platform {
                         events.push(mouse(flag, 0, 0, delta));
                     }
                 }
+                if [1, 2, 4].into_iter().any(pressed) {
+                    uncover(POINT { x: px, y: py });
+                }
                 self.buttons = mask;
                 send(&events);
             }
@@ -657,10 +783,21 @@ mod platform {
         bail!("the host desktop is available on Windows hosts only for now")
     }
 
+    pub struct SharedSignal;
+
+    impl SharedSignal {
+        pub fn new(_: u16) -> Result<Self> {
+            Ok(Self)
+        }
+        pub fn exists(_: u16) -> bool {
+            false
+        }
+    }
+
     pub struct Screen;
 
     impl Screen {
-        pub fn new() -> Result<Self> {
+        pub fn new(_: bool) -> Result<Self> {
             check_supported()?;
             Ok(Self)
         }
@@ -690,6 +827,51 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shows two small windows on the desktop for a moment.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs an interactive desktop"]
+    fn live_click_goes_past_a_hidden_orchard_window() {
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        unsafe {
+            let make = |class| {
+                RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, ..Default::default() });
+                CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class, w!(""), WS_POPUP | WS_VISIBLE,
+                    300, 300, 60, 60, None, None, None, None,
+                )
+                .unwrap()
+            };
+            // The same coordinates as the input code, on a scaled display too.
+            platform::dpi_aware();
+            let seen = make(w!("HostDesktopTestApp"));
+            let hidden = make(w!("OrchardHostDesktopTest"));
+            let at = POINT { x: 330, y: 330 };
+            let shown = std::time::Instant::now();
+            while WindowFromPoint(at) != hidden && shown.elapsed() < Duration::from_secs(2) {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(WindowFromPoint(at), hidden);
+            // Still in the picture: not moved.
+            assert_eq!(platform::uncover(at), 0);
+            assert_eq!(WindowFromPoint(at), hidden);
+            SetWindowDisplayAffinity(hidden, WDA_EXCLUDEFROMCAPTURE).unwrap();
+            assert_eq!(platform::uncover(at), 1);
+            assert_eq!(WindowFromPoint(at), seen);
+            let _ = DestroyWindow(hidden);
+            let _ = DestroyWindow(seen);
+        }
+    }
 
     #[test]
     fn vnc_auth_matches_a_known_answer() {
@@ -748,5 +930,17 @@ mod tests {
         assert_eq!(keysym_to_vk(0xffbe), Some((0x70, false)));
         assert_eq!(keysym_to_vk(0xffeb), Some((0x5b, true)));
         assert_eq!(keysym_to_vk(b'a' as u32), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_signal_ends_with_the_server() {
+        let port = 65_001;
+        assert!(!is_shared(port));
+        let signal = platform::SharedSignal::new(port).unwrap();
+        assert!(is_shared(port));
+        assert!(!is_shared(port + 1));
+        drop(signal);
+        assert!(!is_shared(port));
     }
 }

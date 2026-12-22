@@ -38,6 +38,8 @@ Orchard has four main parts:
 
 When you open a macOS app, the agent tells `wsmd` where that app's windows are, and `wsmd` shows each one as its own host window: Win32 with DirectComposition on Windows, Wayland or X11 on Linux. Keyboard, mouse, clipboard and drag and drop go back into macOS.
 
+It also works the other way round. Mac apps that operate the screen, such as ChatGPT Skydive, can see your main Windows display and use your Windows apps, and their control bar floats on your Windows desktop. See [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md).
+
 The VM runs an Intel (x86_64) Mac. macOS boots only when the virtual System Management Controller (SMC) returns Apple's SMC key, which Orchard does not ship: you get it once, from an Intel Mac or, without a Mac, from public sources. See [The Apple SMC key](apple-smc-key.md).
 
 When nothing is using macOS (no app windows, viewer, shell, running command or WebDriver session), `wsmd` pauses the VM after 300 seconds by default (`idle_pause_secs` in `wsm.toml`) so it stops using host CPU. Any `wsm` command that needs macOS resumes it. Paused memory stays allocated, because macOS has no VirtIO balloon driver; see the [FAQ](faq.md#how-much-memory-does-orchard-use).
@@ -59,10 +61,11 @@ On Linux, a few window details differ (rounded corners on X11 need a compositing
 
 ## Project status
 
-Working on both hosts today: the background VM with start, stop, pause and resume; seamless app windows; the full desktop viewer; the inline shell; launchers; Safari WebDriver and the MCP server; host drives at `/Volumes/Host`; the WSL-style CLI; localhost forwarding; interop; idle auto-pause; building with Swift and the Command Line Tools.
+Working on both hosts today: the background VM with start, stop, pause and resume; seamless app windows; the full desktop viewer; the inline shell; launchers; Safari WebDriver and the MCP server; host drives at `/Volumes/Host`; the WSL-style CLI; localhost forwarding; interop; Mac apps that use your Windows desktop (Windows hosts); idle auto-pause; building with Swift and the Command Line Tools.
 
 Not yet verified or limited:
 
+- **ChatGPT Skydive:** needs a Windows host with an NVIDIA GPU, `reims-vgpu` and macOS 26. See [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md).
 - **Full Xcode:** `wsm install Xcode_<version>.xip` installs it and leaves license review and setup to Xcode by default. However, Xcode itself has not been verified end to end, because it needs an Apple ID to download.
 - **iOS Simulator:** built in, but not verified end to end for the same reason.
 - **Memory reclaim:** idle auto-pause stops the vCPUs; it does not return guest memory to the host.

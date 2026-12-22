@@ -32,6 +32,10 @@ Not yet. It is in active early development and should be treated as experimental
 
 The command line follows WSL closely, but the guest is a full macOS VM rather than a Linux distribution sharing a lightweight utility VM. The main practical differences are memory (macOS cannot hand idle memory back), boot time, and the need for an Apple SMC key. See [Orchard and WSL compared](compare.md).
 
+### Can I use ChatGPT Skydive on Windows with it?
+
+Yes, on a Windows host with an NVIDIA GPU, `reims-vgpu` and macOS 26. Skydive can use your Windows apps as well as Mac ones, and Orchard shares your main display with it only while it runs. Other Mac apps that operate the screen can be added. See [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md).
+
 ## Performance and resources
 
 ### How fast is it?

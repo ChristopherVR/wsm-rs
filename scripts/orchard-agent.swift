@@ -29,7 +29,7 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--pty-exec" 
 // `ORCHARD_AGENT_PORT` overrides the listen port (used for side-by-side testing) and
 // `ORCHARD_AGENT_NO_PORT_MIRROR=1` disables host localhost port mirroring.
 
-let agentVersion = "2.2.1"
+let agentVersion = "2.2.2"
 let agentProtocol = 2
 let defaultAgentPort: UInt16 = 47901
 /// When this agent process started (Unix seconds). Reported by `ping` and `version` so the
@@ -113,7 +113,9 @@ func listAllWindows() -> [WinInfo] {
         let layer = (entry[kCGWindowLayer as String] as? Int) ?? -1
         // Normal app windows (0), panels/sheets (3..19), and NSMenu popups/dropdowns (101)
         if layer < 0 || layer >= 500 || layer == 20 || layer == 24 || layer == 25 { continue }
-        if let alpha = entry[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
+        if let alpha = entry[kCGWindowAlpha as String] as? Double,
+            // A closing menu fades out: its last frames would stay on the host as a ghost.
+            alpha <= 0.01 || (layer >= 20 && alpha < 0.95) { continue }
         let owner = (entry[kCGWindowOwnerName as String] as? String) ?? ""
         if owner.isEmpty || ignoredWindowOwners.contains(owner) { continue }
         guard let bounds = entry[kCGWindowBounds as String] as? [String: Any] else { continue }

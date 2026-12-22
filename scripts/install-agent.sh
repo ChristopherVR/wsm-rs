@@ -188,5 +188,8 @@ if cmp -s "$plist_new" "$plist"; then
 else
   mv -f "$plist_new" "$plist"
 fi
-nohup /bin/sh -c "sleep 1; launchctl bootout gui/$uid/$label 2>/dev/null; launchctl bootstrap gui/$uid '$plist'" >/dev/null 2>&1 </dev/null &
+# bootout returns before the old job is gone (it waits for commands still running under the agent),
+# and bootstrap fails until then, so it is retried. Without this macOS is left with no agent.
+cd /
+nohup /bin/sh -c "sleep 1; launchctl bootout gui/$uid/$label; n=0; until launchctl bootstrap gui/$uid '$plist' || [ \$n -ge 45 ]; do n=\$((n+1)); sleep 1; done" >/tmp/orchard-agent-restart.log 2>&1 </dev/null &
 echo "orchard-agent installed; it restarts in about a second."

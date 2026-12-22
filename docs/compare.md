@@ -64,6 +64,7 @@ For everyday use, see [Basic commands](basic-commands.md).
 | Guest files from the host | `\\wsl$` network share | No network share of the macOS disk; drag files out of Finder onto the host, or keep your work in a host folder that macOS sees under `/Volumes/Host` |
 | Path translation | `wslpath` | `wsm path` |
 | Run host programs from the guest | Interop, on by default | Interop, on by default (`notepad.exe` or `wsmhost <program>`; `[interop] enabled = false` turns it off) ([details](interop.md)) |
+| Guest apps that operate host windows | Not provided | Mac apps such as ChatGPT Skydive can see and use your Windows desktop, on Windows hosts ([details](tutorials/chatgpt-skydive.md)) |
 | Localhost forwarding | Yes | Yes, `[vm] localhost_forwarding = true` by default; ports already in use on the host are skipped ([details](networking.md)) |
 | Clipboard and drag and drop | Clipboard | Two-way clipboard sync and two-way drag and drop |
 | Launcher integration | Start Menu entries for Linux GUI apps | Start Menu shortcuts (Windows) or XDG `.desktop` entries (Linux) with app icons (`wsm apps --sync-shortcuts`, `wsm shortcut`) |
@@ -78,4 +79,4 @@ For everyday use, see [Basic commands](basic-commands.md).
 
 ## When to use which
 
-Orchard does not replace WSL. Use WSL for Linux development on Windows. Use Orchard when you need something only macOS provides: Safari and WebKit, Swift and the Xcode toolchains, or a specific macOS app. Both can run on the same Windows machine, since both use the Windows hypervisor.
+Orchard does not replace WSL. Use WSL for Linux development on Windows. Use Orchard when you need something only macOS provides: Safari and WebKit, Swift and the Xcode toolchains, or a specific macOS app such as ChatGPT with Skydive. Both can run on the same Windows machine, since both use the Windows hypervisor.

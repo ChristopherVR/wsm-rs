@@ -285,7 +285,7 @@ impl<G: GuestIo> Provisioner<G> {
             if v != Verdict::Garbled || attempt == 2 {
                 return Ok(v);
             }
-            self.slow = if attempt == 0 { 3 } else { 6 };
+            self.slow = if self.slow < 3 { 3 } else { 6 };
             self.log(&format!(
                 "  typed line arrived garbled; typing {}x slower",
                 self.slow
@@ -483,7 +483,7 @@ impl<G: GuestIo> Provisioner<G> {
                     return Ok(());
                 }
                 Verdict::Garbled if attempt < 2 => {
-                    self.slow = if attempt == 0 { 3 } else { 6 };
+                    self.slow = if self.slow < 3 { 3 } else { 6 };
                     self.io.sleep(2.0);
                 }
                 Verdict::Garbled => {
@@ -1487,7 +1487,7 @@ mod tests {
         assert!(
             fake.typed
                 .iter()
-                .any(|(t, _)| t.contains("diskutil eraseDisk APFS 'Macintosh HD' GPT $T"))
+                .any(|(t, _)| t.contains("diskutil eraseDisk APFS '\\''Macintosh HD'\\'' GPT $T"))
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

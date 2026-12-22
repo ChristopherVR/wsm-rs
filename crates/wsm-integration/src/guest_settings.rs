@@ -177,6 +177,11 @@ if (( admin )); then
   S defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true >/dev/null 2>&1
 fi
 
+# Do not reopen the last session's apps at login: macOS holds back orchard-agent until they have
+# all responded, or for 60 s. Orchard opens the app you ask for. macOS 26 reads only this global
+# setting (not com.apple.loginwindow TALLogoutSavesState). A value already set in macOS stays.
+defaults read -g ApplePersistence >/dev/null 2>&1 || defaults write -g ApplePersistence -bool false
+
 # Setup Assistant: mark its screens as seen, once per macOS build, so the screens it shows
 # after an update do not appear over app windows.
 SA_V=$(sw_vers -productVersion 2>/dev/null)

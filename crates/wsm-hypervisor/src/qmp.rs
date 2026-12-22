@@ -164,11 +164,15 @@ impl BlockingQmp {
         })?;
         self.release_modifiers()?;
         std::thread::sleep(pace.gap);
+        // One event at a time: with Shift released together with its key, a busy guest can still
+        // apply it to the next character ("S=" arrives as "S+").
         for (down, up) in strokes {
-            self.input_events(down)?;
-            std::thread::sleep(pace.hold);
-            self.input_events(up)?;
-            std::thread::sleep(pace.gap);
+            for (events, pause) in [(down, pace.hold), (up, pace.gap)] {
+                for event in events {
+                    self.input_events(vec![event])?;
+                    std::thread::sleep(pause);
+                }
+            }
         }
         Ok(())
     }
@@ -397,6 +401,14 @@ impl QmpClient {
         Ok(())
     }
 
+    /// Hold Control-Option-Command-Power, macOS's own "quit everything and shut down" keys. With
+    /// the hypervisor flag hidden, macOS 15 and later ignore the short ACPI press of
+    /// [`Self::system_powerdown`] but honour this at the desktop (measured by quickemu).
+    pub async fn hold_shutdown_keys(&mut self) -> Result<(), QmpError> {
+        self.execute("send-key", Some(shutdown_keys())).await?;
+        Ok(())
+    }
+
     /// Send a single QMP key press (e.g. "ret", "esc", "tab") to the guest VM.
     pub async fn send_key(&mut self, qcode: &str) -> Result<(), QmpError> {
         self.execute(
@@ -427,6 +439,15 @@ where
         Ok(Err(join)) => Err(QmpError::Io(std::io::Error::other(join.to_string()))),
         Err(_) => Err(QmpError::Timeout),
     }
+}
+
+/// `send-key` arguments for [`QmpClient::hold_shutdown_keys`].
+fn shutdown_keys() -> Value {
+    let keys: Vec<Value> = ["ctrl", "alt", "meta_l", "power"]
+        .iter()
+        .map(|k| json!({ "type": "qcode", "data": k }))
+        .collect();
+    json!({ "keys": keys, "hold-time": 2000 })
 }
 
 #[cfg(test)]
@@ -529,9 +550,11 @@ mod tests {
         assert_eq!(events[1][0]["data"]["down"], true);
         assert_eq!(events[2][0]["data"]["down"], false);
         assert_eq!(events[3][0]["data"]["key"]["data"], "shift");
-        assert_eq!(events[3][1]["data"]["key"]["data"], "b");
-        assert_eq!(events[4][1]["data"]["key"]["data"], "shift");
-        assert_eq!(events.len(), 5, "nothing typed for the refused text");
+        assert_eq!(events[4][0]["data"]["key"]["data"], "b");
+        assert_eq!(events[5][0]["data"]["key"]["data"], "b");
+        assert_eq!(events[6][0]["data"]["key"]["data"], "shift");
+        assert_eq!(events[6][0]["data"]["down"], false);
+        assert_eq!(events.len(), 7, "nothing typed for the refused text");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

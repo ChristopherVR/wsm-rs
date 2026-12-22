@@ -37,6 +37,53 @@ impl QemuCommandSpec {
     }
 }
 
+/// Whether Mac apps need more pixels than macOS draws at 1x to look sharp on this PC.
+fn wants_retina(ui_scale: &str) -> bool {
+    ui_scale.trim().parse().unwrap_or_else(|_| host_scale_percent()) > 100
+}
+
+/// The largest Windows display scale among the connected monitors.
+#[cfg(windows)]
+fn host_scale_percent() -> u32 {
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+        SetThreadDpiAwarenessContext,
+    };
+    unsafe extern "system" fn largest(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> windows::core::BOOL {
+        let (mut x, mut y) = (0, 0);
+        if unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_ok() {
+            let dpi = unsafe { &mut *(out.0 as *mut u32) };
+            *dpi = (*dpi).max(x);
+        }
+        true.into()
+    }
+    let mut dpi = 96u32;
+    unsafe {
+        let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = EnumDisplayMonitors(None, None, Some(largest), LPARAM(&raw mut dpi as isize));
+        SetThreadDpiAwarenessContext(before);
+    }
+    dpi * 100 / 96
+}
+
+#[cfg(not(windows))]
+fn host_scale_percent() -> u32 {
+    100
+}
+
+/// The virtual display in pixels. `retina` doubles it, up to 4K: macOS then draws everything at
+/// the same size with twice the detail.
+fn guest_resolution(configured: &str, retina: bool) -> String {
+    let (w, h) = configured
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
+        .unwrap_or((1920, 1080));
+    let by = if retina && w == 1920 && h * 2 <= 2160 { 2 } else { 1 };
+    format!("{}x{}", w * by, h * by)
+}
+
 /// Build a high-performance, multi-threaded QEMU command line tailored for macOS on
 /// Windows (WSL2 KVM or WHPX) or Linux (KVM).
 pub fn build_macos_qemu_command(
@@ -324,11 +371,10 @@ pub fn build_macos_qemu_command_with_graphics(
 
     // 5. Display / vGPU: reims-graphics-pci (Metal 3 -> Vulkan, 60 Hz) or vmware-svga fallback
     if let Some(rom) = reims_gfx_rom {
-        let res = if config.vm.display_resolution.contains('x') {
-            config.vm.display_resolution.as_str()
-        } else {
-            "1920x1080"
-        };
+        let res = guest_resolution(
+            &config.vm.display_resolution,
+            host_os == HostOs::Windows && wants_retina(&config.compositor.ui_scale),
+        );
         args.extend([
             "-vga".into(),
             "none".into(),
@@ -445,8 +491,11 @@ pub fn build_macos_qemu_command_with_graphics(
             "none,id=audio0"
         } else if host_os == HostOs::Windows {
             "dsound,id=audio0"
-        } else {
+        } else if pipewire_answers() {
             "pipewire,id=audio0"
+        } else {
+            // QEMU exits at start when its PipeWire server is missing (ssh, containers, services).
+            "none,id=audio0"
         };
         if use_reims_vgpu {
             args.extend([
@@ -591,6 +640,17 @@ fn split_host_port(addr: &str) -> (&str, &str) {
     addr.rsplit_once(':').unwrap_or(("127.0.0.1", "47901"))
 }
 
+/// Whether the user's PipeWire server accepts connections. A socket left by one that ended does not.
+fn pipewire_answers() -> bool {
+    #[cfg(unix)]
+    {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .is_some_and(|d| std::os::unix::net::UnixStream::connect(std::path::Path::new(&d).join("pipewire-0")).is_ok())
+    }
+    #[cfg(not(unix))]
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,11 +683,25 @@ mod tests {
     }
 
     #[test]
+    fn retina_doubles_the_display_up_to_4k() {
+        assert_eq!(guest_resolution("1920x1080", false), "1920x1080");
+        assert_eq!(guest_resolution("1920x1080", true), "3840x2160");
+        assert_eq!(guest_resolution("auto", true), "3840x2160");
+        for unchanged in ["1600x900", "2560x1440", "3840x2160"] {
+            assert_eq!(guest_resolution(unchanged, true), unchanged);
+        }
+    }
+
+    #[test]
     fn generates_windows_whpx_reims_vgpu_command() {
         let tmp = std::env::temp_dir().join("wsm_test_reims.rom");
         std::fs::write(&tmp, b"ROM").unwrap();
         let mut cfg = WsmConfig::default();
         cfg.vm.reims_rom = Some(tmp.clone());
+        cfg.compositor.ui_scale = "150".into();
+        let retina = build_macos_qemu_command(&cfg, HostOs::Windows, HypervisorKind::Whpx).to_command_line();
+        assert!(retina.contains("resolution=3840x2160"));
+        cfg.compositor.ui_scale = "100".into();
         let spec = build_macos_qemu_command(&cfg, HostOs::Windows, HypervisorKind::Whpx);
         let cmd = spec.to_command_line();
         let _ = std::fs::remove_file(&tmp);
@@ -687,7 +761,7 @@ mod tests {
         let cmd = spec.to_command_line();
         assert!(cmd.contains("accel=kvm"));
         assert!(cmd.contains("vhost-vsock-pci,guest-cid=3"));
-        assert!(cmd.contains("pipewire,id=audio0"));
+        assert!(cmd.contains("pipewire,id=audio0") || cmd.contains("none,id=audio0"));
         assert!(cmd.contains("Haswell-noTSX,kvm=on"));
     }
 

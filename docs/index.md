@@ -2,7 +2,7 @@
 title: Home
 layout: orchard
 nav_order: 1
-description: Run macOS apps as native windows on Windows and Linux. Try Safari testing, build Swift apps and work with files on your host.
+description: Run macOS apps as native windows on Windows and Linux. Test in Safari, build Swift apps, and let ChatGPT Skydive for Mac work in your Windows apps.
 permalink: /
 ---
 
@@ -18,6 +18,7 @@ permalink: /
 ### Work across systems
 
 - [Run macOS apps](gui-apps.md)
+- [Use ChatGPT Skydive in your Windows apps](tutorials/chatgpt-skydive.md)
 - [Share files with macOS](filesystems.md)
 - [Test sites in Safari](tutorials/safari-webdriver.md)
 - [Build apps with Swift and Xcode](tutorials/xcode-and-swift.md)

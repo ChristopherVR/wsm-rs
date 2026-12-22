@@ -305,7 +305,24 @@ fixconfig)
     # The translator's hang watchdog restarts slow (disk-bound) first boots: off.
     BA=NVRAM.Add.7C436110-AB2A-4BBB-A880-FE41995C9F82.boot-args
     args=$(plutil -extract "$BA" raw -o - "$C")
-    case " $args " in *" a2x_hangwd=0 "*) ;; *) plutil -replace "$BA" -string "$args a2x_hangwd=0" "$C";; esac
+    case " $args " in *" a2x_hangwd=0 "*) ;; *) args="$args a2x_hangwd=0";; esac
+    # Liberator's bring-up switches print every kernel and PCI message on the screen, a third of a
+    # second or more a line in a VM. Without them macOS boots quietly.
+    args=$(printf '%s\n' $args | grep -v -E -- '^(-v|a2x_conlive=.*|pci_log=.*|pci_log_mode=.*)$' | tr '\n' ' ' | sed 's/ *$//')
+    plutil -replace "$BA" -string "$args" "$C"
+    # 27's kernelmanagerd crashes under the translator and never checks in with the kernel, so the
+    # IOKit root stays busy and WindowServer waits 240 s at every boot. These stop the kernel from
+    # marking it busy (from WSM; see macos27_root_busy_patches in opencore.rs).
+    if ! plutil -extract Kernel.Patch xml1 -o - "$C" 2>/dev/null | grep -q "Orchard: IOKit root"; then
+        n=$(plutil -extract Kernel.Patch raw -o - "$C" 2>/dev/null) || { n=0; plutil -insert Kernel.Patch -xml "<array/>" "$C"; }
+        for p in "StartIOKitMatching|SIuAMAYAAL4BAAAASIPECFtd/+A=|SIuAMAYAAL4AAAAASIPECFtd/+A=" \
+                 "iokitDaemonLaunched|SIsHvv//////kDAGAAA=|SIsHvgAAAAD/kDAGAAA="; do
+            IFS='|' read -r what find repl <<< "$p"
+            plutil -insert "Kernel.Patch.$n" -xml "<dict><key>Arch</key><string>x86_64</string><key>Base</key><string></string><key>Comment</key><string>Orchard: IOKit root not held for kernelmanagerd ($what)</string><key>Count</key><integer>1</integer><key>Enabled</key><true/><key>Find</key><data>$find</data><key>Identifier</key><string>kernel</string><key>Limit</key><integer>0</integer><key>Mask</key><data></data><key>MaxKernel</key><string>27.99.99</string><key>MinKernel</key><string>27.0.0</string><key>Replace</key><data>$repl</data><key>ReplaceMask</key><data></data><key>Skip</key><integer>0</integer></dict>" "$C" ||
+                die "could not add the IOKit root patch"
+            n=$((n + 1))
+        done
+    fi
     # Start 27 with no picker. This config names itself ORCHARD27: 26's boot entry is hidden for it
     # alone (activate), so 27 is the first entry and boots by itself, while 26's own config (the
     # copy `wsm macos27 build` kept for Recovery) still sees and starts 26.

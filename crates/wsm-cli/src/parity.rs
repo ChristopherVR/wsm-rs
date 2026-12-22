@@ -103,6 +103,9 @@ pub fn cmd_resources(
             bail!("{}", tr!("invalid resolution '{}' (expected WxH such as 1920x1080 or 2560x1440)", res));
         }
         config.vm.display_resolution = res;
+        if config.vm.reims_rom.is_none() {
+            println!("{}", tr!("Note: only reims-vgpu graphics use this resolution. With basic graphics macOS keeps the size the firmware sets at boot."));
+        }
     }
 
     if let Some(scale) = ui_scale {
@@ -549,7 +552,7 @@ pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
     report.push_str("\n== wsm.toml ==\n");
     report.push_str(&read_tail(cfg_path, 16 * 1024));
 
-    for log_name in ["qemu.log", "reims60-qemu.log", "reims-qemu.log", "reims60-serial.log"] {
+    for log_name in ["qemu.log", "qemu-previous.log", "reims60-qemu.log", "reims-qemu.log", "reims60-serial.log"] {
         let p = logs_dir.join(log_name);
         if p.is_file() {
             report.push_str(&format!("\n== {log_name} (tail) ==\n"));
@@ -1117,7 +1120,7 @@ for j in $system_jobs; do
 done
 
 # Ensure App Store & Apple ID services remain enabled
-for j in com.apple.appstoreagent com.apple.appstorecomponentsd com.apple.commerce com.apple.amsaccountsd com.apple.identityservicesd; do
+for j in com.apple.appstoreagent com.apple.appstorecomponentsd com.apple.commerce com.apple.amsaccountsd com.apple.identityservicesd com.apple.SecureBackupDaemon com.apple.syncdefaultsd com.apple.transparencyd; do
   launchctl enable gui/$U/$j 2>/dev/null
 done
 S launchctl enable system/com.apple.appstored
@@ -1165,8 +1168,11 @@ fixup_app() {
   exe=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$plist" 2>/dev/null)
   bin="$a/Contents/MacOS/$exe"
   if [[ -n "$exe" && -f "$bin" ]]; then
-    archs=$(lipo -archs "$bin" 2>/dev/null)
-    if [[ -n "$archs" && "$archs" != *x86_64* ]]; then
+    # `file` is part of macOS; `lipo` is a stub that asks to install the developer tools.
+    archs=$(file -b "$bin" 2>/dev/null | grep -oE 'x86_64|arm64e?' | sort -u | tr '\n' ' ')
+    archs=${archs% }
+    # The experimental macOS 27 build translates Apple Silicon apps.
+    if [[ -n "$archs" && "$archs" != *x86_64* && $(sw_vers -productVersion | cut -d. -f1) -lt 27 ]]; then
       echo "ERROR: ${a:t:r} is Apple Silicon only ($archs) and cannot run on x86_64 macOS" >&2
       return 2
     fi

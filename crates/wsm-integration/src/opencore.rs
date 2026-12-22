@@ -495,7 +495,9 @@ pub const MACOS27_KDK_KEXTS: [&str; 3] = [
 /// - Adds `Kernel.Add` entries for the three KDK graphics kexts at index 0 (`MinKernel` 27.0.0).
 ///   The kext bundles themselves must be copied into `EFI/OC/Kexts` from the user's own KDK.
 /// - Appends `a2x_hangwd=0` to `boot-args` (the translator's hang watchdog restarts slow first
-///   boots).
+///   boots) and drops the verbose-boot switches Liberator adds: each line they print takes a
+///   third of a second or more in a VM.
+/// - Adds [`macos27_root_busy_patches`].
 /// - `ShowPicker` = false and `InstanceIdentifier` = [`MACOS27_INSTANCE_ID`].
 ///
 /// Running it twice changes nothing more.
@@ -557,19 +559,77 @@ pub fn apply_macos27_boot_config(root: &mut Dictionary) -> Result<()> {
             .and_then(Value::as_string)
             .unwrap_or("")
             .to_string();
-        if !args.split_whitespace().any(|a| a == "a2x_hangwd=0") {
-            let joined = if args.trim().is_empty() {
-                "a2x_hangwd=0".to_string()
-            } else {
-                format!("{args} a2x_hangwd=0")
-            };
-            apple.insert("boot-args".into(), s(&joined));
+        let mut kept: Vec<&str> = args
+            .split_whitespace()
+            .filter(|a| {
+                *a != "-v" && !["a2x_conlive=", "pci_log=", "pci_log_mode="].iter().any(|p| a.starts_with(p))
+            })
+            .collect();
+        if !kept.contains(&"a2x_hangwd=0") {
+            kept.push("a2x_hangwd=0");
+        }
+        apple.insert("boot-args".into(), s(&kept.join(" ")));
+    }
+    {
+        let kernel = dict(root, "Kernel")?;
+        if !kernel.contains_key("Patch") {
+            kernel.insert("Patch".into(), Value::Array(vec![]));
+        }
+        let patches = kernel
+            .get_mut("Patch")
+            .and_then(Value::as_array_mut)
+            .context("config.plist Kernel.Patch is not an array")?;
+        for patch in macos27_root_busy_patches() {
+            if !patches.contains(&patch) {
+                patches.push(patch);
+            }
         }
     }
     let boot = dict(dict(root, "Misc")?, "Boot")?;
     boot.insert("ShowPicker".into(), b(false));
     boot.insert("InstanceIdentifier".into(), s(MACOS27_INSTANCE_ID));
     Ok(())
+}
+
+/// Kernel patches that stop macOS 27 from waiting 240 s for the IOKit root at every boot.
+///
+/// The kernel marks the root busy until kernelmanagerd checks in. macOS 27's kernelmanagerd is
+/// arm64e and crashes under the translator, so it never does, and WindowServer waits out its full
+/// timeout. These turn the `adjustBusy(1)` of `StartIOKitMatching` and the `adjustBusy(-1)` of
+/// `iokitDaemonLaunched` into `adjustBusy(0)`. The byte patterns are WSM's (mxhm11cr/WSM,
+/// Apache-2.0, `wsm27-build.sh`), which measured the desktop after about 60 s instead of 336 s on
+/// 27.2. A kernel without them boots unpatched.
+fn macos27_root_busy_patches() -> Vec<Value> {
+    let patch = |what: &str, find: &[u8], replace: &[u8]| {
+        entry(&[
+            ("Arch", s("x86_64")),
+            ("Base", s("")),
+            ("Comment", s(&format!("Orchard: IOKit root not held for kernelmanagerd ({what})"))),
+            ("Count", i(1)),
+            ("Enabled", b(true)),
+            ("Find", data(find)),
+            ("Identifier", s("kernel")),
+            ("Limit", i(0)),
+            ("Mask", data(&[])),
+            ("MaxKernel", s("27.99.99")),
+            ("MinKernel", s("27.0.0")),
+            ("Replace", data(replace)),
+            ("ReplaceMask", data(&[])),
+            ("Skip", i(0)),
+        ])
+    };
+    vec![
+        patch(
+            "StartIOKitMatching",
+            b"\x48\x8b\x80\x30\x06\x00\x00\xbe\x01\x00\x00\x00\x48\x83\xc4\x08\x5b\x5d\xff\xe0",
+            b"\x48\x8b\x80\x30\x06\x00\x00\xbe\x00\x00\x00\x00\x48\x83\xc4\x08\x5b\x5d\xff\xe0",
+        ),
+        patch(
+            "iokitDaemonLaunched",
+            b"\x48\x8b\x07\xbe\xff\xff\xff\xff\xff\x90\x30\x06\x00\x00",
+            b"\x48\x8b\x07\xbe\x00\x00\x00\x00\xff\x90\x30\x06\x00\x00",
+        ),
+    ]
 }
 
 /// macOS 26's side of the macOS 27 build: `csr-active-config` = 0x00000A03 (SIP lowered), which
@@ -691,7 +751,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// `config` with a `Kernel > Add` entry for each of `kexts`, after the entries it has, in the
-/// set's order (the order OpenCore loads them in). Unchanged when `kexts` is empty.
+/// set's order (the order OpenCore loads them in), and the `clump_size=16` boot argument:
+/// macOS then maps memory for the GPU 64 KiB at a time instead of 16, which reims-vgpu measured
+/// as about 40% fewer mappings. Unchanged when `kexts` is empty.
 fn add_guest_kexts(config: &[u8], kexts: &[GuestKext]) -> Result<Vec<u8>> {
     if kexts.is_empty() {
         return Ok(config.to_vec());
@@ -716,6 +778,11 @@ fn add_guest_kexts(config: &[u8], kexts: &[GuestKext]) -> Result<Vec<u8>> {
                 != Some(k.bundle.as_str())
         });
         add.push(k.add_entry());
+    }
+    let apple = dict(dict(dict(&mut root, "NVRAM")?, "Add")?, APPLE_NVRAM_GUID)?;
+    let args = apple.get("boot-args").and_then(Value::as_string).unwrap_or("").to_string();
+    if !args.split_whitespace().any(|a| a.starts_with("clump_size=")) {
+        apple.insert("boot-args".into(), s(format!("{args} clump_size=16").trim()));
     }
     let mut out = Vec::new();
     Value::Dictionary(root)
@@ -1082,7 +1149,7 @@ mod tests {
         );
         dict(dict(dict(&mut root, "NVRAM").unwrap(), "Add").unwrap(), APPLE_NVRAM_GUID)
             .unwrap()
-            .insert("boot-args".into(), s("-v a2x_hangwd=0"));
+            .insert("boot-args".into(), s("-v a2x_hangwd=0 a2x_conlive=1 pci_log=0x1 pci_log_mode=2 keepsyms=1"));
         apply_macos27_boot_config(&mut root).unwrap();
         let once = Value::Dictionary(root.clone());
         apply_macos27_boot_config(&mut root).unwrap();
@@ -1096,11 +1163,21 @@ mod tests {
         for k in REIMS_VGPU_KEXTS {
             assert_eq!(get(find(k), &["MaxKernel"]), &s("99.99.99"));
         }
-        // Already present: not appended twice.
+        // Already present: not appended twice. Verbose switches are gone.
         assert_eq!(
             get(&v, &["NVRAM", "Add", APPLE_NVRAM_GUID, "boot-args"]),
-            &s("-v a2x_hangwd=0")
+            &s("a2x_hangwd=0 keepsyms=1")
         );
+        let patches = get(&v, &["Kernel", "Patch"]).as_array().unwrap();
+        assert_eq!(patches.len(), 2);
+        // The guest script writes the same bytes as base64.
+        let script = include_str!("../../../scripts/macos27/orchard27-build.sh");
+        for p in patches {
+            use base64::Engine as _;
+            let b64 = |k: &str| base64::engine::general_purpose::STANDARD.encode(get(p, &[k]).as_data().unwrap());
+            assert!(script.contains(&format!("|{}|{}\"", b64("Find"), b64("Replace"))));
+            assert_eq!(get(p, &["MinKernel"]), &s("27.0.0"));
+        }
     }
 
     #[test]
@@ -1277,6 +1354,10 @@ mod tests {
         let e = add[0].as_dictionary().unwrap();
         assert_eq!(e.get("BundlePath").and_then(Value::as_string), Some("Graft.kext"));
         assert_eq!(e.get("Enabled"), Some(&Value::Boolean(true)));
+        assert_eq!(
+            get(&v, &["NVRAM", "Add", APPLE_NVRAM_GUID, "boot-args"]),
+            &s("keepsyms=1 tlbto_us=0 vti=9 clump_size=16")
+        );
         // The identity is the same as without kexts.
         assert_eq!(MachineIdentity::from_config_plist(&config), Some(id));
         let _ = std::fs::remove_dir_all(&dir);

@@ -146,11 +146,47 @@ pub struct InteropConfig {
     /// host as you; set `enabled = false` to turn it off.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Windows: Mac apps that bring a helper which operates the screen, as `App = "Helper"`.
+    /// While the app is open in its own window (`wsm run` or its shortcut) and the helper runs,
+    /// the main display is shared with macOS, so the helper can work on Windows. Needs
+    /// `enabled`. Empty turns it off; `wsm host-desktop` shares by hand.
+    #[serde(default = "default_screen_helpers")]
+    pub share_desktop_with: std::collections::BTreeMap<String, String>,
+}
+
+impl InteropConfig {
+    /// The helper process that comes with the Mac app `app`.
+    pub fn screen_helper(&self, app: &str) -> Option<&str> {
+        let name = |s: &str| s.trim().to_lowercase().trim_end_matches(".app").to_string();
+        let app = name(app);
+        self.share_desktop_with
+            .iter()
+            .find(|(a, helper)| name(a) == app && !helper.trim().is_empty())
+            .map(|(_, helper)| helper.trim())
+    }
+}
+
+fn default_screen_helpers() -> std::collections::BTreeMap<String, String> {
+    [("ChatGPT", "Skydive"), ("Codex", "Skydive")].map(|(a, h)| (a.into(), h.into())).into()
+}
+
+#[cfg(test)]
+#[test]
+fn screen_helpers_are_a_setting() {
+    let read = |s: &str| toml::from_str::<InteropConfig>(s).unwrap();
+    let c = read("");
+    assert_eq!(c.screen_helper("chatgpt.app"), Some("Skydive"));
+    assert_eq!((c.screen_helper("Safari"), c.screen_helper("ChatGPT Atlas")), (None, None));
+    let c = read("[share_desktop_with]\n\"My App\" = \"Its Helper\"");
+    assert_eq!((c.screen_helper("my app"), c.screen_helper("ChatGPT")), (Some("Its Helper"), None));
+    assert!(read("share_desktop_with = {}").share_desktop_with.is_empty());
+    let saved = toml::to_string(&InteropConfig::default()).unwrap();
+    assert_eq!(read(&saved).share_desktop_with, InteropConfig::default().share_desktop_with);
 }
 
 impl Default for InteropConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, share_desktop_with: default_screen_helpers() }
     }
 }
 
@@ -642,7 +678,16 @@ pub fn ensure_ovmf_vars(vm: &VmConfig) -> std::io::Result<()> {
     if let Some(dir) = vm.ovmf_vars.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::copy(template, &vm.ovmf_vars).map(|_| ())
+    // Rename a finished copy into place, so an interrupted one is never taken for the real file.
+    // Some packages install the template read-only, and QEMU must be able to write its copy.
+    let part = vm.ovmf_vars.with_extension("part");
+    std::fs::copy(template, &part)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&part, &vm.ovmf_vars)
 }
 
 impl Default for WsmConfig {
