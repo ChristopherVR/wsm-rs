@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.24] - 2026-12-22
 
 ### Added
 - Windows: open ChatGPT and start Skydive, and Orchard shares your main display with it by itself. No `wsm host-desktop` is needed. Sharing ends when Skydive or ChatGPT closes, and a notification area icon shows while it is on. **Skydive then has the same control of Windows as you.** The apps and their helpers are a setting, `[interop.share_desktop_with]`, so any Mac app that operates the screen can be added. Leave the table empty to turn this off.
