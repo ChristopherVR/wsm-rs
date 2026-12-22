@@ -461,7 +461,8 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
     if !disk.is_file() {
         bail!("{}", tr!("macOS disk image not found at {}", disk.display()));
     }
-    let before = std::fs::metadata(disk)?.len();
+    // A sparse image takes less room on the drive than its length says.
+    let before = wsm_hypervisor::qcow2::size_on_drive(disk)?;
     let qimg = find_qemu_img(config)?;
 
     let tmp = disk.with_extension("compact.qcow2");
@@ -511,9 +512,74 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
     }
     let _ = std::fs::remove_file(&old);
 
-    let after = std::fs::metadata(disk)?.len();
+    let after = wsm_hypervisor::qcow2::size_on_drive(disk)?;
     println!(
         "{}", tr!("Compaction complete: {} GiB -> {} GiB (saved {} GiB).", format_args!("{:.2}", before as f64 / (1024.0 * 1024.0 * 1024.0)), format_args!("{:.2}", after as f64 / (1024.0 * 1024.0 * 1024.0)), format_args!("{:.2}", before.saturating_sub(after) as f64 / (1024.0 * 1024.0 * 1024.0))));
+    print_kept_installers();
+    Ok(())
+}
+
+/// `wsm compact --free-space`: have macOS name every block it does not use, so that the disk image
+/// can give them up. macOS does this by itself for files deleted now, but not for those deleted
+/// before the disk supported it.
+pub fn cmd_free_space(config: &WsmConfig) -> Result<()> {
+    let agent = AgentClient::new(&config.daemon.guest_agent_addr);
+    if !agent.ping() {
+        bail!("{}", tr!("orchard-agent is not reachable at {}. Start and sign in to macOS first.", config.daemon.guest_agent_addr));
+    }
+    let script = b64_encode(include_bytes!("free_space.pl"));
+    let command = format!("printf '%s' '{script}' | base64 -D | /usr/bin/perl; rc=$?; sync; sleep 3; exit $rc");
+    let (code, stdout, stderr) = exec_agent_long_env(&agent, &command, &[], Duration::from_secs(300))?;
+    let freed: u64 = stdout.trim().parse().unwrap_or(0);
+    if code != 0 || freed == 0 {
+        bail!("{}", tr!("macOS could not free its unused space: {}", if stderr.trim().is_empty() { "less than 5 GiB is free" } else { stderr.trim() }));
+    }
+    println!("{}", tr!("Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).", gib(freed)));
+    Ok(())
+}
+
+/// The files of Apple's full installers in `dir`: the packages, their descriptions and unfinished
+/// downloads. Nothing else that is in the folder.
+fn installer_files(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("InstallAssistant-")
+                && [".pkg", ".json", ".part", ".done"].iter().any(|end| name.ends_with(end))
+        })
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            m.is_file().then(|| (e.path(), m.len()))
+        })
+        .collect()
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// Say how much room the kept installers take, if there are any.
+pub fn print_kept_installers() {
+    let bytes: u64 = installer_files(&crate::installer_cache_dir()).iter().map(|(_, n)| n).sum();
+    if bytes >= 1 << 30 {
+        println!("{}", tr!("Apple's macOS installer is kept for later installs and takes {} GiB. `wsm compact --installers` deletes it.", gib(bytes)));
+    }
+}
+
+/// `wsm compact --installers`: delete the downloaded full installers. A later install downloads
+/// the one it needs again.
+pub fn cmd_delete_installers(config: &WsmConfig) -> Result<()> {
+    if wsm_core::setup_state::setup_in_progress(&config.data_dir()) {
+        bail!("{}", tr!("a macOS install is running and may need the installer. Try again when it has finished."));
+    }
+    let dir = crate::installer_cache_dir();
+    let mut freed = 0;
+    for (path, bytes) in installer_files(&dir) {
+        std::fs::remove_file(&path).with_context(|| tr!("could not delete {}", path.display()).to_string())?;
+        freed += bytes;
+    }
+    println!("{}", tr!("Deleted {} GiB of macOS installers from {}.", gib(freed), dir.display()));
     Ok(())
 }
 
@@ -1550,6 +1616,27 @@ fn daemon_vm_state(control_addr: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_installer_files_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("wsm-installer-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("InstallAssistant-folder.pkg")).unwrap();
+        for name in ["InstallAssistant-15.8-24H1.pkg", "InstallAssistant-15.8-24H1.json", "InstallAssistant-26.7-25G1.pkg.part", "notes.pkg", "InstallAssistant-notes.txt"] {
+            std::fs::write(dir.join(name), b"12345").unwrap();
+        }
+        let mut found: Vec<_> = super::installer_files(&dir)
+            .into_iter()
+            .map(|(p, n)| (p.file_name().unwrap().to_string_lossy().into_owned(), n))
+            .collect();
+        found.sort();
+        assert_eq!(found, [
+            ("InstallAssistant-15.8-24H1.json".to_string(), 5),
+            ("InstallAssistant-15.8-24H1.pkg".to_string(), 5),
+            ("InstallAssistant-26.7-25G1.pkg.part".to_string(), 5),
+        ]);
+        assert!(super::installer_files(&dir.join("missing")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::{
         encode_kcpassword, installer_app_name, is_xcode_target, newest_full_installer, stage_installer_script,
         redact_diagnostic_text, validate_resource_limits,

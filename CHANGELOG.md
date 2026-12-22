@@ -5,11 +5,19 @@ into its GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+- `wsm compact --free-space` frees the space of files you deleted in macOS before this version, in seconds and without copying the disk image.
+- `wsm compact --installers` deletes Apple's macOS installers (about 15 GB each) that Orchard keeps for later installs. `wsm install-os` and `wsm compact` say how much they take.
+
 ### Changed
 - Windows: macOS no longer holds its full memory from the moment it starts. Orchard offers the part macOS does not use to Windows, which compresses it: when macOS is paused, 3 minutes after it starts, and then at most every 30 minutes. With 8 GB, an idle macOS went from 9.0 GB to about 0.5 GB in Task Manager, and the PC gained about 5 GB (the compressed memory still takes some space). `[vm] release_memory = false` turns it off.
 - The installed macOS disk is attached through VirtIO instead of an emulated SATA controller, also with `reims-vgpu`. On Windows, macOS starts a few seconds sooner, reads small pieces of data more than twice as fast, and reads whole apps about 15% faster. If your macOS does not start from it, set `[vm] disk_bus = "sata"`.
 - Commands that start macOS notice sooner that it is ready. Before, a check sent too early could hold them up for another 5 seconds.
-- Files you delete in macOS free their space inside the disk image, so the image grows more slowly.
+- Files you delete in macOS free their space inside the disk image, so new data reuses it. On Windows, the image also gives that space back to your drive when macOS stops: in a test, deleting 2 GB made it 2.1 GB smaller.
+- Saving new small files from macOS to a shared host folder is about three times as fast (7 instead of 22 seconds for 250 files).
+- Mac app windows show what you type a little sooner: about 85 instead of 120 ms from key press to picture in a test on a busy PC. Changes that an app makes by itself after a quiet time show within about 0.2 seconds, where it could take up to 3.
+- `wsm stop` wakes a paused macOS and shuts it down properly. Before, it waited 90 seconds and then switched macOS off.
+- `wsm compact` reports what the disk image really takes on your drive.
 - `wsm install-os` copies the downloaded installer into macOS about 2.5 times as fast (20 instead of 49 seconds for 2 GB on a SATA SSD), and macOS no longer waits for every write to reach your drive while Apple's installer runs. If your PC loses power during that step, start the installation again.
 - `wsm install-os` and `wsm repair` start macOS Recovery for the first-boot setup without holding Cmd+R, when the recovery image is still on your PC. Missed keys could end an installation at this step after an hour or more.
 - macOS asks for your PC's open ports once and is told when they change, instead of asking every 1.5 seconds. Run `wsm agent install` to update to orchard-agent 2.2.3.

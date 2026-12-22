@@ -483,7 +483,7 @@ Run `wsm help` to browse commands or `wsm help macos27 startup` for a specific c
 | `wsm sim-tune` | Optimize iOS Simulator / CoreSimulator for vGPU |
 | `wsm resources [--cpus N] [--memory MiB] [--resolution WxH] [--ui-scale S]` | Inspect or update CPUs, memory, resolution and scale |
 | `wsm trim [--force]` | Disable optional background services and Spotlight indexing |
-| `wsm compact` | Reclaim unused blocks from macos.qcow2 |
+| `wsm compact` | Reclaim unused blocks from macos.qcow2 (`--free-space`: in seconds, while macOS runs; `--installers`: delete the kept macOS installers) |
 | `wsm upgrade-macos [--version X] [--fetch] [--list]` | Upgrade macOS in place to the newest macOS 26 Tahoe |
 | `wsm vm-cmd` | Print the exact configured QEMU WHPX/KVM command line |
 | `wsm diagnostics` | Generate a redacted diagnostics bundle for troubleshooting |

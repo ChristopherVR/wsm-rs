@@ -14,8 +14,8 @@
 
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use flate2::{Decompress, FlushDecompress};
@@ -35,6 +35,46 @@ pub const MAX_FB_DIM: u32 = 16384;
 pub const MAX_RECT_BYTES: usize = 128 * 1024 * 1024;
 /// Longest desktop name / failure reason string accepted.
 const MAX_REASON: usize = 64 * 1024;
+
+/// Keeps QEMU looking at the macOS screen often enough.
+///
+/// QEMU looks for changes every 30 ms, but waits 50 ms longer after each look that finds none, up
+/// to 3 s. Input sets that back to 30 ms. What macOS does a moment after a key press, or by
+/// itself, was therefore shown late. [`NUDGE`] counts as input for QEMU and does nothing in macOS.
+#[derive(Debug, Default)]
+pub struct Nudger {
+    input: Option<Instant>,
+    sent: Option<Instant>,
+}
+
+/// Release of Scroll Lock. QEMU drops the release of a key that is not down, and macOS does nothing
+/// with a Scroll Lock that is held. It must be a key of QEMU's `en-us` keymap: QEMU logs a warning
+/// for each unknown one.
+pub const NUDGE: [u8; 8] = [4, 0, 0, 0, 0, 0, 0xff, 0x14];
+
+impl Nudger {
+    /// How long macOS may take to react to input.
+    const REACTION: Duration = Duration::from_millis(1000);
+    const REACTING: Duration = Duration::from_millis(25);
+    /// QEMU's waits grow to 180 ms in this time. Nudging more often costs CPU for little.
+    const STILL: Duration = Duration::from_millis(500);
+
+    /// The user pressed a key or used the mouse.
+    pub fn input(&mut self, now: Instant) {
+        self.input = Some(now);
+    }
+
+    /// Time until the next nudge. Zero: send [`NUDGE`] now and call [`Self::sent`].
+    pub fn wait(&self, now: Instant) -> Duration {
+        let reacting = self.input.is_some_and(|t| now.duration_since(t) < Self::REACTION);
+        let every = if reacting { Self::REACTING } else { Self::STILL };
+        self.sent.map_or(Duration::ZERO, |t| every.saturating_sub(now.duration_since(t)))
+    }
+
+    pub fn sent(&mut self, now: Instant) {
+        self.sent = Some(now);
+    }
+}
 
 /// Pixel-space rectangle (framebuffer or window coordinates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -239,9 +279,42 @@ impl RfbOptions {
 pub struct RfbWriter {
     stream: Arc<Mutex<TcpStream>>,
     size: Arc<Mutex<(u16, u16)>>,
+    nudger: Arc<(Mutex<Nudger>, Condvar)>,
 }
 
 impl RfbWriter {
+    /// Nudge QEMU (see [`Nudger`]) until the connection ends, or `wanted` returns None. Some(false)
+    /// means that nobody can see the picture right now.
+    pub fn spawn_nudger(&self, wanted: impl Fn() -> Option<bool> + Send + 'static) {
+        let writer = self.clone();
+        std::thread::spawn(move || {
+            let (nudger, input) = &*writer.nudger;
+            while let Some(visible) = wanted() {
+                let mut n = nudger.lock().unwrap_or_else(|e| e.into_inner());
+                let mut wait = Duration::from_millis(100);
+                if visible {
+                    let now = Instant::now();
+                    if n.wait(now).is_zero() {
+                        n.sent(now);
+                        drop(n);
+                        if writer.send(&NUDGE).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    wait = wait.min(n.wait(now));
+                }
+                drop(input.wait_timeout(n, wait));
+            }
+        });
+    }
+
+    fn note_input(&self) {
+        let (nudger, input) = &*self.nudger;
+        nudger.lock().unwrap_or_else(|e| e.into_inner()).input(Instant::now());
+        input.notify_one();
+    }
+
     fn send(&self, bytes: &[u8]) -> io::Result<()> {
         let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         s.write_all(bytes)
@@ -252,7 +325,9 @@ impl RfbWriter {
         pkt[0] = 4;
         pkt[1] = down as u8;
         pkt[4..8].copy_from_slice(&keysym.to_be_bytes());
-        self.send(&pkt)
+        self.send(&pkt)?;
+        self.note_input();
+        Ok(())
     }
 
     /// PointerEvent. `mask` bits: 0 left, 1 middle, 2 right, 3..=6 wheel up/down/left/right.
@@ -262,7 +337,9 @@ impl RfbWriter {
         pkt[1] = mask;
         pkt[2..4].copy_from_slice(&x.to_be_bytes());
         pkt[4..6].copy_from_slice(&y.to_be_bytes());
-        self.send(&pkt)
+        self.send(&pkt)?;
+        self.note_input();
+        Ok(())
     }
 
     /// One wheel click: press then release of RFB button `button` (4 up, 5 down, 6 left,
@@ -482,6 +559,7 @@ pub fn handshake(mut stream: TcpStream, opts: &RfbOptions) -> Result<RfbSession>
     let writer = RfbWriter {
         stream: Arc::new(Mutex::new(stream)),
         size: Arc::new(Mutex::new((width as u16, height as u16))),
+        nudger: Arc::default(),
     };
     writer.request_update(false, Rect::new(0, 0, width, height))?;
 
@@ -748,6 +826,23 @@ impl RfbSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nudges_follow_input_and_slow_down_after_it() {
+        let mut n = Nudger::default();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(n.wait(t0), ms(0), "the first one is due at once");
+        n.sent(t0);
+        assert_eq!(n.wait(t0 + ms(50)), ms(450));
+        n.input(t0 + ms(50));
+        assert_eq!(n.wait(t0 + ms(50)), ms(0), "input makes it due");
+        n.sent(t0 + ms(50));
+        assert_eq!(n.wait(t0 + ms(60)), ms(15));
+        n.sent(t0 + ms(1100));
+        assert_eq!(n.wait(t0 + ms(1100)), ms(500), "macOS had its time to react");
+        assert_eq!((NUDGE[0], NUDGE[1]), (4, 0), "a key release, never a press");
+    }
     use std::net::TcpListener;
     use std::sync::mpsc;
 

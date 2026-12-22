@@ -1063,5 +1063,12 @@
   "{} can see and control this PC": "{} がこの PC を表示および操作できます",
   "Orchard shares your main display while {} runs. Close {} or {} to stop.": "{} の実行中、Orchard はメインディスプレイを共有します。停止するには {} または {} を閉じてください。",
   "Opening {} from macOS. This can take a few minutes if macOS is switched off.": "macOS の {} を開いています。macOS が停止している場合は数分かかることがあります。",
-  "wsmd cannot use its control port {}: {}. Close the program that uses it, or set another `control_addr` under `[daemon]` in wsm.toml.": "wsmd は制御ポート {} を使用できません: {}。このポートを使用しているプログラムを終了するか、wsm.toml の `[daemon]` で別の `control_addr` を設定してください。"
+  "wsmd cannot use its control port {}: {}. Close the program that uses it, or set another `control_addr` under `[daemon]` in wsm.toml.": "wsmd は制御ポート {} を使用できません: {}。このポートを使用しているプログラムを終了するか、wsm.toml の `[daemon]` で別の `control_addr` を設定してください。",
+  "Instead delete Apple's full macOS installers (about 15 GB each) that `wsm install-os` keeps for later installs. macOS can keep running": "代わりに、`wsm install-os` が今後のインストール用に保存している Apple の完全な macOS インストーラ (それぞれ約 15 GB) を削除します。macOS は実行したままで構いません",
+  "Apple's macOS installer is kept for later installs and takes {} GiB. `wsm compact --installers` deletes it.": "Apple の macOS インストーラは今後のインストール用に保存されており、{} GiB を使用しています。`wsm compact --installers` で削除できます。",
+  "a macOS install is running and may need the installer. Try again when it has finished.": "macOS のインストールが実行中で、インストーラが必要な可能性があります。完了してからもう一度お試しください。",
+  "Deleted {} GiB of macOS installers from {}.": "macOS インストーラ {} GiB を {} から削除しました。",
+  "Instead free the space of files you deleted in macOS. This takes seconds while macOS runs, and the image gets smaller by the next time macOS stops": "代わりに、macOS で削除したファイルの領域を解放します。macOS の実行中に数秒で完了し、遅くとも次に macOS が停止したときにイメージが小さくなります",
+  "macOS could not free its unused space: {}": "macOS は未使用の領域を解放できませんでした: {}",
+  "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "macOS が使用していない {} GiB を解放しました。遅くとも次に macOS が停止したとき (`wsm stop`) にディスクイメージが小さくなります。"
 }

@@ -376,7 +376,16 @@ enum Commands {
     /// Register Windows Explorer double-click handlers (HKCU) for .dmg, .pkg, and .app files.
     RegisterShell,
     /// Compact macos.qcow2 with zstd compression while the VM is stopped to reclaim host disk space.
-    Compact,
+    Compact {
+        /// Instead delete Apple's full macOS installers (about 15 GB each) that `wsm install-os`
+        /// keeps for later installs. macOS can keep running.
+        #[arg(long)]
+        installers: bool,
+        /// Instead free the space of files you deleted in macOS. This takes seconds while macOS
+        /// runs, and the image gets smaller by the next time macOS stops.
+        #[arg(long, conflicts_with = "installers")]
+        free_space: bool,
+    },
     /// Export a redacted diagnostic report (host capabilities, wsm.toml, QEMU/serial logs) to Desktop.
     Diagnostics,
     /// Enable or disable hands-free macOS automatic login (/etc/kcpassword + autoLoginUser).
@@ -972,7 +981,7 @@ fn may_start_vm(cmd: &Commands) -> bool {
             | Commands::UpgradeMacos { .. }
             | Commands::Update
             | Commands::Autologin { .. }
-            | Commands::Compact
+            | Commands::Compact { .. }
     )
 }
 
@@ -1216,7 +1225,7 @@ async fn run(cli: Cli) -> Result<()> {
             | Commands::Autologin { .. }
             | Commands::Login(_)
             | Commands::Browser { mode: Some(_) }
-            | Commands::Compact
+            | Commands::Compact { .. }
             | Commands::Macos27 { action: macos27::Macos27Command::Build { .. } | macos27::Macos27Command::Startup { .. } }
     )
     .then(|| HeartbeatGuard::start(&config.daemon.control_addr));
@@ -1723,7 +1732,9 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::RegisterShell => parity::cmd_register_shell(),
-        Commands::Compact => parity::cmd_compact(&config),
+        Commands::Compact { installers: true, .. } => parity::cmd_delete_installers(&config),
+        Commands::Compact { free_space: true, .. } => parity::cmd_free_space(&config),
+        Commands::Compact { .. } => parity::cmd_compact(&config),
         Commands::Diagnostics => parity::cmd_diagnostics(&config, &cfg_path),
         Commands::Autologin {
             user,
@@ -2626,6 +2637,7 @@ async fn run_unattended(
         Err(why) => println!(
             "{}", tr!("No prebuilt orchard-agent was available ({}).\nTo finish: open Terminal in macOS (`wsm view`), run `xcode-select --install`, then run `wsm agent bootstrap` here and paste the line it prints.", why)),
     }
+    parity::print_kept_installers();
     Ok(())
 }
 

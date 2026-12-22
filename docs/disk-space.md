@@ -47,9 +47,25 @@ To see how full the disk is from inside macOS:
 wsm df -h /
 ```
 
-## Shrink the image with `wsm compact`
+## Space you free in macOS
 
-When you delete files in macOS, macOS sends TRIM to the disk and Orchard frees the space inside the `qcow2` file, so new data can reuse it. The file itself does not get smaller on Windows. `wsm compact` rewrites the image, which returns the space to the host and compresses the data:
+When you delete files in macOS, macOS sends TRIM to the disk and Orchard frees the space inside the `qcow2` file, so new data can reuse it. The host gets the space back too:
+
+- **On Linux**, right away.
+- **On Windows**, when macOS stops (`wsm stop`, or a shutdown inside macOS). The image is then a sparse file: Explorer still shows the old length under **Size**, and what the file really takes under **Size on disk**. Images with internal snapshots or encryption are left alone.
+
+macOS does not do this for files it deleted before the disk supported TRIM (Orchard 0.1.24 and older, or `disk_bus = "sata"`). To free that space once, run this while macOS runs:
+
+```bash
+wsm compact --free-space
+wsm stop
+```
+
+It takes seconds and copies nothing: macOS reserves its free space, except for 4 GiB, and lets it go again. On a 90 GB test disk with 44 GiB free, this took 12 seconds and found 8 GiB in the image that macOS no longer used. It needs the default `disk_bus = "virtio"`.
+
+## Shrink the image further with `wsm compact`
+
+`wsm compact` rewrites the image and compresses the data:
 
 ```bash
 wsm stop
@@ -66,7 +82,7 @@ Things to know:
 
 - **Free space.** The conversion writes a full copy before the original is removed, so the host drive needs room for the compacted image.
 - **`qemu-img`.** It uses `qemu-img` next to the configured `qemu_binary`, then the one in the `reims-vgpu` runtime, then `qemu-img` on `PATH`.
-- **What it can reclaim.** Blocks that are unallocated or contain only zeros, plus whatever compression saves. Files deleted while an Orchard version without TRIM ran the disk left their old data in the image, and `wsm compact` keeps that data.
+- **What it can reclaim.** Blocks that are unallocated or contain only zeros, plus whatever compression saves. Run `wsm compact --free-space` first, or it keeps the data of files deleted before the disk supported TRIM.
 - **Compression is not permanent.** Data macOS writes after compaction is stored uncompressed, so the file grows again with use.
 
 ## What `wsm trim` really does
@@ -117,6 +133,7 @@ Besides the disk image, the data folder (`%LOCALAPPDATA%\wsm-rs\wsm\data` on Win
 | `runtime/recovery` | The macOS recovery image (`BaseSystem.dmg`) and its bootable conversion (`BaseSystem.img`) | Used while a disk is still empty (under 2 GiB), and by the first-boot setup and `wsm repair` to start macOS Recovery. You can delete it after macOS is installed: `wsm repair` then uses the Recovery on the macOS disk, and `wsm install-os` (`wsm --install`) fetches the image again. |
 | `drops/to-macos` | Copies of files you dropped onto macOS windows | Yes, while no drop is in progress. Not cleaned automatically. |
 | `drops/from-macos` | Files dragged or copied out of macOS | Yes, once you have pasted or dropped them where you want them. Not cleaned automatically. |
+| `cache/macos-installers` | Apple's full macOS installers (about 15 GB each), kept for later installs | Yes: `wsm compact --installers`. A later install downloads the one it needs again. |
 | `cache/shaders`, `icons` | Shader cache and extracted app icons | Yes; they are rebuilt. |
 | `logs` | `qemu.log` and other logs | Yes |
 | `runtime/firmware`, `runtime/reims-vgpu` | Firmware and the optional `reims-vgpu` runtime | No |

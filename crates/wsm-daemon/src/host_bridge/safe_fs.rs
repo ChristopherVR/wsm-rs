@@ -2,7 +2,8 @@
 //!
 //! - PUT streams the body into a temporary file next to the target and only replaces the target
 //!   once the whole body has arrived, so an aborted upload (macOS `webdavfs` writes every save
-//!   back as one PUT) leaves the original untouched.
+//!   back as one PUT) leaves the original untouched. A target without content has nothing to
+//!   protect: a small body is received whole and then written straight into it.
 //! - MOVE and COPY stage their result under a temporary name, and set an existing destination
 //!   aside instead of deleting it first (see `webdav::transfer`).
 //!
@@ -22,6 +23,9 @@ pub(super) const TEMP_PREFIX: &str = ".orchard-tmp-";
 pub(super) fn is_temp_name(name: &str) -> bool {
     name.starts_with(TEMP_PREFIX)
 }
+
+/// Bodies up to this size are held in memory when the target has no content yet.
+const DIRECT_WRITE_MAX: u64 = 4 << 20;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -68,11 +72,28 @@ where
     let target = tokio::task::spawn_blocking(move || write_target(&owned))
         .await
         .map_err(io::Error::other)??;
-    let existed = match tokio::fs::metadata(&target).await {
+    let old_len = match tokio::fs::metadata(&target).await {
         Ok(m) if m.is_dir() => return Err(io::Error::from(io::ErrorKind::IsADirectory)),
-        Ok(_) => true,
-        Err(_) => false,
+        Ok(m) => Some(m.len()),
+        Err(_) => None,
     };
+    let existed = old_len.is_some();
+    let has_content = old_len.is_some_and(|len| len > 0);
+
+    // macOS saves a new file as an empty PUT and then one with the content. A temporary file and
+    // a flush for each made copying small files several times slower.
+    if !has_content && body.size_hint().exact().is_some_and(|len| len <= DIRECT_WRITE_MAX) {
+        let data = body.collect().await?.to_bytes();
+        return tokio::task::spawn_blocking(move || {
+            if !write_into_empty(&target, existed, &data)? {
+                write_bytes_atomic(&target, &data)?;
+            }
+            Ok(data.len() as u64)
+        })
+        .await
+        .map_err(io::Error::other)?;
+    }
+
     let dir = target
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
@@ -104,7 +125,7 @@ where
         let total = copy_body(body, &mut out).await?;
         out.flush().await?;
         let file = out.into_inner();
-        if existed {
+        if has_content {
             // The old content is about to go away: make the new content durable first.
             file.sync_data().await?;
         }
@@ -123,6 +144,29 @@ where
         .await
         .map_err(io::Error::other)??;
     Ok(total)
+}
+
+/// Write `data` straight into `target`, which does not exist or is empty. Returns false, with
+/// nothing changed, when it cannot be opened that way or got content in the meantime. On a failed
+/// write the target is as it was. Blocking.
+fn write_into_empty(target: &Path, existed: bool, data: &[u8]) -> io::Result<bool> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    let Ok(mut file) = options.write(true).create_new(!existed).open(target) else {
+        return Ok(false);
+    };
+    if file.metadata()?.len() > 0 {
+        return Ok(false);
+    }
+    if let Err(e) = file.write_all(data) {
+        let _ = file.set_len(0);
+        drop(file);
+        if !existed {
+            let _ = std::fs::remove_file(target);
+        }
+        return Err(e);
+    }
+    Ok(true)
 }
 
 async fn copy_body<B, W>(mut body: B, out: &mut W) -> io::Result<u64>
@@ -362,6 +406,64 @@ mod tests {
                 .is_err()
         );
         assert!(entries(&d).is_empty(), "{:?}", entries(&d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Announces its full length, like a PUT with a Content-Length, and then fails or not.
+    struct Announced<B>(B, u64);
+
+    impl<B: hyper::body::Body + Unpin> hyper::body::Body for Announced<B> {
+        type Data = B::Data;
+        type Error = B::Error;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<B::Data>, B::Error>>> {
+            std::pin::Pin::new(&mut self.0).poll_frame(cx)
+        }
+        fn size_hint(&self) -> hyper::body::SizeHint {
+            hyper::body::SizeHint::with_exact(self.1)
+        }
+    }
+
+    #[tokio::test]
+    async fn small_put_goes_straight_into_a_file_without_content() {
+        let d = scratch();
+        let f = d.join("new.txt");
+        // How macOS saves a new file.
+        assert_eq!(write_stream_atomic(ok_body(b""), &f).await.unwrap(), 0);
+        assert_eq!(std::fs::read(&f).unwrap(), b"");
+        assert_eq!(write_stream_atomic(ok_body(b"content"), &f).await.unwrap(), 7);
+        assert_eq!(std::fs::read(&f).unwrap(), b"content");
+
+        // An upload that breaks off changes nothing, whether the file was empty, new or neither.
+        for (name, old) in [("empty.txt", Some(&b""[..])), ("none.txt", None), ("full.txt", Some(b"old"))] {
+            let f = d.join(name);
+            if let Some(old) = old {
+                std::fs::write(&f, old).unwrap();
+            }
+            let body = Announced(aborted_body(&[b"part"]), 100);
+            assert!(write_stream_atomic(body, &f).await.is_err());
+            assert_eq!(std::fs::read(&f).ok().as_deref(), old, "{name}");
+        }
+        assert_eq!(entries(&d), ["empty.txt", "full.txt", "new.txt"]);
+
+        // Too large for memory: through the temporary file, with the same result.
+        let big: &'static [u8] = vec![7; DIRECT_WRITE_MAX as usize + 1].leak();
+        write_stream_atomic(ok_body(big), &d.join("empty.txt")).await.unwrap();
+        assert!(std::fs::read(d.join("empty.txt")).unwrap() == big);
+        assert_eq!(entries(&d), ["empty.txt", "full.txt", "new.txt"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn content_that_appeared_meanwhile_is_not_overwritten_directly() {
+        let d = scratch();
+        let f = d.join("raced.txt");
+        std::fs::write(&f, b"someone else's").unwrap();
+        assert!(!write_into_empty(&f, true, b"mine").unwrap());
+        assert!(!write_into_empty(&f, false, b"mine").unwrap());
+        assert_eq!(std::fs::read(&f).unwrap(), b"someone else's");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -229,10 +229,18 @@ impl WsmDaemon {
     /// a signed-in macOS ignores the ACPI power button QEMU sends (a live macOS 15.8 sat at its
     /// desktop for the whole 90 s and QEMU was then killed, which risks the writeback-cached
     /// disk). It uses passwordless sudo, which `wsm install-os` sets up for `orchard`; without
-    /// it the power button is all that is left.
+    /// it the power button is all that is left. A paused macOS is woken first, because it
+    /// cannot react to either.
     async fn stop_vm(&self, force: bool) -> Result<()> {
-        if !force && !self.simulator_mode && self.vm.status().state == VmState::Running {
-            self.request_guest_shutdown().await;
+        if !force && !self.simulator_mode {
+            if self.vm.status().state == VmState::Paused
+                && let Err(e) = self.vm.resume().await
+            {
+                warn!("could not wake macOS to shut it down: {e:#}");
+            }
+            if self.vm.status().state == VmState::Running {
+                self.request_guest_shutdown().await;
+            }
         }
         self.vm.stop(force).await
     }
@@ -1042,7 +1050,7 @@ impl WsmDaemon {
                             && let Some(pt) = paused_at
                             && now.saturating_sub(pt) >= idle_shutdown_secs
                         {
-                            let _ = watchdog.vm.stop(false).await;
+                            let _ = watchdog.stop_vm(false).await;
                             paused_at = None;
                             info!(
                                 idle_shutdown_secs,
@@ -1060,7 +1068,7 @@ impl WsmDaemon {
             tokio::spawn(Arc::clone(&self).watch_health());
         }
 
-        if cfg!(windows) && self.config.vm.release_memory && !self.simulator_mode {
+        if cfg!(windows) && !self.simulator_mode {
             let daemon = Arc::clone(&self);
             tokio::spawn(async move {
                 loop {
@@ -1069,6 +1077,7 @@ impl WsmDaemon {
                     if !wsm_core::setup_state::setup_in_progress(&daemon.config.data_dir()) {
                         daemon.vm.release_unused_memory();
                     }
+                    daemon.vm.release_unused_disk_space().await;
                 }
             });
         }

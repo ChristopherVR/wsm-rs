@@ -148,6 +148,8 @@ enum AgentAction {
 struct Shared {
     closed: AtomicBool,
     focused: AtomicBool,
+    /// Minimized or fully covered: nobody waits for a new picture.
+    hidden: AtomicBool,
     held_buttons: AtomicU8,
     handoff_input: crate::handoff::Activation,
     user_resizing: AtomicBool,
@@ -165,6 +167,12 @@ impl Shared {
     fn closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
+}
+
+/// Have QEMU look for changes often while the window can be seen (see [`rfb::Nudger`]).
+fn keep_picture_fresh(shared: &Arc<Shared>, writer: &RfbWriter) {
+    let shared = Arc::clone(shared);
+    writer.spawn_nudger(move || (!shared.closed()).then(|| !shared.hidden.load(Ordering::Relaxed)));
 }
 
 /// Loop-suppression state for the two-way clipboard.
@@ -440,6 +448,7 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
     let shared = Arc::new(Shared {
         closed: AtomicBool::new(false),
         focused: AtomicBool::new(false),
+        hidden: AtomicBool::new(false),
         held_buttons: AtomicU8::new(0),
         handoff_input: crate::handoff::Activation::default(),
         user_resizing: AtomicBool::new(false),
@@ -448,6 +457,7 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
         bundle_id: Mutex::new(None),
         writer: Mutex::new(session.writer.clone()),
     });
+    keep_picture_fresh(&shared, &session.writer);
     let rp = proxy.clone();
     session.spawn_reader(move |ev| {
         let _ = rp.send_event(UserEvent::Rfb(ev));
@@ -1873,6 +1883,7 @@ impl App {
                 std::thread::sleep(Duration::from_secs(1));
                 if let Ok(sess) = rfb::connect(&addr, &opts) {
                     let writer = sess.writer.clone();
+                    keep_picture_fresh(&shared, &writer);
                     let fb = Arc::clone(&sess.fb);
                     let rp = proxy.clone();
                     sess.spawn_reader(move |ev| {
@@ -2056,6 +2067,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.popups_stale = true;
                 self.mark_full();
             }
+            WindowEvent::Occluded(hidden) => self.shared.hidden.store(hidden, Ordering::Relaxed),
             WindowEvent::Focused(f) => {
                 self.shared.focused.store(f, Ordering::Relaxed);
                 if !f {

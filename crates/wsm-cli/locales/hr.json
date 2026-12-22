@@ -1063,5 +1063,12 @@
   "{} can see and control this PC": "{} može vidjeti ovo računalo i upravljati njime",
   "Orchard shares your main display while {} runs. Close {} or {} to stop.": "Orchard dijeli vaš glavni zaslon dok {} radi. Zatvorite {} ili {} za prekid.",
   "Opening {} from macOS. This can take a few minutes if macOS is switched off.": "Otvaranje aplikacije {} iz macOS-a. Ako je macOS isključen, to može potrajati nekoliko minuta.",
-  "wsmd cannot use its control port {}: {}. Close the program that uses it, or set another `control_addr` under `[daemon]` in wsm.toml.": "wsmd ne može koristiti svoj kontrolni priključak {}: {}. Zatvorite program koji ga koristi ili postavite drugi `control_addr` pod `[daemon]` u wsm.toml."
+  "wsmd cannot use its control port {}: {}. Close the program that uses it, or set another `control_addr` under `[daemon]` in wsm.toml.": "wsmd ne može koristiti svoj kontrolni priključak {}: {}. Zatvorite program koji ga koristi ili postavite drugi `control_addr` pod `[daemon]` u wsm.toml.",
+  "Instead delete Apple's full macOS installers (about 15 GB each) that `wsm install-os` keeps for later installs. macOS can keep running": "Umjesto toga izbriši Appleove potpune instalacijske pakete za macOS (oko 15 GB svaki) koje `wsm install-os` čuva za kasnije instalacije. macOS može nastaviti raditi",
+  "Apple's macOS installer is kept for later installs and takes {} GiB. `wsm compact --installers` deletes it.": "Appleov instalacijski paket za macOS čuva se za kasnije instalacije i zauzima {} GiB. `wsm compact --installers` ga briše.",
+  "a macOS install is running and may need the installer. Try again when it has finished.": "Instalacija sustava macOS je u tijeku i možda treba instalacijski paket. Pokušajte ponovno kad završi.",
+  "Deleted {} GiB of macOS installers from {}.": "Izbrisano {} GiB instalacijskih paketa za macOS iz {}.",
+  "Instead free the space of files you deleted in macOS. This takes seconds while macOS runs, and the image gets smaller by the next time macOS stops": "Umjesto toga oslobodi prostor datoteka izbrisanih u sustavu macOS. Traje nekoliko sekundi dok macOS radi, a slika se smanjuje najkasnije pri sljedećem zaustavljanju sustava macOS",
+  "macOS could not free its unused space: {}": "macOS nije mogao osloboditi neiskorišteni prostor: {}",
+  "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "Oslobođeno je {} GiB koje macOS ne koristi. Slika diska smanjuje se najkasnije pri sljedećem zaustavljanju sustava macOS (`wsm stop`)."
 }

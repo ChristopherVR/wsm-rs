@@ -1063,5 +1063,12 @@
   "{} can see and control this PC": "{}가 이 PC를 보고 제어할 수 있습니다",
   "Orchard shares your main display while {} runs. Close {} or {} to stop.": "{}가 실행되는 동안 Orchard가 주 디스플레이를 공유합니다. 중지하려면 {} 또는 {}를 닫으세요.",
   "Opening {} from macOS. This can take a few minutes if macOS is switched off.": "macOS에서 {}을(를) 여는 중입니다. macOS가 꺼져 있으면 몇 분 걸릴 수 있습니다.",
-  "wsmd cannot use its control port {}: {}. Close the program that uses it, or set another `control_addr` under `[daemon]` in wsm.toml.": "wsmd가 제어 포트 {}을(를) 사용할 수 없습니다: {}. 이 포트를 사용하는 프로그램을 닫거나 wsm.toml의 `[daemon]`에서 다른 `control_addr`을 설정하세요."
+  "wsmd cannot use its control port {}: {}. Close the program that uses it, or set another `control_addr` under `[daemon]` in wsm.toml.": "wsmd가 제어 포트 {}을(를) 사용할 수 없습니다: {}. 이 포트를 사용하는 프로그램을 닫거나 wsm.toml의 `[daemon]`에서 다른 `control_addr`을 설정하세요.",
+  "Instead delete Apple's full macOS installers (about 15 GB each) that `wsm install-os` keeps for later installs. macOS can keep running": "대신 `wsm install-os`가 이후 설치를 위해 보관하는 Apple의 전체 macOS 설치 프로그램(각 약 15 GB)을 삭제합니다. macOS는 계속 실행 중이어도 됩니다",
+  "Apple's macOS installer is kept for later installs and takes {} GiB. `wsm compact --installers` deletes it.": "Apple의 macOS 설치 프로그램은 이후 설치를 위해 보관되며 {} GiB를 차지합니다. `wsm compact --installers`로 삭제할 수 있습니다.",
+  "a macOS install is running and may need the installer. Try again when it has finished.": "macOS 설치가 진행 중이며 설치 프로그램이 필요할 수 있습니다. 설치가 끝난 뒤 다시 시도하세요.",
+  "Deleted {} GiB of macOS installers from {}.": "macOS 설치 프로그램 {} GiB를 {}에서 삭제했습니다.",
+  "Instead free the space of files you deleted in macOS. This takes seconds while macOS runs, and the image gets smaller by the next time macOS stops": "대신 macOS에서 삭제한 파일의 공간을 비웁니다. macOS가 실행되는 동안 몇 초면 끝나며, 늦어도 다음에 macOS가 중지될 때 이미지가 작아집니다",
+  "macOS could not free its unused space: {}": "macOS가 사용하지 않는 공간을 비우지 못했습니다: {}",
+  "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "macOS가 사용하지 않는 {} GiB를 비웠습니다. 늦어도 다음에 macOS가 중지될 때(`wsm stop`) 디스크 이미지가 작아집니다."
 }

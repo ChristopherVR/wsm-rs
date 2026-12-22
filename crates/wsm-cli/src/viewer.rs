@@ -126,6 +126,9 @@ fn caption_snapshot_rows(height: usize) -> usize {
 static PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 static INPUT_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The window is minimized, so nobody waits for a new picture.
+#[cfg(windows)]
+static MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
 fn input_blocked() -> bool {
@@ -1097,6 +1100,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     let frame_tx_reader = frame_tx.clone();
     std::thread::spawn(move || {
         let mut held_ptr = (0u8, 0u16, 0u16);
+        let mut nudger = crate::rfb::Nudger::default();
         // Request full screen initially + incremental full screen afterwards: QEMU VNC only transmits
         // changed rects, so this costs zero extra bandwidth while keeping the macOS menu bar strip
         // (y=0..32) and any dropdown menu popups (layer 101) fresh at 60 FPS!
@@ -1123,6 +1127,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             let mut latest_ptr: Option<(u8, u16, u16)> = None;
             while let Ok(ev) = input_rx.try_recv() {
                 did_work = true;
+                nudger.input(Instant::now());
                 match ev {
                     // The host desktop is in front in macOS: this input is not for it.
                     InputEv::Pointer { .. } if input_blocked() => {
@@ -1185,8 +1190,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 });
             }
             if let Some(inc) = req_inc {
-                // Send incremental VNC requests immediately with zero artificial sleep
-                // so 60 Hz QEMU updates + 2 ms GPU-interrupt kicks stream at full frame rate.
+                // Ask for the next picture at once, so QEMU can send it as soon as it looks.
                 let (fw, fh) = {
                     let g = fb_writer.lock().unwrap_or_else(|e| e.into_inner());
                     (g.px_w as u16, g.px_h as u16)
@@ -1199,8 +1203,19 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 }
             }
 
+            let mut wait = Duration::from_millis(100);
+            if !MINIMIZED.load(Ordering::Relaxed) && !PARKED.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                if nudger.wait(now).is_zero() {
+                    if writer_stream.write_all(&crate::rfb::NUDGE).is_err() {
+                        return;
+                    }
+                    nudger.sent(now);
+                }
+                wait = wait.min(nudger.wait(now));
+            }
             if !did_work {
-                let _ = ready.ready_timeout(Duration::from_millis(100));
+                let _ = ready.ready_timeout(wait);
             }
         }
     });
@@ -3861,6 +3876,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             let _ = crate::ole_drag::start_windows_file_drag(&win_files);
             drag_out = DragOut::Idle;
         }
+
+        MINIMIZED.store(unsafe { IsIconic(hwnd).as_bool() }, Ordering::Relaxed);
 
         // Programmatic resizes (Maximize / Restore / Snap)
         let pw = PROG_RESIZE_W.swap(0, Ordering::SeqCst);

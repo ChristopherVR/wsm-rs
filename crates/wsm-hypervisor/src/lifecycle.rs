@@ -66,6 +66,8 @@ struct InnerState {
     launches: u64,
     /// When the running QEMU last gave memory back to the host while macOS ran.
     memory_released_at: Option<Instant>,
+    /// QEMU closed the disk image cleanly, and its free space was not given back yet.
+    disk_space_due: bool,
 }
 
 impl InnerState {
@@ -87,6 +89,7 @@ impl InnerState {
         }
         if status.success() {
             self.state = VmState::Stopped;
+            self.disk_space_due = true;
             self.last_exit = Some("QEMU exited (guest shut down)".into());
         } else {
             self.state = VmState::Error;
@@ -197,6 +200,7 @@ impl VmLifecycleManager {
                 graphics: None,
                 launches: 0,
                 memory_released_at: None,
+                disk_space_due: false,
             })),
             transition: tokio::sync::Mutex::new(()),
             gpu_floor: RwLock::new(GpuFloor::Unknown),
@@ -581,6 +585,38 @@ impl VmLifecycleManager {
         self.release_memory(pid, VmState::Running);
     }
 
+    /// After macOS shut itself down: give the disk space it freed back to the host. Cheap to call
+    /// often.
+    pub async fn release_unused_disk_space(&self) {
+        {
+            let mut guard = self.inner.write();
+            guard.reap_exited_child();
+            if !guard.disk_space_due {
+                return;
+            }
+        }
+        // Holds off a start, which needs the disk image for itself.
+        let _transition = self.transition.lock().await;
+        if self.inner.read().state == VmState::Stopped {
+            self.release_disk_space().await;
+        }
+    }
+
+    /// See [`crate::qcow2`]. The caller holds `transition`, and QEMU has exited.
+    async fn release_disk_space(&self) {
+        let due = std::mem::take(&mut self.inner.write().disk_space_due);
+        // QEMU on Linux, also inside WSL2, frees the space while macOS runs.
+        if !due || self.inner.read().backend != VmBackendKind::QemuWhpx {
+            return;
+        }
+        let disk = self.config.vm.disk_image.clone();
+        match tokio::task::spawn_blocking(move || crate::qcow2::release_free_space(&disk)).await {
+            Ok(Ok(0)) | Err(_) => {}
+            Ok(Ok(freed)) => info!(freed_mb = freed >> 20, "gave free space of the macOS disk back to the host"),
+            Ok(Err(e)) => info!(error = %e, "left the free space of the macOS disk in its image"),
+        }
+    }
+
     /// Give QEMU's RAM back to the host (see [`crate::memory`]) if the VM is still in `state`.
     /// It runs on its own: nothing waits for it, and macOS gets each page back when it touches
     /// it.
@@ -647,6 +683,7 @@ impl VmLifecycleManager {
         if backend != VmBackendKind::InProcessSimulator {
             let endpoint = self.qmp_endpoint();
             let mut child = self.inner.write().child.take();
+            let own_qemu = child.is_some();
             let mut exited = false;
             // Give macOS time to flush APFS and power off on its own.
             if !force
@@ -679,6 +716,8 @@ impl VmLifecycleManager {
                 warn!(vm = %self.config.vm.name, "QEMU did not exit; killing it");
                 let _ = c.kill().await;
             }
+            self.inner.write().disk_space_due = own_qemu && exited;
+            self.release_disk_space().await;
         }
 
         let mut guard = self.inner.write();

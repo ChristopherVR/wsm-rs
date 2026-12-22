@@ -1063,5 +1063,12 @@
   "{} can see and control this PC": "{} 可以查看并控制这台电脑",
   "Orchard shares your main display while {} runs. Close {} or {} to stop.": "{} 运行时，Orchard 会共享您的主显示器。关闭 {} 或 {} 即可停止。",
   "Opening {} from macOS. This can take a few minutes if macOS is switched off.": "正在从 macOS 打开 {}。如果 macOS 已关闭，可能需要几分钟。",
-  "wsmd cannot use its control port {}: {}. Close the program that uses it, or set another `control_addr` under `[daemon]` in wsm.toml.": "wsmd 无法使用其控制端口 {}：{}。请关闭占用该端口的程序，或在 wsm.toml 的 `[daemon]` 下设置其他 `control_addr`。"
+  "wsmd cannot use its control port {}: {}. Close the program that uses it, or set another `control_addr` under `[daemon]` in wsm.toml.": "wsmd 无法使用其控制端口 {}：{}。请关闭占用该端口的程序，或在 wsm.toml 的 `[daemon]` 下设置其他 `control_addr`。",
+  "Instead delete Apple's full macOS installers (about 15 GB each) that `wsm install-os` keeps for later installs. macOS can keep running": "改为删除 `wsm install-os` 为以后安装保留的 Apple 完整 macOS 安装程序 (每个约 15 GB)。macOS 可以继续运行",
+  "Apple's macOS installer is kept for later installs and takes {} GiB. `wsm compact --installers` deletes it.": "Apple 的 macOS 安装程序会保留供以后安装使用,占用 {} GiB。`wsm compact --installers` 可将其删除。",
+  "a macOS install is running and may need the installer. Try again when it has finished.": "macOS 安装正在进行,可能需要该安装程序。请在安装完成后重试。",
+  "Deleted {} GiB of macOS installers from {}.": "已删除 {} GiB 的 macOS 安装程序,位置: {}。",
+  "Instead free the space of files you deleted in macOS. This takes seconds while macOS runs, and the image gets smaller by the next time macOS stops": "改为释放在 macOS 中已删除文件的空间。macOS 运行时只需几秒钟,映像最迟会在 macOS 下次停止时变小",
+  "macOS could not free its unused space: {}": "macOS 无法释放未使用的空间: {}",
+  "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "已释放 macOS 未使用的 {} GiB。磁盘映像最迟会在 macOS 下次停止时 (`wsm stop`) 变小。"
 }

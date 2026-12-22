@@ -186,7 +186,7 @@ Inside the VM, macOS can only download through QEMU's user-mode network, which i
 - It is kept in `cache/macos-installers` in the data folder (the default instance's data folder, also for other instances) and reused by every later install. A newer macOS version replaces it.
 - If the catalog cannot be reached, the drive has too little space, or the copy fails in Recovery, the install falls back to Recovery downloading macOS as before.
 
-`wsm setup --macos <RELEASE> --download-installer` downloads it ahead of time. `--no-installer-cache` skips it. Delete the folder to free the space.
+`wsm setup --macos <RELEASE> --download-installer` downloads it ahead of time. `--no-installer-cache` skips it. `wsm compact --installers` deletes the kept installers to free the space.
 
 ### Orchard's WSL distribution (Windows)
 

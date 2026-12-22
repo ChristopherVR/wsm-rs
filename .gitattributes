@@ -4,6 +4,7 @@
 *.swift  text eol=lf
 *.applescript text eol=lf
 *.py     text eol=lf
+*.pl     text eol=lf
 Dockerfile text eol=lf
 # PowerShell stays CRLF for Windows PowerShell 5.
 *.ps1    text eol=crlf

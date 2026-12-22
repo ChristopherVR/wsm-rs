@@ -1063,5 +1063,12 @@
   "{} can see and control this PC": "{} può vedere e controllare questo PC",
   "Orchard shares your main display while {} runs. Close {} or {} to stop.": "Orchard condivide lo schermo principale mentre {} è in esecuzione. Chiudi {} o {} per interrompere.",
   "Opening {} from macOS. This can take a few minutes if macOS is switched off.": "Apertura di {} da macOS. Se macOS è spento, possono servire alcuni minuti.",
-  "wsmd cannot use its control port {}: {}. Close the program that uses it, or set another `control_addr` under `[daemon]` in wsm.toml.": "wsmd non può usare la sua porta di controllo {}: {}. Chiudi il programma che la usa o imposta un altro `control_addr` in `[daemon]` in wsm.toml."
+  "wsmd cannot use its control port {}: {}. Close the program that uses it, or set another `control_addr` under `[daemon]` in wsm.toml.": "wsmd non può usare la sua porta di controllo {}: {}. Chiudi il programma che la usa o imposta un altro `control_addr` in `[daemon]` in wsm.toml.",
+  "Instead delete Apple's full macOS installers (about 15 GB each) that `wsm install-os` keeps for later installs. macOS can keep running": "Elimina invece i programmi di installazione completi di macOS di Apple (circa 15 GB ciascuno) che `wsm install-os` conserva per le installazioni successive. macOS può restare in esecuzione",
+  "Apple's macOS installer is kept for later installs and takes {} GiB. `wsm compact --installers` deletes it.": "Il programma di installazione di macOS di Apple viene conservato per le installazioni successive e occupa {} GiB. `wsm compact --installers` lo elimina.",
+  "a macOS install is running and may need the installer. Try again when it has finished.": "È in corso un'installazione di macOS che potrebbe aver bisogno del programma di installazione. Riprova al termine.",
+  "Deleted {} GiB of macOS installers from {}.": "Eliminati {} GiB di programmi di installazione di macOS da {}.",
+  "Instead free the space of files you deleted in macOS. This takes seconds while macOS runs, and the image gets smaller by the next time macOS stops": "Libera invece lo spazio dei file eliminati in macOS. Richiede pochi secondi mentre macOS è in esecuzione, e l'immagine si riduce al più tardi al prossimo arresto di macOS",
+  "macOS could not free its unused space: {}": "macOS non è riuscito a liberare lo spazio inutilizzato: {}",
+  "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "Liberati i {} GiB che macOS non usa. L'immagine disco si riduce al più tardi al prossimo arresto di macOS (`wsm stop`)."
 }
