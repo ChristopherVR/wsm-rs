@@ -79,7 +79,7 @@ On Linux the same commands write freedesktop.org launchers instead:
 
 On **Windows** each macOS window is a top-level Win32 window drawn with Direct3D 11 and DirectComposition:
 
-- It moves, resizes, snaps, stacks and minimizes like any other window, and appears in Alt+Tab and on the taskbar. Drag the macOS title bar to move it; the macOS close, minimize and zoom buttons map to the Windows equivalents.
+- It moves, resizes, snaps, stacks and minimizes like any other window, and appears in Alt+Tab and on the taskbar. On Windows, drag any edge or corner to resize it. Drag the macOS title bar to move it; the macOS close, minimize and zoom buttons map to the Windows equivalents.
 - Closing the host window closes the window in macOS too.
 - Corners are rounded to match macOS.
 - The macOS menu bar is hidden until you point at the top edge of the window; a menu bar strip then appears above it. Menus, dropdowns and context menus open as their own popups, so they can extend past the edge of the app window.

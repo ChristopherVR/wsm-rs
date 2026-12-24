@@ -25,6 +25,8 @@ pub struct ScreenFacts {
     pub verdict: Verdict,
     pub card: Option<Card>,
     pub digest: u32,
+    /// Recovery's main window, with no Terminal in front of it.
+    pub recovery: bool,
 }
 
 impl ScreenFacts {
@@ -40,6 +42,11 @@ const QUIET_SLACK: u64 = 64 * 1024 * 1024;
 /// the image file does not grow: with TRIM, new data goes where deleted data was. A finished
 /// macOS that only writes its logs stays far below it.
 const STILL_WRITING: u64 = 2 * GIB;
+
+/// Recovery's main window this long, with the disk growing less than [`RECOVERY_SLACK`], means that
+/// the installation stopped (WSM PR #302: setups sat there for up to 4 hours).
+const RECOVERY_SECS: u64 = 120;
+const RECOVERY_SLACK: u64 = 100 * 1024 * 1024;
 
 /// Install-wait limits.
 #[derive(Debug, Clone, Copy)]
@@ -78,6 +85,8 @@ pub enum InstallAction {
     },
     /// The VM powered off: start it again.
     StartVm,
+    /// macOS restarted into Recovery, where nothing installs any more: start over.
+    BackInRecovery,
     /// macOS finished installing (the reason is logged).
     Finished(String),
     Failed(String),
@@ -101,6 +110,8 @@ pub struct InstallWatch {
     vm_starts: u32,
     last_wake: Option<u64>,
     resumed: bool,
+    /// When Recovery's window came up, and the disk's size then.
+    recovery_since: Option<(u64, u64)>,
 }
 
 impl InstallWatch {
@@ -130,6 +141,7 @@ impl InstallWatch {
             vm_starts: 0,
             last_wake: None,
             resumed: false,
+            recovery_since: None,
         }
     }
 
@@ -202,6 +214,15 @@ impl InstallWatch {
             // installer failing. After a restart a red picture is not ours.
             if !self.saw_dark && s.verdict == Verdict::Red {
                 return InstallAction::Failed("the macOS installer reported an error".into());
+            }
+            match self.recovery_since {
+                _ if !s.recovery => self.recovery_since = None,
+                Some((_, size)) if disk_bytes.saturating_sub(size) >= RECOVERY_SLACK => {
+                    self.recovery_since = Some((t, disk_bytes));
+                }
+                Some((since, _)) if t - since >= RECOVERY_SECS => return InstallAction::BackInRecovery,
+                Some(_) => {}
+                None => self.recovery_since = Some((t, disk_bytes)),
             }
             if s.is_dark() {
                 self.saw_dark = true;
@@ -483,7 +504,26 @@ mod tests {
             verdict,
             card,
             digest,
+            recovery: false,
         }
+    }
+
+    #[test]
+    fn install_that_lands_back_in_recovery_starts_over() {
+        let recovery = ScreenFacts { recovery: true, ..screen(0.5, None, Verdict::None, 1) };
+        let terminal = screen(0.5, None, Verdict::None, 2);
+        let wait = |a| matches!(a, InstallAction::Wait { .. });
+        let mut w = InstallWatch::new(InstallLimits::default());
+        assert!(wait(w.observe(0, true, 11 * GIB, Some(&terminal))));
+        assert!(wait(w.observe(1000, true, 11 * GIB, Some(&recovery))));
+        assert!(wait(w.observe(1110, true, 11 * GIB, Some(&recovery))));
+        // It went away in between: count again.
+        assert!(wait(w.observe(1115, true, 11 * GIB, Some(&terminal))));
+        assert!(wait(w.observe(1120, true, 11 * GIB, Some(&recovery))));
+        // The disk still grows, so something still installs.
+        assert!(wait(w.observe(1240, true, 12 * GIB, Some(&recovery))));
+        assert!(wait(w.observe(1350, true, 12 * GIB, Some(&recovery))));
+        assert_eq!(w.observe(1360, true, 12 * GIB, Some(&recovery)), InstallAction::BackInRecovery);
     }
     const CARD: Card = Card {
         x: 320,

@@ -350,7 +350,7 @@ enum Commands {
         /// Guest RAM in MiB (4096..host limit).
         #[arg(long)]
         memory: Option<u64>,
-        /// Virtual display resolution (e.g. 1920x1080 or 2560x1440).
+        /// Virtual display resolution (e.g. 1920x1080 or 2560x1440), or native for the size of this PC's main screen.
         #[arg(long)]
         resolution: Option<String>,
         /// UI scale ("auto" or 100..300 in steps of 25).
@@ -623,6 +623,9 @@ enum GpuCommands {
         /// Download a ready-built reims-vgpu release from GitHub instead of using an installed one.
         #[arg(long, conflicts_with_all = ["from", "qemu", "remove"])]
         download: bool,
+        /// With --download: take the newest nightly build, which has newer fixes and less testing than the weekly release.
+        #[arg(long, requires = "download")]
+        nightly: bool,
         /// Undo the install: basic graphics and the boot image without reims-vgpu's drivers.
         #[arg(long)]
         remove: bool,
@@ -1929,12 +1932,12 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Ok(())
             }
-            GpuCommands::Install { from, qemu, download, remove } => {
+            GpuCommands::Install { from, qemu, download, nightly, remove } => {
                 let running = current_vm_status(&config).await.is_some_and(|s| s.pid.is_some());
                 if remove {
                     gpu_install::remove(&mut config, &cfg_path, running).await
                 } else {
-                    gpu_install::install(&mut config, &cfg_path, from, qemu, download, running).await
+                    gpu_install::install(&mut config, &cfg_path, from, qemu, download.then_some(nightly), running).await
                 }
             }
             GpuCommands::Bench {

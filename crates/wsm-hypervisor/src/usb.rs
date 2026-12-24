@@ -516,6 +516,10 @@ pub enum UsbHostKind {
     Linux,
 }
 
+/// Shown while QEMU for Windows has an iPhone or iPad (WSM #326: macOS's request to switch the
+/// phone to the mode Finder and Xcode use fails over UsbDk, again and again).
+pub const IOS_ON_WINDOWS_NOTE: &str = "An iPhone or iPad given to QEMU for Windows can be missing in Finder and Xcode although macOS lists it as a USB device. This is a known problem of QEMU with UsbDk (https://github.com/mxhm11cr/WSM/issues/326) without a fix yet.";
+
 /// What to check when QEMU refuses a device.
 pub fn attach_failure_hint(kind: UsbHostKind, usbdk_installed: bool) -> String {
     match kind {

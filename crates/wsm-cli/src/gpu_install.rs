@@ -146,11 +146,11 @@ fn bundled_qemu(tree: &Path) -> Option<PathBuf> {
     dir.join("bin").join(qemu_exe()).is_file().then_some(dir)
 }
 
-/// Download the newest ready-built release with the low-latency encoder into `dir` and return
+/// Download the newest ready-built release with the low-latency encoder (weekly, or `nightly`) into `dir` and return
 /// its unpacked folder.
-async fn download_release(dir: &Path) -> Result<PathBuf> {
+async fn download_release(dir: &Path, nightly: bool) -> Result<PathBuf> {
     use wsm_integration::reims_release;
-    let (release, asset) = reims_release::find().await?;
+    let (release, asset) = reims_release::find(nightly).await?;
     println!(
         "{}",
         tr!("Downloading reims-vgpu {} ({} MiB) from {}...", release.tag_name, asset.size >> 20, "github.com/steelbrain/reims-vgpu")
@@ -215,7 +215,8 @@ pub async fn install(
     cfg_path: &Path,
     from: Option<PathBuf>,
     qemu: Option<PathBuf>,
-    download: bool,
+    // Download a release; `Some(true)`: the newest nightly.
+    download: Option<bool>,
     running: bool,
 ) -> Result<()> {
     if running {
@@ -225,7 +226,7 @@ pub async fn install(
         bail!("{}", tr!("the macOS 27 build manages its own boot images; reims-vgpu is not set up for it here."));
     }
     let downloads = wsm_core::default_data_dir().join("cache").join("reims-vgpu");
-    let tree = if download { download_release(&downloads).await? } else { find_tree(from)? };
+    let tree = if let Some(nightly) = download { download_release(&downloads, nightly).await? } else { find_tree(from)? };
     let qemu_dir = find_qemu(qemu.or_else(|| bundled_qemu(&tree)))?;
     let qemu_bin = qemu_dir.join("bin").join(qemu_exe());
     println!("{}", tr!("reims-vgpu source: {}", tree.display()));
@@ -260,7 +261,7 @@ pub async fn install(
     println!("{}", tr!("Rebuilding the OpenCore boot image with {} reims-vgpu kexts (same Mac identity)...", kexts.len()));
     crate::provision_opencore(config, true).await?;
     config.save(cfg_path)?;
-    if download {
+    if download.is_some() {
         let _ = std::fs::remove_dir_all(&downloads);
     }
 

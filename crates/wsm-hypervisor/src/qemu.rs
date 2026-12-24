@@ -73,12 +73,45 @@ fn host_scale_percent() -> u32 {
     100
 }
 
+fn parse_size(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().split_once('x')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// Whether macOS can use a screen of this size (the same limits as WSM PR #330).
+fn usable_size(&(w, h): &(u32, u32)) -> bool {
+    (1024..=7680).contains(&w) && (720..=4320).contains(&h)
+}
+
+/// The size of the PC's main screen in pixels.
+#[cfg(windows)]
+fn host_resolution() -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: `mode` is a valid buffer with its size set. No name means the main screen.
+    unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode) }
+        .as_bool()
+        .then_some((mode.dmPelsWidth, mode.dmPelsHeight))
+}
+
+/// The preferred mode of the first connected screen.
+#[cfg(not(windows))]
+fn host_resolution() -> Option<(u32, u32)> {
+    let mut screens: Vec<_> =
+        std::fs::read_dir("/sys/class/drm").ok()?.filter_map(|e| Some(e.ok()?.path())).collect();
+    screens.sort();
+    screens.iter().find_map(|s| {
+        let status = std::fs::read_to_string(s.join("status")).ok()?;
+        let modes = std::fs::read_to_string(s.join("modes")).ok()?;
+        if status.trim() == "connected" { parse_size(modes.lines().next()?) } else { None }
+    })
+}
+
 /// The virtual display in pixels. `retina` doubles it, up to 4K: macOS then draws everything at
 /// the same size with twice the detail.
 fn guest_resolution(configured: &str, retina: bool) -> String {
-    let (w, h) = configured
-        .split_once('x')
-        .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
+    let native = configured.trim().eq_ignore_ascii_case("native");
+    let (w, h) = if native { host_resolution().filter(usable_size) } else { parse_size(configured) }
         .unwrap_or((1920, 1080));
     let by = if retina && w == 1920 && h * 2 <= 2160 { 2 } else { 1 };
     format!("{}x{}", w * by, h * by)
@@ -822,6 +855,10 @@ mod tests {
         for unchanged in ["1600x900", "2560x1440", "3840x2160"] {
             assert_eq!(guest_resolution(unchanged, true), unchanged);
         }
+        // Whatever screen this PC has, or none.
+        assert!(parse_size(&guest_resolution("native", false)).is_some_and(|s| usable_size(&s)));
+        assert!(!usable_size(&(800, 600)) && !usable_size(&(15360, 2160)));
+        assert!(usable_size(&(5120, 1440)) && usable_size(&(1920, 1200)));
     }
 
     #[test]
@@ -1049,6 +1086,14 @@ mod tests {
         assert_eq!(select_install_media_in(&cfg, &dir), Some(img.clone()));
         let cmd = command(&cfg);
         assert!(cmd.contains("OpenCore-recovery.img") && cmd.contains("drive=MacRecovery"), "{cmd}");
+        // Also to erase a broken-off installation, but never while macOS installs.
+        for (stage, used) in [(SetupStage::BootingRecovery, true), (SetupStage::Installing, false)] {
+            st.enter(stage, wsm_core::setup_state::unix_now());
+            save(&dir, &st).unwrap();
+            assert_eq!(command(&cfg).contains("OpenCore-recovery.img"), used);
+        }
+        st.enter(SetupStage::FirstBootSetup, wsm_core::setup_state::unix_now());
+        save(&dir, &st).unwrap();
         std::fs::remove_file(&boot).unwrap();
         let cmd = command(&cfg);
         assert!(!cmd.contains("OpenCore-recovery.img") && !cmd.contains("MacRecovery"), "{cmd}");

@@ -82,7 +82,7 @@ wsm resources --ui-scale 150
 |---|---|---|
 | `--cpus <N>` | `[vm] vcpus` | 2 up to the host's logical CPU count, at most 16 |
 | `--memory <MiB>` | `[vm] memory_mb` | 4096 up to the host's RAM minus a reserve (a third of host RAM, at least 4096 MiB), at most 65536. Rounded down to a multiple of 256. |
-| `--resolution <WxH>` | `[vm] display_resolution` | At least `800x600` |
+| `--resolution <WxH>` | `[vm] display_resolution` | At least `800x600`, or `native` for the size of the PC's main screen |
 | `--ui-scale <S>` | `[compositor] ui_scale` | `auto`, or 100 to 300 in steps of 25 |
 
 Without options it also prints the idle auto-pause and idle shutdown times. Changes are written to `wsm.toml` and take effect after `wsm --shutdown` (see [Applying changes](#applying-changes)). `wsm --manage` is accepted as a WSL-style alias for `wsm resources`.
@@ -129,7 +129,7 @@ Every key the current code defines. "Required" keys must be present in the file;
 | `ovmf_vars` | path | `OVMF_VARS.fd` in the firmware folder | UEFI variable store (writable). When `ovmf_code` is the firmware installed with QEMU, a private copy is made from its template on first start. Required. |
 | `qemu_binary` | path | none (Orchard finds QEMU itself; see `wsm doctor`) | QEMU executable to use. Optional. |
 | `reims_rom` | path | `ReimsGraphics.rom` if the `reims-vgpu` runtime is installed | Enables the third-party `reims-vgpu` Metal device. See [GPU acceleration](gpu.md). Optional. |
-| `display_resolution` | string | `"1920x1080"` | Virtual display size, `WxH`. Applied only with `reims-vgpu`. With basic graphics macOS keeps the size the firmware sets at boot and offers no other. Optional. |
+| `display_resolution` | string | `"1920x1080"` | Virtual display size, `WxH`, or `native`: the size of the PC's main screen, read each time macOS starts (1920x1080 if it cannot be read or is outside 1024x720 to 7680x4320). Applied only with `reims-vgpu`. With basic graphics macOS keeps the size the firmware sets at boot and offers no other. Optional. |
 | `network_mode` | string | `"user-slirp"` | `user-slirp`, `bridged` or `virtio-vhost`. Only `user-slirp` works with Orchard's integration. See [Networking](networking.md#other-network-modes). Required. |
 | `idle_pause_secs` | integer | `300` | Pause the idle VM after this many seconds. `0` disables auto-pause. Required. |
 | `idle_shutdown_secs` | integer | `0` | Shut down a VM that has been auto-paused this many seconds. `0` disables. Optional. |

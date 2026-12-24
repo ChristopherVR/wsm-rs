@@ -48,12 +48,23 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 U=${ORCHARD27_USER:-}
 UH=${ORCHARD27_HOME:-}
 
-# Liberator v3.0.0-beta.8, as pinned by WSM 0.2.7. A newer kit has to be tested first.
-REL=https://github.com/nullmoth/liberator/releases/download/v3.0.0-beta.8
-ZIP=Liberator-Mac-0.8.0.zip
-ZIP_SHA=eef056757a083b0414ccc760191db43ebfd8215dab2d5140c9f29b2e48ef7ddf
-TGZ=nullmoth-v3-kit-3.0.0-beta.8.tar.gz
-TGZ_SHA=1ed23f809342f9e12dc7b97962e69814a01265dd1a0b0eb9af52c269c3aee887
+# Liberator v3.0.0-beta.12. Beta 9 closed three ways for a local account to become root on macOS 27.
+# A build that began with beta 8 (the pin of WSM 0.2.7 and of earlier Orchard versions) ends with it:
+# its volumes and its startup files must come from one kit.
+kit_beta() {
+    if [ -e "$W/dl/nullmoth-v3-kit-3.0.0-beta.8.tar.gz" ]; then echo 8; else echo 12; fi
+}
+BETA=$(kit_beta)
+REL=https://github.com/nullmoth/liberator/releases/download/v3.0.0-beta.$BETA
+ZIP=Liberator-Mac-0.$BETA.0.zip
+TGZ=nullmoth-v3-kit-3.0.0-beta.$BETA.tar.gz
+if [ "$BETA" = 8 ]; then
+    ZIP_SHA=eef056757a083b0414ccc760191db43ebfd8215dab2d5140c9f29b2e48ef7ddf
+    TGZ_SHA=1ed23f809342f9e12dc7b97962e69814a01265dd1a0b0eb9af52c269c3aee887
+else
+    ZIP_SHA=632befd709b91093bb930c2ca560eb36ed2b1db364e3a3c86cc87250570ca97d
+    TGZ_SHA=252f94b17d1fb63524f6e05964eb9ff46573767afa5f0a79b8524b370b2ced62
+fi
 KDK_DMG=Kernel_Debug_Kit_27.2_build_26B123.dmg
 KDK_SHA=c582c072188a15d8dbe0b878ab84563af8fb2baa25da2ea9565140de3df2228c
 CSR_A03=AwoAAA==      # csr-active-config 0x00000A03, little-endian, base64

@@ -26,11 +26,14 @@ use wsm_integration::provision::policy::{
 };
 use wsm_integration::provision::screen::{
     self, Frame, Verdict, colour_count, detect_card, frame_digest, lit_fraction, read_verdict,
-    terminal_visible,
+    recovery_window_visible, terminal_visible,
 };
 
 /// The macOS account the setup creates (also `wsm autologin`'s default user).
 pub const SETUP_USER: &str = "orchard";
+
+/// How often one run starts the installation when macOS keeps restarting into Recovery (as WSM).
+const MAX_INSTALLS: u32 = 3;
 
 /// Everything the driver needs from the VM. Times are seconds on the io's own clock.
 pub trait GuestIo {
@@ -236,6 +239,7 @@ impl<G: GuestIo> Provisioner<G> {
             verdict: read_verdict(&f),
             card: detect_card(&f),
             digest: frame_digest(&f),
+            recovery: recovery_window_visible(&f),
         })
     }
 
@@ -585,8 +589,9 @@ impl<G: GuestIo> Provisioner<G> {
     }
 
     /// From the installer to macOS waiting at its first-run setup.
-    /// `resumed`: the installer was started by an earlier run.
-    pub fn stage_install_wait(&mut self, resumed: bool) -> Result<()> {
+    /// `resumed`: the installer was started by an earlier run. `false` when macOS restarted into
+    /// Recovery instead and the installation has to start over.
+    pub fn stage_install_wait(&mut self, resumed: bool) -> Result<bool> {
         self.enter(SetupStage::Installing);
         let mut watch = if resumed {
             InstallWatch::resumed(InstallLimits::default())
@@ -603,7 +608,11 @@ impl<G: GuestIo> Provisioner<G> {
             if let Some(total) = running.then(|| self.io.written_bytes()).flatten() {
                 watch.wrote(total);
             }
-            let facts = if running { self.facts() } else { None };
+            let mut facts = if running { self.facts() } else { None };
+            if let Some(f) = facts.as_mut().filter(|_| self.state.guided_installer) {
+                // The user works in Recovery themselves: its window says nothing.
+                f.recovery = false;
+            }
             if watch.wake_due(t, facts.as_ref()) {
                 let _ = self.io.wake();
             }
@@ -616,7 +625,12 @@ impl<G: GuestIo> Provisioner<G> {
                 }
                 InstallAction::Finished(why) => {
                     self.log(&format!("  install finished: {why}"));
-                    return Ok(());
+                    return Ok(true);
+                }
+                InstallAction::BackInRecovery => {
+                    let screen = self.save_screen("back-in-recovery-screen");
+                    self.log(&format!("  the installation stopped: macOS restarted into Recovery (screen {screen:?})"));
+                    return Ok(false);
                 }
                 InstallAction::Failed(why) => return Err(self.fail(&why)),
             }
@@ -797,20 +811,52 @@ impl<G: GuestIo> Provisioner<G> {
         self.enter(SetupStage::Ready);
     }
 
+    /// Erase what an earlier installation left on the disk, from a boot disk that can only start the
+    /// recovery image. Otherwise OpenCore may start the half-installed macOS instead. The boot disk
+    /// is gone again before the next installation, whose restarts have to reach the macOS disk.
+    fn erase_broken_install(&mut self) -> Result<()> {
+        if self.io.disk_bytes() < 2 * 1024 * 1024 * 1024 || !self.write_recovery_boot() {
+            return Ok(());
+        }
+        self.log("  erasing what an earlier installation left on the disk");
+        let mut result = self.stage_boot_recovery().and_then(|()| self.stage_prepare_disk());
+        if result.is_ok() || self.io.vm_running().unwrap_or(false) {
+            result = result.and(self.io.stop_vm(true));
+        }
+        self.remove_recovery_boot();
+        result
+    }
+
     /// Run the stages from `self.state.resume_stage()` to the end. Returns whether the agent
     /// confirmed the sign-in.
     pub fn run(&mut self, from: SetupStage) -> Result<bool> {
         let account = load_or_create_account(&self.opts.data_dir)?;
-        if from <= SetupStage::StartingInstaller {
-            self.stage_boot_recovery()?;
-            self.stage_prepare_disk()?;
-            self.stage_start_installer()?;
-        }
-        if from <= SetupStage::Installing {
+        let mut from = from;
+        let mut installs = 1;
+        loop {
+            if from <= SetupStage::StartingInstaller {
+                self.erase_broken_install()?;
+                self.stage_boot_recovery()?;
+                self.stage_prepare_disk()?;
+                self.stage_start_installer()?;
+            }
+            if from > SetupStage::Installing {
+                break;
+            }
             if !self.io.vm_running()? {
                 self.io.start_vm()?;
             }
-            self.stage_install_wait(from == SetupStage::Installing)?;
+            if self.stage_install_wait(from == SetupStage::Installing)? {
+                break;
+            }
+            // Nobody has used this disk yet, so it is erased and installed again.
+            self.state.installer_launched = false;
+            if installs == MAX_INSTALLS {
+                return Err(self.fail("macOS kept restarting into Recovery instead of installing"));
+            }
+            installs += 1;
+            self.log(&format!("  starting the installation again ({installs} of {MAX_INSTALLS})"));
+            from = SetupStage::BootingRecovery;
         }
         if from <= SetupStage::FirstBootSetup {
             self.stage_first_boot_setup(&account)?;
@@ -1100,6 +1146,8 @@ mod tests {
         Dark,
         SetupCard,
         Desktop,
+        /// Recovery's main window, after a restart that broke the installation off.
+        RecoveryWindow,
     }
 
     fn render(show: Show) -> Frame {
@@ -1115,6 +1163,11 @@ mod tests {
                 if show == Show::Desktop {
                     f.fill(0, 350, w, 50, [40, 40, 90]);
                 }
+                f
+            }
+            Show::RecoveryWindow => {
+                let mut f = Frame::solid(1280, 800, [23, 23, 23]);
+                wsm_integration::provision::screen::draw_recovery_window(&mut f, 1, 193, 4);
                 f
             }
             Show::Terminal | Show::Installing => {
@@ -1157,6 +1210,8 @@ mod tests {
         disk: u64,
         installing_since: Option<f64>,
         install_secs: f64,
+        /// How many installations end in Recovery half way.
+        broken_installs: u32,
         in_installed_recovery: bool,
         after_install: bool,
         typed: Vec<(String, u32)>,
@@ -1186,6 +1241,7 @@ mod tests {
                 disk: 200 * 1024 * 1024,
                 installing_since: None,
                 install_secs: 3600.0,
+                broken_installs: 0,
                 in_installed_recovery: false,
                 after_install: false,
                 typed: Vec::new(),
@@ -1236,6 +1292,11 @@ mod tests {
                 if p >= 1.0 {
                     self.after_install = true;
                 }
+                if p >= 0.3 && self.broken_installs > 0 {
+                    self.broken_installs -= 1;
+                    self.installing_since = None;
+                    self.show = Show::RecoveryWindow;
+                }
             }
         }
     }
@@ -1282,6 +1343,7 @@ mod tests {
                 return Ok(());
             }
             if text.contains("orchard_start_install") || text.contains("--agreetolicense") {
+                assert!(!self.recovery_boot.is_file(), "the installer's restarts would end in Recovery");
                 if !self.has_startosinstall {
                     self.show = Show::Verdict(BLUE);
                     return Ok(());
@@ -1453,6 +1515,43 @@ mod tests {
                 .iter()
                 .any(|(t, _)| t.contains("orchard_prep_disk 80"))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installation_that_ends_in_recovery_is_started_again() {
+        let installs = |fake: &Fake| fake.typed.iter().filter(|(t, _)| t.contains("orchard_prep_disk 80")).count();
+        let (dir, mut fake, o) = with_recovery_image("back-in-recovery-image");
+        (fake.disk, fake.after_install, fake.running) = (200 * 1024 * 1024, false, false);
+        fake.broken_installs = 2;
+        let mut p = Provisioner::new(&mut fake, state(), o);
+        assert!(p.run(SetupStage::Preparing).unwrap());
+        drop(p);
+        // Each retry erases the disk once more, from the boot disk for Recovery alone.
+        assert_eq!(installs(&fake), 5);
+        assert!(!fake.recovery_boot.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Without that boot disk.
+        let dir = tmp("back-in-recovery");
+        let mut fake = Fake::new();
+        fake.broken_installs = 2;
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        assert!(p.run(SetupStage::Preparing).unwrap());
+        assert_eq!(p.state.stage, SetupStage::Ready);
+        drop(p);
+        assert_eq!(installs(&fake), 3);
+
+        let mut fake = Fake::new();
+        fake.broken_installs = 9;
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        let err = p.run(SetupStage::Preparing).unwrap_err();
+        assert!(err.to_string().contains("restarting into Recovery"), "{err}");
+        assert!(!p.state.installer_launched, "the next run must not wait for this installation");
+        drop(p);
+        assert_eq!(installs(&fake), 3);
+        // Found by the 2 minute rule, not by the 4 hour limit.
+        assert!(fake.t < 3.0 * 2400.0, "{}", fake.t);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -28,6 +28,7 @@ pub(crate) const MESSAGES: &[&str] = &[
     "the first-boot setup script failed ({})",
     "macOS did not finish installing within {} hours",
     "the VM kept powering off during the install",
+    "macOS kept restarting into Recovery instead of installing",
     "{} min, disk {} GiB; macOS downloads, then restarts several times",
     "the macOS installer reported an error",
     "{} min; macOS is finishing its first start",

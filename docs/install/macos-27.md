@@ -13,7 +13,7 @@ macOS 27 and later run only on Apple silicon, so `wsm install-os`, `wsm setup` a
 
 ## How it works
 
-The conversion runs inside your macOS 26, through orchard-agent, using [Liberator](https://github.com/nullmoth/liberator) by nullmoth (release `v3.0.0-beta.8`). Liberator:
+The conversion runs inside your macOS 26, through orchard-agent, using [Liberator](https://github.com/nullmoth/liberator) by nullmoth (release `v3.0.0-beta.12`; a build that began with beta 8 ends with it). Liberator:
 
 - builds x86_64 kernel collections for macOS 27 from Apple's **macOS 27.2 Kernel Debug Kit** (KDK),
 - downloads Apple's macOS 27 IPSW (arm64, about 27 GB) and lays macOS 27 down as a second system next to macOS 26 on the same disk,

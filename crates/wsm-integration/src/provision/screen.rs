@@ -332,6 +332,59 @@ pub fn card_means_finished(
     w_ok && h_ok && stable_secs >= 60 && quiet_secs >= 300
 }
 
+/// Recovery's main window (Restore, Reinstall, Web Browser, Disk Utility) with nothing over it.
+/// macOS hides it while Terminal is open, so during the install it means that the installer is not
+/// running. The window is 480 points wide and centred, but its height on the screen depends on the
+/// resolution: look at every height for its four 52-point icons, 92 points apart, between plain
+/// margins. Adapted from WSM's `recovery_window_visible` (`setup_assistant.cpp`, PR #302).
+pub fn recovery_window_visible(frame: &Frame) -> bool {
+    if !frame.valid() {
+        return false;
+    }
+    let (width, height) = (frame.width as i32, frame.height as i32);
+    [1, 2].into_iter().filter(|dpi| width >= 560 * dpi && height >= 450 * dpi).any(|dpi| {
+        (0..height - 385 * dpi).any(|top| {
+            // Whether more than `least` of an area's pixels match. The area is in points from the
+            // middle of the screen and the top of the first icon.
+            let mostly = |x: (i32, i32), y: (i32, i32), least: f64, matches: fn([u8; 3]) -> bool| {
+                let (mut hit, mut all) = (0, 0);
+                for y in (y.0..y.1).step_by(4) {
+                    for x in (x.0..x.1).step_by(4) {
+                        all += 1;
+                        hit += matches(frame.px((width / 2 + x * dpi) as u32, (top + y * dpi) as u32)) as u32;
+                    }
+                }
+                hit as f64 > least * all as f64
+            };
+            fn plain([r, g, b]: [u8; 3]) -> bool {
+                (26..=34).contains(&r) && r.abs_diff(g) < 4 && g.abs_diff(b) < 4
+            }
+            fn row([r, g, b]: [u8; 3]) -> bool {
+                r < 60 && r.abs_diff(g) < 5 && g.abs_diff(b) < 5
+            }
+            fn icon(c: [u8; 3]) -> bool {
+                c.into_iter().any(|v| v > 100)
+            }
+            mostly((-236, -222), (0, 380), 0.95, plain)
+                && mostly((222, 236), (0, 380), 0.95, plain)
+                && (0..4).all(|i| {
+                    mostly((-196, -152), (i * 92 + 4, i * 92 + 46), 0.55, icon)
+                        && mostly((-196, -152), (i * 92 + 56, i * 92 + 86), 0.95, row)
+                })
+        })
+    })
+}
+
+/// Draw Recovery's main window with `rows` entries, its first icon `top` points down (tests).
+#[doc(hidden)]
+pub fn draw_recovery_window(frame: &mut Frame, dpi: u32, top: u32, rows: u32) {
+    let left = frame.width / 2 - 240 * dpi;
+    frame.fill(left, top.saturating_sub(20) * dpi, 480 * dpi, 440 * dpi, [30, 30, 30]);
+    for i in 0..rows {
+        frame.fill(left + 40 * dpi, (top + i * 92) * dpi, 52 * dpi, 52 * dpi, [60, 120, 210]);
+    }
+}
+
 /// Encode `frame` as a PNG (8-bit RGB), for the screen saved when a stage fails.
 pub fn encode_png(frame: &Frame) -> Vec<u8> {
     fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -380,6 +433,47 @@ mod tests {
             f.fill(205, 175, 590, 370, c);
         }
         f
+    }
+
+    #[test]
+    fn recognises_recoverys_main_window_at_any_resolution() {
+        for (w, h, dpi) in [(1280, 720, 1), (1920, 1080, 1), (2560, 1440, 1), (1440, 900, 1), (3840, 2160, 2)] {
+            for top in [40, 193, h / dpi - 420] {
+                let mut f = Frame::solid(w, h, [23, 23, 23]);
+                assert!(!recovery_window_visible(&f));
+                draw_recovery_window(&mut f, dpi, top, 4);
+                assert!(recovery_window_visible(&f), "{w}x{h} at {top}");
+                // Three rows are another window.
+                let mut three = Frame::solid(w, h, [23, 23, 23]);
+                draw_recovery_window(&mut three, dpi, top, 3);
+                assert!(!recovery_window_visible(&three));
+                // Terminal in front of it.
+                f.fill(w / 10, h / 10, w * 7 / 10, h * 7 / 10, [38, 44, 56]);
+                assert!(!recovery_window_visible(&f));
+            }
+        }
+        for c in [0, 30, 255] {
+            assert!(!recovery_window_visible(&Frame::solid(1920, 1080, [c; 3])));
+        }
+        assert!(!recovery_window_visible(&Frame::solid(400, 300, [30; 3])));
+    }
+
+    /// `RECOVERY_PPM=<P6 capture of the middle 800x600 points, every second pixel>
+    /// cargo test -p wsm-integration recovery_capture -- --ignored`.
+    #[test]
+    #[ignore = "needs a screen capture of Recovery"]
+    fn recovery_capture_is_recognised() {
+        let raw = std::fs::read(std::env::var_os("RECOVERY_PPM").expect("RECOVERY_PPM")).unwrap();
+        let px = &raw[raw.len() - 400 * 300 * 3..];
+        let want = std::env::var("RECOVERY_EXPECT").as_deref() != Ok("no");
+        for (w, h) in [(1280, 800), (1920, 1080), (2560, 1440)] {
+            let mut f = Frame::solid(w, h, [23; 3]);
+            for (i, c) in px.chunks(3).enumerate() {
+                let (x, y) = (i as u32 % 400 * 2, i as u32 / 400 * 2);
+                f.fill(w / 2 - 400 + x, h / 2 - 300 + y, 2, 2, [c[0], c[1], c[2]]);
+            }
+            assert_eq!(recovery_window_visible(&f), want, "{w}x{h}");
+        }
     }
 
     #[test]

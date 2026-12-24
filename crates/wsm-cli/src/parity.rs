@@ -95,12 +95,14 @@ pub fn cmd_resources(
     config.vm.memory_mb = valid_mem;
 
     if let Some(res) = resolution {
+        let res = res.trim().to_ascii_lowercase();
         let parts: Vec<&str> = res.split('x').collect();
-        if parts.len() != 2
-            || parts[0].parse::<u32>().unwrap_or(0) < 800
-            || parts[1].parse::<u32>().unwrap_or(0) < 600
+        if res != "native"
+            && (parts.len() != 2
+                || parts[0].parse::<u32>().unwrap_or(0) < 800
+                || parts[1].parse::<u32>().unwrap_or(0) < 600)
         {
-            bail!("{}", tr!("invalid resolution '{}' (expected WxH such as 1920x1080 or 2560x1440)", res));
+            bail!("{}", tr!("invalid resolution '{}' (expected native, or WxH such as 1920x1080 or 2560x1440)", res));
         }
         config.vm.display_resolution = res;
         if config.vm.reims_rom.is_none() {

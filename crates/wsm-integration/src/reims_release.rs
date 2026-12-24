@@ -97,13 +97,17 @@ fn is_plain_name(name: &str) -> bool {
 }
 
 /// The newest weekly release and the newest nightly with an archive for this host, in the
-/// order to try them. An older release of either kind cannot hold a commit its newest lacks.
-fn newest_of_each_kind(mut releases: Vec<Release>, suffix: &str) -> Vec<Release> {
+/// order to try them (`nightly`: that one first). An older release of either kind cannot hold a commit its newest lacks.
+fn newest_of_each_kind(mut releases: Vec<Release>, suffix: &str, nightly_first: bool) -> Vec<Release> {
     releases.retain(|r| !r.draft && r.asset(suffix).is_some());
     releases.sort_by(|a, b| b.published_at.cmp(&a.published_at));
     let weekly = releases.iter().find(|r| !r.prerelease).cloned();
     let nightly = releases.into_iter().find(|r| r.prerelease);
-    weekly.into_iter().chain(nightly).collect()
+    let mut order: Vec<_> = weekly.into_iter().chain(nightly).collect();
+    if nightly_first {
+        order.reverse();
+    }
+    order
 }
 
 fn client() -> Result<reqwest::Client> {
@@ -127,12 +131,12 @@ async fn get_json<T: serde::de::DeserializeOwned>(client: &reqwest::Client, url:
 }
 
 /// The release to install and its archive for this host: the newest weekly release if it has
-/// the low-latency encoder, else the newest nightly that does.
-pub async fn find() -> Result<(Release, Asset)> {
+/// the low-latency encoder, else the newest nightly that does. `nightly` asks for that one first.
+pub async fn find(nightly: bool) -> Result<(Release, Asset)> {
     let suffix = asset_suffix()?;
     let client = client()?;
     let releases: Vec<Release> = get_json(&client, &format!("{API}/releases?per_page=30")).await?;
-    for release in newest_of_each_kind(releases, suffix) {
+    for release in newest_of_each_kind(releases, suffix, nightly) {
         let commit = &release.target_commitish;
         if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
@@ -262,19 +266,19 @@ mod tests {
         let zip = "reims-vgpu-x-windows-x86_64.zip";
         let mut draft = release("draft", false, "2026-12-30T00:00:00Z", zip);
         draft.draft = true;
-        let got = newest_of_each_kind(
-            vec![
+        let releases = vec![
                 release("weekly-old", false, "2026-12-07T08:00:00Z", zip),
                 release("nightly-old", true, "2026-12-16T08:00:00Z", zip),
                 release("nightly-new", true, "2026-12-17T08:00:00Z", zip),
                 release("weekly-new", false, "2026-12-14T08:00:00Z", zip),
                 release("mac-only", true, "2026-12-18T08:00:00Z", "reims-vgpu-x-macos-arm64.tar.gz"),
                 draft,
-            ],
-            "-windows-x86_64.zip",
-        );
-        let tags: Vec<_> = got.iter().map(|r| r.tag_name.as_str()).collect();
-        assert_eq!(tags, ["weekly-new", "nightly-new"]);
+            ];
+        for (nightly, want) in [(false, ["weekly-new", "nightly-new"]), (true, ["nightly-new", "weekly-new"])] {
+            let got = newest_of_each_kind(releases.clone(), "-windows-x86_64.zip", nightly);
+            let tags: Vec<_> = got.iter().map(|r| r.tag_name.as_str()).collect();
+            assert_eq!(tags, want);
+        }
     }
 
     #[test]
@@ -315,7 +319,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn finds_a_release_on_github() {
-        let (release, asset) = find().await.unwrap();
+        let (release, asset) = find(false).await.unwrap();
         println!("{} {} {:?}", release.tag_name, asset.name, asset.digest);
         asset.checked_sha256().unwrap();
     }

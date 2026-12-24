@@ -39,7 +39,7 @@ release tag. This offer is valid for anyone who received the binaries.
 | Component | License | Notes |
 |---|---|---|
 | macOS | Apple software license agreement | Downloaded by the user from Apple's recovery servers. Not included in Orchard. |
-| [Liberator](https://github.com/nullmoth/liberator) v3.0.0-beta.8 (nullmoth) | PolyForm Noncommercial 1.0.0 | Downloaded on demand inside macOS by the experimental `wsm macos27 build` from its official GitHub release and checked against pinned SHA-256 values (see `scripts/macos27/orchard27-build.sh`). Not redistributed and not relicensed: Orchard's MIT/Apache-2.0 license does not extend to it, and it may be used for noncommercial purposes only. Copyright and terms remain with nullmoth. |
+| [Liberator](https://github.com/nullmoth/liberator) v3.0.0-beta.12 (nullmoth) | PolyForm Noncommercial 1.0.0 | Downloaded on demand inside macOS by the experimental `wsm macos27 build` from its official GitHub release and checked against pinned SHA-256 values (see `scripts/macos27/orchard27-build.sh`). Not redistributed and not relicensed: Orchard's MIT/Apache-2.0 license does not extend to it, and it may be used for noncommercial purposes only. Copyright and terms remain with nullmoth. |
 | Apple macOS 27.2 Kernel Debug Kit and macOS 27 IPSW | Apple software license agreement | Used only by `wsm macos27 build`: the user downloads the KDK from developer.apple.com and passes it with `--kdk`; Liberator downloads the IPSW inside the user's macOS. Not included in Orchard. |
 | `reims-vgpu` | See its project | Optional QEMU build with a vGPU device that provides Metal acceleration. Installed separately by the user. |
 | QEMU, OVMF / EDK2 | GPL-2.0 / BSD-2-Clause-Patent | Installed from their publishers (see above). |
@@ -71,6 +71,8 @@ modified for Orchard, carry an attribution comment and remain under Apache-2.0 t
   `wsm-trim.sh`, #173), the screensaver keys (WSM PR #25), the Setup Assistant `DidSee*` key
   list (WSM `wsm-offline-setup.sh`), and the guest time zone sequence (WSM PR #229,
   `host_timezone.hpp`).
+- `crates/wsm-integration/src/provision/screen.rs`: recognising Recovery's main window, and with
+  it starting a broken-off installation again (WSM PR #302, rewritten in Rust).
 - `scripts/orchard-agent.swift`: the iOS Simulator tuning steps (WSM `wsm-sim-tune.sh`).
 
 `crates/wsm-hypervisor/src/usb.rs` adapts the iPhone / iPad auto-attach behavior of WSM's

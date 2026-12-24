@@ -5,7 +5,18 @@ into its GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+- `wsm resources --resolution native` gives macOS the size of your PC's main screen, read each time macOS starts (after WSM PR #330).
+- `wsm gpu install --download --nightly` takes reims-vgpu's newest nightly build, for fixes that are not in a weekly release yet.
+- Windows: app windows can be resized from the top edge and the top corners too (WSM PR #290).
+
+### Changed
+- `wsm macos27 build` uses Liberator beta 12 instead of beta 8. Beta 9 closed three ways for a program in your macOS 27 account to become root. A build that began with beta 8 finishes with beta 8. We compared the scripts of both versions but have not run a whole macOS 27 build with beta 12 yet.
+
 ### Fixed
+- `wsm install-os` notices when the installation stops and macOS sits in Recovery, and starts it again, up to three installations in all. Before, it waited there for up to 4 hours (WSM PR #302).
+- Windows: dragging a window's corner takes hold of it a little further inside, where the round corners of macOS 26 windows are (WSM PR #290).
+- `wsm devices` says so when an iPhone or iPad is attached through QEMU for Windows, where Finder and Xcode may not see it. This is a known problem without a fix yet (WSM #326).
 - **Disk safety:** if QEMU crashed or was killed just after macOS deleted files, a deleted file's old place on the disk could show another file's data, which can damage the macOS disk. This affected 0.1.25. We found it in a test of the image format and have no report of it happening. Orchard now keeps deleted space reserved in the disk image (`discard-no-unref`, as reims-vgpu does) and still gives it back to your drive. With a QEMU older than 8.1, or in a WSL distribution other than Orchard's own, macOS no longer frees space inside the image while it runs; `wsm compact` still shrinks it.
 - Windows: macOS starts when your Windows user name has letters outside English, such as José or Юзер. QEMU could not open its control socket or its files in such a folder (found through WSM #304 and #312). `wsm setup`, `wsm install-os` and `wsm compact` work there too.
 - Windows: Orchard notices when QEMU leaks memory that Windows has already paged out, and shuts macOS down properly before QEMU runs out of memory and aborts. After a lost GPU, such an abort damaged the macOS disk of a WSM user (WSM #225).

@@ -11,6 +11,14 @@ for t in 04:00 04:12 09:59 10:00 00:04:00 01:00:00 1-00:00:01; do
     old "$t" || { echo "missed timeout at $t"; exit 1; }
 done
 
+# A build that began with the older kit keeps it.
+source <(sed -n '/^kit_beta() {$/,/^}$/p' orchard27-build.sh)
+W=$(mktemp -d)
+[ "$(kit_beta)" = 12 ]
+mkdir "$W/dl"; : > "$W/dl/nullmoth-v3-kit-3.0.0-beta.8.tar.gz"
+[ "$(kit_beta)" = 8 ]
+rm "$W/dl/nullmoth-v3-kit-3.0.0-beta.8.tar.gz"; rmdir "$W/dl" "$W"
+
 source <(sed -n '/^background() {$/,/^}$/p' orchard27-build.sh)
 S=$(mktemp -d)
 trap 'rm -f "$S"/probe.*; rmdir "$S"' EXIT

@@ -90,7 +90,7 @@ pub enum ReopenApps {
 pub const LIBERATOR_LICENSE_URL: &str = "https://github.com/nullmoth/liberator/blob/main/LICENSE";
 /// The pinned Liberator release (downloaded inside macOS by the build script).
 pub const LIBERATOR_RELEASE_URL: &str =
-    "https://github.com/nullmoth/liberator/releases/tag/v3.0.0-beta.8";
+    "https://github.com/nullmoth/liberator/releases/tag/v3.0.0-beta.12";
 /// The Kernel Debug Kit the build needs, as Apple names it.
 pub const KDK_FILE: &str = "Kernel_Debug_Kit_27.2_build_26B123.dmg";
 /// SHA-256 of [`KDK_FILE`].

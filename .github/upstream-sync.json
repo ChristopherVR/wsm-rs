@@ -1,0 +1,34 @@
+{
+  "about": "What the daily upstream review has already looked at. Commits, releases and issues newer than these are new.",
+  "upstreams": {
+    "mxhm11cr/WSM": {"commit": "28a7ef397c3356fb929c6108a5397ff6452fc8e4", "release": "v0.2.9", "issues_updated": "2026-12-24T00:00:00Z"},
+    "steelbrain/reims-vgpu": {"commit": "b06c0b922e52186b87f82b8146f876bd7bd1b5c5", "release": "nightly-2026-12-24.fbc266b", "issues_updated": "2026-12-24T00:00:00Z"},
+    "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-24T00:00:00Z"},
+    "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-24T00:00:00Z"},
+    "acidanthera/OpenCorePkg": {"commit": "5a5b1c948ce4aea29d4f0c5c2e1ba1ce0da26047", "release": "1.0.8", "issues_updated": "2026-12-24T00:00:00Z"},
+    "quickemu-project/quickemu": {"commit": "9aae8aaeda1687179d3492f153a50cc5ff16daef", "release": "4.9.10", "issues_updated": "2026-12-24T00:00:00Z"},
+    "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2026-12-24T00:00:00Z"}
+  },
+  "deferred": [
+    {
+      "link": "https://github.com/mxhm11cr/WSM/issues/326",
+      "reason": "iPhone over UsbDk: macOS never gets the phone into the mode Finder and Xcode use. Orchard only documents it and shows a note (IOS_ON_WINDOWS_NOTE).",
+      "unblocked_by": "A public fix in WSM, reims-vgpu's QEMU or UsbDk. Then remove the note and the paragraph in docs/devices.md."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/737a4f9c",
+      "reason": "macOS starts 4 to 5 seconds faster on Windows. The change is inside reims-vgpu's QEMU, so it reaches users with a newer build (`wsm gpu install --download`, or `--nightly`).",
+      "unblocked_by": "A weekly release that contains the commit. Check that its new QEMU options, if any, are used by Orchard."
+    },
+    {
+      "link": "https://github.com/mxhm11cr/WSM/issues/322",
+      "reason": "Endless login restarts, without a fix upstream. Orchard's SignInWatch already limits its own restarts.",
+      "unblocked_by": "A cause or fix upstream."
+    },
+    {
+      "link": "https://github.com/mxhm11cr/WSM/pull/307",
+      "reason": "Windows input methods swallow keys in WSM's viewer. Not checked yet whether Orchard's viewer, which takes WM_CHAR, has the same problem.",
+      "unblocked_by": "Reading crates/wsm-cli/src/viewer.rs against that change."
+    }
+  ]
+}

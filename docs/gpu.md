@@ -26,7 +26,7 @@ The short way, on Windows or Linux (x86_64): stop macOS with `wsm shutdown`, the
 wsm gpu install --download
 ```
 
-It downloads a ready-built release from [reims-vgpu's release page](https://github.com/steelbrain/reims-vgpu/releases) (about 370 MB; 4 GB of free space needed while it installs), checks it against the SHA-256 GitHub lists, and installs it as described in step 2 below. It takes the newest weekly release, or the newest nightly build when the weekly one has no [low-latency encoder](#low-latency-video-encoding). On Windows, the [Windows Hypervisor Platform](https://learn.microsoft.com/virtualization/api/) feature must be on; the command says how to turn it on. The Linux build needs glibc 2.41 or later (Debian 13, Ubuntu 25.04).
+It downloads a ready-built release from [reims-vgpu's release page](https://github.com/steelbrain/reims-vgpu/releases) (about 370 MB; 4 GB of free space needed while it installs), checks it against the SHA-256 GitHub lists, and installs it as described in step 2 below. It takes the newest weekly release, or the newest nightly build when the weekly one has no [low-latency encoder](#low-latency-video-encoding). Add `--nightly` for the newest nightly build, which has newer fixes and less testing. On Windows, the [Windows Hypervisor Platform](https://learn.microsoft.com/virtualization/api/) feature must be on; the command says how to turn it on. The Linux build needs glibc 2.41 or later (Debian 13, Ubuntu 25.04).
 
 To build reims-vgpu yourself instead:
 

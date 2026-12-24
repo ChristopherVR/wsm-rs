@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 use wsm_core::HostOs;
 use wsm_hypervisor::usb::{
     AutoAttachPolicy, UsbBridge, UsbHostKind, UsbId, UsbipdAction, UsbipdSupervisor,
-    attach_failure_hint, boot_usb_ids, parse_usbipd_state, qmp_device_del, qmp_info_usbhost,
+    IOS_ON_WINDOWS_NOTE, attach_failure_hint, boot_usb_ids, is_ios_device, parse_usbipd_state, qmp_device_del, qmp_info_usbhost,
     qmp_usb_host_add, usbdk_installed, usbipd_bind_hint,
 };
 use wsm_hypervisor::{QmpClient, VmBackendKind, VmState};
@@ -259,6 +259,11 @@ impl WsmDaemon {
             }
         };
         let devices = self.usb.bridge.lock().status(&devices, &policy);
+        if self.usb_host_kind(st.backend) == UsbHostKind::WindowsNative
+            && devices.iter().any(|d| d.attached && is_ios_device(d.device.id))
+        {
+            notes.push(IOS_ON_WINDOWS_NOTE.into());
+        }
         DaemonResponse::Usb { devices, notes }
     }
 

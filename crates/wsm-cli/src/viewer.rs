@@ -385,7 +385,7 @@ impl PopupWin {
     ) -> (i32, i32, i32, i32) {
         let (x, y, w, h) = crop;
         let (ox, oy, vw, vh) = match layout {
-            PresentLayout::OneToOne { ox } => (ox as f64, 0.0, w as f64, h as f64),
+            PresentLayout::OneToOne { ox, oy } => (ox as f64, oy as f64, w as f64, h as f64),
             PresentLayout::Fit => compute_viewport_rect(client.0, client.1, w, h),
             PresentLayout::Stretch => (0.0, 0.0, client.0 as f64, client.1 as f64),
         };
@@ -447,7 +447,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor,
         SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
-        WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+        WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
         WNDCLASSW, WM_ACTIVATE,
         WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ENTERSIZEMOVE,
         WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
@@ -677,6 +677,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         pre_move_size: (i32, i32),
         sizing_edge: i32,
         anchor_right: bool,
+        anchor_bottom: bool,
         resize_start_crop: Option<CropRect>,
         resize_start_win: (i32, i32),
         resize_last_ptr: (u16, u16),
@@ -812,9 +813,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     self.use_dcomp,
                     self.is_seamless,
                     zoomed,
-                    g.anchor_right,
-                    dst_w,
-                    cw,
+                    (g.anchor_right, g.anchor_bottom),
+                    (dst_w, dst_h),
+                    (cw, ch),
                 );
                 let (rx, ry) = map_client_to_source(
                     layout,
@@ -842,9 +843,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     self.use_dcomp,
                     self.is_seamless,
                     zoomed,
-                    false,
-                    dst_w,
-                    fw as i32,
+                    (false, false),
+                    (dst_w, dst_h),
+                    (fw as i32, fh as i32),
                 );
                 let (rx, ry) = map_client_to_source(
                     layout,
@@ -1033,6 +1034,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         pre_move_size: (0, 0),
         sizing_edge: 0,
         anchor_right: false,
+        anchor_bottom: false,
         resize_start_crop: None,
         resize_start_win: (0, 0),
         resize_last_ptr: (0, 0),
@@ -2045,7 +2047,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         force: bool,
     ) -> bool {
         let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
-        let (src_w, src_h, density, anchor_right, edge_bg) = {
+        let (src_w, src_h, density, (anchor_right, anchor_bottom), edge_bg) = {
             let held = HELD.load(Ordering::SeqCst);
             if PARKED.load(Ordering::SeqCst) && !held {
                 return false;
@@ -2058,7 +2060,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 return false;
             }
             g.dirty = false;
-            let anchor_r = g.anchor_right;
+            let anchor_r = (g.anchor_right, g.anchor_bottom);
 
             if held {
                 let (w, h) = (g.clean_w * g.density, g.clean_h * g.density);
@@ -2216,7 +2218,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 }
                 scratch.resize(g.pixels.len(), 0);
                 scratch.copy_from_slice(&g.pixels);
-                (g.px_w as i32, g.px_h as i32, g.density as i32, false, COLORREF(0x00181818))
+                (g.px_w as i32, g.px_h as i32, g.density as i32, (false, false), COLORREF(0x00181818))
             }
         };
 
@@ -2242,7 +2244,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 } else {
                     0.0
                 };
-                (ox, 0.0f32, 1.0 / density as f32, 1.0 / density as f32)
+                let oy = if anchor_bottom {
+                    (dst_h - src_h / density) as f32
+                } else {
+                    0.0
+                };
+                (ox, oy, 1.0 / density as f32, 1.0 / density as f32)
             } else {
                 // Uniform aspect-preserving scale (centered, razor-sharp 2x integer on 4K)
                 let (ox, oy, vw, _vh) =
@@ -2293,10 +2300,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             if !hdc.is_invalid() {
                 if shared.is_seamless && !zoomed && density == 1 {
                     let dst_x = if anchor_right { dst_w - src_w } else { 0 };
+                    let dst_y = if anchor_bottom { dst_h - src_h } else { 0 };
                     let _ = SetDIBitsToDevice(
                         hdc,
                         dst_x,
-                        0,
+                        dst_y,
                         src_w as u32,
                         src_h as u32,
                         0,
@@ -2330,9 +2338,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         if src_h < dst_h {
                             let r = RECT {
                                 left: 0,
-                                top: src_h,
+                                top: if anchor_bottom { 0 } else { src_h },
                                 right: dst_w,
-                                bottom: dst_h,
+                                bottom: if anchor_bottom { dst_y } else { dst_h },
                             };
                             let _ = FillRect(hdc, &r, brush);
                         }
@@ -2641,35 +2649,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
 
                 if !zoomed {
-                    let band = 10;
-                    let corner = 16;
-                    let l = pt.x < band;
-                    let r = pt.x >= cw - band;
-                    let cl = pt.x < corner;
-                    let cr_edge = pt.x >= cw - corner;
-                    if s.is_seamless {
-                        // Single-app seamless mode reserves the top 52px for macOS traffic lights
-                        // and titlebar dragging, and resizes from left/right/bottom edges.
-                        let b = pt.y >= ch - band && pt.y > 52;
-                        let cb = pt.y >= ch - corner && pt.y > 52;
-                        if cb && cl {
-                            return LRESULT(HTBOTTOMLEFT as isize);
-                        }
-                        if cb && cr_edge {
-                            return LRESULT(HTBOTTOMRIGHT as isize);
-                        }
-                        if b {
-                            return LRESULT(HTBOTTOM as isize);
-                        }
-                        if pt.y > 52 && l {
-                            return LRESULT(HTLEFT as isize);
-                        }
-                        if pt.y > 52 && r {
-                            return LRESULT(HTRIGHT as isize);
-                        }
-                    } else if let Some(edge) = desktop_resize_hit(pt.x, pt.y, cw, ch) {
-                        // Full macOS desktop viewer (`wsm view`): all 8 edges resize, but the
-                        // top band is only a few pixels so the macOS menu bar stays clickable.
+                    // All 8 edges resize. The top band is only a few pixels, so the macOS menu bar
+                    // (`wsm view`) and an app's title bar stay clickable.
+                    let hit = if s.is_seamless { seamless_resize_hit } else { desktop_resize_hit };
+                    if let Some(edge) = hit(pt.x, pt.y, cw, ch) {
                         let ht = match edge {
                             ResizeEdge::Left => HTLEFT,
                             ResizeEdge::Right => HTRIGHT,
@@ -2720,7 +2703,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 // The desktop viewer never crops, so map lock-free from `fb_dims` and only touch
                 // the framebuffer lock for points inside the menu bar strip.
                 let (fw, fh) = unpack_dims(s.fb_dims.load(Ordering::Relaxed));
-                let layout = present_layout(s.use_dcomp, false, zoomed, false, cw, fw as i32);
+                let layout = present_layout(s.use_dcomp, false, zoomed, (false, false), (cw, ch), (fw as i32, fh as i32));
                 if let Some((gx, gy)) =
                     map_client_to_source(layout, pt.x, pt.y, cw, ch, fw, fh, false)
                     && gy < DESKTOP_MENUBAR_SRC_H
@@ -2785,23 +2768,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         {
                             g.last_nc_hover_at = Instant::now();
                             g.crop.map(|c| {
-                                let is_l = ht == HTLEFT || ht == HTBOTTOMLEFT;
-                                let is_r = ht == HTRIGHT || ht == HTBOTTOMRIGHT;
-                                let is_b =
-                                    ht == HTBOTTOM || ht == HTBOTTOMLEFT || ht == HTBOTTOMRIGHT;
-                                let gx = if is_l {
-                                    c.x as i32 + if is_b { 2 } else { 0 }
-                                } else if is_r {
-                                    (c.x + c.w).saturating_sub(if is_b { 2 } else { 1 }) as i32
-                                } else {
-                                    (c.x + c.w / 2) as i32
-                                };
-                                let gy = if is_b {
-                                    (c.y + c.h).saturating_sub(if is_l || is_r { 2 } else { 1 })
-                                        as i32
-                                } else {
-                                    (c.y + c.h / 2) as i32
-                                };
+                                // The hit-test codes are the WMSZ ones plus 9.
+                                let (gx, gy) = ResizeEdge::from_wmsz(ht - 9)
+                                    .unwrap_or(ResizeEdge::Left)
+                                    .grab_point(c);
                                 (
                                     gx.clamp(0, g.width as i32 - 1) as u16,
                                     gy.clamp(25, g.height as i32 - 1) as u16,
@@ -2974,20 +2944,15 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     if s.is_seamless && lparam.0 != 0 {
                         let r = unsafe { &*(lparam.0 as *const RECT) };
                         let edge = wparam.0 as i32;
-                        let is_left = edge == WMSZ_LEFT as i32 || edge == WMSZ_BOTTOMLEFT as i32;
-                        let is_right = edge == WMSZ_RIGHT as i32 || edge == WMSZ_BOTTOMRIGHT as i32;
-                        let is_bottom = edge == WMSZ_BOTTOM as i32
-                            || edge == WMSZ_BOTTOMLEFT as i32
-                            || edge == WMSZ_BOTTOMRIGHT as i32;
-
-                        if is_left || is_right || is_bottom {
+                        if let Some(dragged) = ResizeEdge::from_wmsz(edge as u32) {
                             let new_w = (r.right - r.left).max(160);
                             let new_h = (r.bottom - r.top).max(120);
                             let mut phase0_grab: Option<(u16, u16)> = None;
                             let mut drag_target: Option<(u16, u16)> = None;
 
                             if let Ok(mut g) = s.fb.lock() {
-                                g.anchor_right = is_left;
+                                g.anchor_right = dragged.is_left();
+                                g.anchor_bottom = dragged.is_top();
                                 if g.sizing_edge == 0
                                     && let Some(c) = g.crop
                                 {
@@ -2998,23 +2963,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                     g.sizing_edge = edge;
                                     g.resize_start_crop = Some(c);
                                     g.resize_start_win = (cur_w, cur_h);
-                                    let gx = if is_left {
-                                        c.x as i32 + if is_bottom { 2 } else { 0 }
-                                    } else if is_right {
-                                        (c.x + c.w).saturating_sub(if is_bottom { 2 } else { 1 })
-                                            as i32
-                                    } else {
-                                        (c.x + c.w / 2) as i32
-                                    };
-                                    let gy = if is_bottom {
-                                        (c.y + c.h).saturating_sub(if is_left || is_right {
-                                            2
-                                        } else {
-                                            1
-                                        }) as i32
-                                    } else {
-                                        (c.y + c.h / 2) as i32
-                                    };
+                                    let (gx, gy) = dragged.grab_point(c);
                                     let gxu = gx.clamp(0, g.width as i32 - 1) as u16;
                                     let gyu = gy.clamp(25, g.height as i32 - 1) as u16;
                                     phase0_grab = Some((gxu, gyu));
@@ -3022,18 +2971,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 if let Some(sc) = g.resize_start_crop {
                                     let dw = new_w - g.resize_start_win.0;
                                     let dh = new_h - g.resize_start_win.1;
-                                    let tx = if is_left {
-                                        sc.x as i32 - dw + if is_bottom { 2 } else { 0 }
-                                    } else if is_right {
-                                        sc.x as i32 + sc.w as i32 - if is_bottom { 2 } else { 1 } + dw
-                                    } else {
-                                        (sc.x + sc.w / 2) as i32
-                                    };
-                                    let ty = if is_bottom {
-                                        sc.y as i32 + sc.h as i32 - if is_left || is_right { 2 } else { 1 } + dh
-                                    } else {
-                                        (sc.y + sc.h / 2) as i32
-                                    };
+                                    let (tx, ty) = dragged.drag_point(sc, dw, dh);
                                     let txu = tx.clamp(0, g.width as i32 - 1) as u16;
                                     let tyu = ty.clamp(25, g.height as i32 - 1) as u16;
                                     g.resize_last_ptr = (txu, tyu);
@@ -3098,6 +3036,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     let (release_pt, aero_snapped) = if let Ok(mut g) = s.fb.lock() {
                         g.in_size_move = false;
                         g.anchor_right = false;
+                        g.anchor_bottom = false;
                         if g.sizing_edge != 0 {
                             g.sizing_edge = 0;
                             g.resize_start_crop = None;
@@ -4828,7 +4767,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             pop.h as i32,
                         )
                     } else if let Some(c) = crop_opt {
-                        let layout = present_layout(use_dcomp, true, zoomed, false, client.right, c.w as i32);
+                        let layout = present_layout(
+                            use_dcomp, true, zoomed, (false, false),
+                            (client.right, client.bottom), (c.w as i32, c.h as i32),
+                        );
                         let (x, y, w, h) = pop.client_rect(
                             layout, (client.right, client.bottom), (c.x, c.y, c.w, c.h),
                         );
@@ -5469,8 +5411,8 @@ pub(crate) fn fit_aspect_rect_within(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) enum PresentLayout {
-    /// 1:1 pixels at horizontal offset `ox` (seamless app window, not maximized).
-    OneToOne { ox: i32 },
+    /// 1:1 pixels at offset `ox`, `oy` (seamless app window, not maximized).
+    OneToOne { ox: i32, oy: i32 },
     /// Centered, uniformly scaled and letterboxed (DirectComposition scaled path).
     Fit,
     /// Non-uniform stretch to fill the client area (GDI `StretchDIBits` fallback).
@@ -5485,13 +5427,14 @@ pub(crate) fn present_layout(
     use_dcomp: bool,
     is_seamless: bool,
     zoomed: bool,
-    anchor_right: bool,
-    dst_w: i32,
-    src_w: i32,
+    (anchor_right, anchor_bottom): (bool, bool),
+    dst: (i32, i32),
+    src: (i32, i32),
 ) -> PresentLayout {
     if is_seamless && !zoomed {
         PresentLayout::OneToOne {
-            ox: if anchor_right { dst_w - src_w } else { 0 },
+            ox: if anchor_right { dst.0 - src.0 } else { 0 },
+            oy: if anchor_bottom { dst.1 - src.1 } else { 0 },
         }
     } else if use_dcomp {
         PresentLayout::Fit
@@ -5519,7 +5462,7 @@ pub(crate) fn map_client_to_source(
     let sw = src_w.max(1) as i32;
     let sh = src_h.max(1) as i32;
     match layout {
-        PresentLayout::OneToOne { ox } => Some((cx - ox, cy)),
+        PresentLayout::OneToOne { ox, oy } => Some((cx - ox, cy - oy)),
         PresentLayout::Fit => {
             let (ox, oy, vw, vh) = compute_viewport_rect(dst_w, dst_h, src_w, src_h);
             let fx = cx as f64 + 0.5 - ox;
@@ -5554,6 +5497,69 @@ pub(crate) enum ResizeEdge {
     Bottom,
     BottomLeft,
     BottomRight,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl ResizeEdge {
+    /// The edge of a `WMSZ_*` code.
+    pub(crate) fn from_wmsz(code: u32) -> Option<Self> {
+        Some(match code {
+            1 => Self::Left,
+            2 => Self::Right,
+            3 => Self::Top,
+            4 => Self::TopLeft,
+            5 => Self::TopRight,
+            6 => Self::Bottom,
+            7 => Self::BottomLeft,
+            8 => Self::BottomRight,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn is_left(self) -> bool {
+        matches!(self, Self::Left | Self::TopLeft | Self::BottomLeft)
+    }
+
+    pub(crate) fn is_right(self) -> bool {
+        matches!(self, Self::Right | Self::TopRight | Self::BottomRight)
+    }
+
+    pub(crate) fn is_top(self) -> bool {
+        matches!(self, Self::Top | Self::TopLeft | Self::TopRight)
+    }
+
+    pub(crate) fn is_bottom(self) -> bool {
+        matches!(self, Self::Bottom | Self::BottomLeft | Self::BottomRight)
+    }
+
+    /// Where macOS takes hold of this edge of the window `c`. The square corner of a window lies
+    /// outside its rounded one (26 points in macOS 26), where macOS finds no window to resize, so
+    /// a corner is held a little further in (after WSM PR #290).
+    pub(crate) fn grab_point(self, c: CropRect) -> (i32, i32) {
+        let (x, y, w, h) = (c.x as i32, c.y as i32, c.w as i32, c.h as i32);
+        let corner = (self.is_left() || self.is_right()) && (self.is_top() || self.is_bottom());
+        let inset = if corner { 6.min(w / 4).min(h / 4) } else { 0 };
+        let along = |low: bool, high: bool, at: i32, len: i32| match (low, high) {
+            (true, _) => at + inset,
+            (_, true) => at + len - 1 - inset,
+            _ => at + len / 2,
+        };
+        (along(self.is_left(), self.is_right(), x, w), along(self.is_top(), self.is_bottom(), y, h))
+    }
+
+    /// Where the pointer is after the window, `start` before, became `dw` wider and `dh` higher.
+    pub(crate) fn drag_point(self, start: CropRect, dw: i32, dh: i32) -> (i32, i32) {
+        let (x, y) = self.grab_point(start);
+        let by = |low: bool, high: bool, d: i32| if low { -d } else if high { d } else { 0 };
+        (x + by(self.is_left(), self.is_right(), dw), y + by(self.is_top(), self.is_bottom(), dh))
+    }
+}
+
+/// Edge hit-test for a single app's window: as on the desktop, but below the top band the title
+/// bar's height is left to macOS (traffic lights, toolbar) and to moving the window.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn seamless_resize_hit(x: i32, y: i32, cw: i32, ch: i32) -> Option<ResizeEdge> {
+    desktop_resize_hit(x, y, cw, ch).filter(|e| e.is_top() || y > 52)
 }
 
 /// Thin top resize band for the full desktop viewer: the macOS menu bar (Apple logo, app menus,
@@ -5947,7 +5953,7 @@ mod tests {
             assert_eq!((rx + crop.0 as i32, ry + crop.1 as i32), (p.x + dx, p.y + dy));
         }
         assert_eq!(p.client_rect(PresentLayout::Stretch, client, crop), (200, 150, 400, 150));
-        assert_eq!(p.client_rect(PresentLayout::OneToOne { ox: 0 }, client, crop), (100, 100, 200, 100));
+        assert_eq!(p.client_rect(PresentLayout::OneToOne { ox: 0, oy: 0 }, client, crop), (100, 100, 200, 100));
     }
 
     #[test]
@@ -6184,20 +6190,56 @@ mod tests {
     }
 
     #[test]
+    fn app_windows_resize_from_every_edge() {
+        use super::{ResizeEdge as E, seamless_resize_hit};
+        let (cw, ch) = (1000, 700);
+        for (x, y, edge) in [
+            (500, 0, Some(E::Top)),
+            (3, 1, Some(E::TopLeft)),
+            (998, 3, Some(E::TopRight)),
+            // Traffic lights, title bar and toolbar belong to macOS.
+            (500, 4, None),
+            (3, 20, None),
+            (998, 52, None),
+            (3, 53, Some(E::Left)),
+            (998, 300, Some(E::Right)),
+            (500, 695, Some(E::Bottom)),
+            (2, 698, Some(E::BottomLeft)),
+            (998, 690, Some(E::BottomRight)),
+            (500, 300, None),
+        ] {
+            assert_eq!(seamless_resize_hit(x, y, cw, ch), edge, "{x},{y}");
+        }
+
+        let c = super::CropRect::new(100, 50, 800, 600);
+        assert_eq!(E::Top.grab_point(c), (500, 50));
+        assert_eq!(E::Left.grab_point(c), (100, 350));
+        assert_eq!(E::Bottom.grab_point(c), (500, 649));
+        assert_eq!(E::TopLeft.grab_point(c), (106, 56));
+        assert_eq!(E::BottomRight.grab_point(c), (893, 643));
+        // 40 wider and 30 higher: the held edge moves outwards, the others stay.
+        assert_eq!(E::Top.drag_point(c, 0, 30), (500, 20));
+        assert_eq!(E::TopLeft.drag_point(c, 40, 30), (66, 26));
+        assert_eq!(E::BottomRight.drag_point(c, 40, 30), (933, 673));
+        assert_eq!((1..=8).filter_map(E::from_wmsz).count(), 8);
+        assert_eq!((E::from_wmsz(0), E::from_wmsz(3)), (None, Some(E::Top)));
+    }
+
+    #[test]
     fn layout_mirrors_presenter() {
         // Seamless not maximized is always 1:1, even without a crop and with DComp
         assert_eq!(
-            present_layout(true, true, false, false, 900, 800),
-            PresentLayout::OneToOne { ox: 0 }
+            present_layout(true, true, false, (false, false), (900, 700), (800, 600)),
+            PresentLayout::OneToOne { ox: 0, oy: 0 }
         );
         assert_eq!(
-            present_layout(true, true, false, true, 900, 800),
-            PresentLayout::OneToOne { ox: 100 }
+            present_layout(true, true, false, (true, true), (900, 700), (800, 550)),
+            PresentLayout::OneToOne { ox: 100, oy: 150 }
         );
-        assert_eq!(present_layout(true, true, true, false, 900, 800), PresentLayout::Fit);
-        assert_eq!(present_layout(true, false, false, false, 900, 800), PresentLayout::Fit);
+        assert_eq!(present_layout(true, true, true, (false, false), (900, 700), (800, 600)), PresentLayout::Fit);
+        assert_eq!(present_layout(true, false, false, (false, false), (900, 700), (800, 600)), PresentLayout::Fit);
         assert_eq!(
-            present_layout(false, false, false, false, 900, 800),
+            present_layout(false, false, false, (false, false), (900, 700), (800, 600)),
             PresentLayout::Stretch
         );
     }
@@ -6229,9 +6271,9 @@ mod tests {
         // 1:1 layout passes the offset point through unclamped
         assert_eq!(
             map_client_to_source(
-                PresentLayout::OneToOne { ox: 100 },
+                PresentLayout::OneToOne { ox: 100, oy: 5 },
                 50,
-                20,
+                25,
                 900,
                 600,
                 800,

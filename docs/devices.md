@@ -104,6 +104,8 @@ For Xcode (run on device, "Devices and Simulators"), Finder sync and backups, Or
 - While macOS has the phone, the host cannot use it (no Apple Devices, iTunes or Finder on the host at the same time).
 
 > **Status:** not yet verified with a real iPhone on every host. The prerequisites below are what QEMU needs to open the phone.
+>
+> **Known problem on Windows:** with QEMU for Windows (UsbDk), macOS can list the phone as a USB device while Finder and Xcode do not see it: the phone never completes the switch to the mode they use. A user of WSM reported it ([WSM #326](https://github.com/mxhm11cr/WSM/issues/326)); unplugging or attaching the phone again did not help there, and there is no fix yet. `wsm devices list` reminds you of this while such a phone is attached.
 
 ### Prerequisites on Windows (QEMU for Windows: WHPX or `reims-vgpu`)
 
