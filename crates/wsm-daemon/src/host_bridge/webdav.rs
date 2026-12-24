@@ -378,8 +378,18 @@ impl Info {
     }
 }
 
+/// `t` as a date with a four-digit year. Damaged or odd file times (some file systems store years
+/// far beyond 9999, where the conversion panics) become 1970 instead of failing the whole folder.
+fn utc(t: SystemTime) -> chrono::DateTime<chrono::Utc> {
+    const YEAR_10000: u64 = 253_402_300_800;
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) if d.as_secs() < YEAR_10000 => t.into(),
+        _ => chrono::DateTime::UNIX_EPOCH,
+    }
+}
+
 fn http_date(t: SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(t)
+    utc(t)
         .format("%a, %d %b %Y %H:%M:%S GMT")
         .to_string()
 }
@@ -435,7 +445,7 @@ fn content_type(name: &str) -> &'static str {
 
 fn push_entry(out: &mut String, href: &str, info: &Info) {
     let modified = info.modified.unwrap_or(SystemTime::UNIX_EPOCH);
-    let created = chrono::DateTime::<chrono::Utc>::from(info.created.unwrap_or(modified))
+    let created = utc(info.created.unwrap_or(modified))
         .format("%Y-%m-%dT%H:%M:%SZ");
     out.push_str("<D:response><D:href>");
     out.push_str(&xml_escape(href));
@@ -1526,6 +1536,21 @@ mod unit_tests {
         assert_eq!(parse_range("bytes=100-", 100), Some(Err(())));
         assert_eq!(parse_range("bytes=9-1", 100), None);
         assert_eq!(parse_range("items=0-1", 100), None);
+    }
+
+    #[test]
+    fn odd_file_times_give_valid_dates() {
+        use std::time::Duration;
+        let at = |secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs));
+        let epoch = "Thu, 01 Jan 1970 00:00:00 GMT";
+        assert_eq!(http_date(at(1_700_000_000).unwrap()), "Tue, 14 Nov 2023 22:13:20 GMT");
+        assert_eq!(http_date(at(199_715_418_909).unwrap()), "Sat, 24 Sep 8298 01:15:09 GMT");
+        assert_eq!(http_date(at(253_402_300_800).unwrap()), epoch);
+        // Beyond what chrono can hold, where the host's clock type allows it at all.
+        if let Some(t) = at(1 << 53) {
+            assert_eq!(http_date(t), epoch);
+        }
+        assert_eq!(http_date(SystemTime::UNIX_EPOCH - Duration::from_secs(86400)), epoch);
     }
 
     #[test]

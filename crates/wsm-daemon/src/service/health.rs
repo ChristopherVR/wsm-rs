@@ -52,8 +52,10 @@ struct Pressure {
 impl Pressure {
     // Require both substantial excess resident memory and low host headroom on
     // two polls. Normal allocation of the guest's configured RAM is expected.
-    fn observe(&mut self, guest: u64, rss: u64, available: u64) -> bool {
-        if rss >= guest.saturating_add(4096.max(guest / 2)) && available < 2048 {
+    // `samples` are the VM's size and what the host has left, each measured in its own way.
+    fn observe(&mut self, guest: u64, samples: &[(u64, u64)]) -> bool {
+        let limit = guest.saturating_add(4096.max(guest / 2));
+        if samples.iter().any(|&(size, available)| size >= limit && available < 2048) {
             self.consecutive = self.consecutive.saturating_add(1);
         } else {
             self.consecutive = 0;
@@ -119,6 +121,12 @@ impl WsmDaemon {
         let mut launch = 0;
         let mut offset = 0;
         let mut pressure = Pressure::default();
+        // reims-vgpu's QEMU on Windows shares the guest's RAM with its GPU device, so Windows does
+        // not count that RAM as QEMU's own.
+        let shared_ram = wsm_hypervisor::qemu::reims_runtime_installed(
+            &self.config,
+            wsm_core::HypervisorKind::Whpx,
+        );
         let mut handled = false;
         // A recovery macOS has not shut down for yet, and how often it was asked.
         let mut pending: Option<(GpuAction, u32)> = None;
@@ -147,12 +155,20 @@ impl WsmDaemon {
                         .flatten()
                 };
                 if let Some((rss, available)) = sample {
-                    if pressure.observe(st.memory_mb, rss, available)
+                    let mut samples = vec![(rss, available)];
+                    // Windows pages a leak out, so the resident size alone can miss it until
+                    // QEMU runs out of memory and aborts in the middle of a disk write.
+                    if st.backend == VmBackendKind::QemuWhpx
+                        && let Some((private, left)) = wsm_hypervisor::memory::commit(pid)
+                    {
+                        samples.push((private + if shared_ram { st.memory_mb } else { 0 }, left));
+                    }
+                    if pressure.observe(st.memory_mb, &samples)
                         && self.vm.status().pid == Some(pid)
                     {
                         warn!(
                             pid,
-                            rss, available, "QEMU memory pressure (MiB), requesting guest shutdown"
+                            ?samples, "QEMU memory pressure (MiB), requesting guest shutdown"
                         );
                         self.health_shutdown(launch).await;
                         pressure = Pressure::default();
@@ -321,10 +337,17 @@ mod tests {
     #[test]
     fn memory_guard_needs_sustained_excess_and_pressure() {
         let mut guard = Pressure::default();
-        assert!(!guard.observe(8192, 8192, 512));
-        assert!(!guard.observe(8192, 13000, 512));
-        assert!(!guard.observe(8192, 13000, 4096));
-        assert!(!guard.observe(8192, 13000, 512));
-        assert!(guard.observe(8192, 13000, 512));
+        assert!(!guard.observe(8192, &[(8192, 512)]));
+        assert!(!guard.observe(8192, &[(13000, 512)]));
+        assert!(!guard.observe(8192, &[(13000, 4096)]));
+        assert!(!guard.observe(8192, &[(13000, 512)]));
+        assert!(guard.observe(8192, &[(13000, 512)]));
+        // A leak that Windows paged out: little is resident, but nothing is left to promise.
+        let paged_out = [(5000, 6000), (30000, 300)];
+        guard = Pressure::default();
+        assert!(!guard.observe(8192, &paged_out));
+        assert!(guard.observe(8192, &paged_out));
+        // Both limits must be passed by the same measure.
+        assert!(!guard.observe(8192, &[(5000, 300), (30000, 6000)]));
     }
 }

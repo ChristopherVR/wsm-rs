@@ -1,12 +1,14 @@
 //! Give the space of files deleted in macOS back to the Windows drive.
 //!
-//! macOS sends TRIM for deleted files and QEMU then marks their clusters in the `qcow2` image as
-//! free, so new data can reuse them. QEMU on Linux also punches a hole in the file. On Windows it
-//! does not, so the image keeps its largest size. NTFS can take back parts of a sparse file, so
-//! Orchard releases the free clusters itself once QEMU has closed the image.
+//! macOS sends TRIM for deleted files. QEMU then marks their clusters in the `qcow2` image as zeros
+//! and keeps them reserved for the same place on the disk (`discard-no-unref`; Orchard 0.1.25 let
+//! QEMU free them instead). QEMU on Linux also punches a hole in the file. Not every QEMU on
+//! Windows does, so the image can keep its largest size. NTFS can take back parts of a sparse
+//! file, so Orchard releases these clusters itself once QEMU has closed the image.
 //!
-//! Only clusters with a reference count of zero are released. The mapping tables are read as well,
-//! and an image where a table still points at such a cluster is left alone.
+//! Only clusters that read as zeros or have a reference count of zero are released. The mapping
+//! tables are read as well, and an image where a table still points at a free cluster is left
+//! alone.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -17,6 +19,8 @@ const MAGIC: u32 = 0x5146_49fb;
 /// Bits 9 to 55 of a table entry: the offset in the file.
 const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 const COMPRESSED: u64 = 1 << 62;
+/// The cluster reads as zeros, whatever the file holds at its offset.
+const ZERO: u64 = 1;
 /// `incompatible_features` this code understands: only the compression type.
 const KNOWN_FEATURES: u64 = 1 << 3;
 /// An 80 GiB disk needs a few MiB of tables. Anything far larger is not a disk of ours.
@@ -59,6 +63,14 @@ impl Clusters {
             _ => Err(refuse("the image uses clusters that it counts as free")),
         }
     }
+}
+
+/// The `qcow2` version of the image at `path`, or `None` if it cannot be read or is no such image.
+pub fn version(path: &Path) -> Option<u32> {
+    let mut head = [0; 8];
+    File::open(path).ok()?.read_exact(&mut head).ok()?;
+    let [magic, version] = [&head[..4], &head[4..]].map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+    (magic == MAGIC).then_some(version)
 }
 
 /// Parts of the image file that hold no data, in order and joined where they touch.
@@ -110,6 +122,7 @@ pub fn free_ranges(f: &mut File) -> io::Result<Vec<Range<u64>>> {
     }
     clusters.expect_used(l1_offset, l1_entries * 8)?;
     let sector_bits = 62 - (cluster_bits - 8);
+    let mut zeros = Vec::new();
     for l2 in table(&read_at(f, l1_offset, l1_entries * 8)?).map(|e| e & OFFSET_MASK).filter(|o| *o != 0) {
         clusters.expect_used(l2, size)?;
         for entry in table(&read_at(f, l2, size)?) {
@@ -119,7 +132,16 @@ pub fn free_ranges(f: &mut File) -> io::Result<Vec<Range<u64>>> {
                 clusters.expect_used(offset, sectors * 512 - offset % 512)?;
             } else if entry & OFFSET_MASK != 0 {
                 clusters.expect_used(entry & OFFSET_MASK, size)?;
+                if entry & ZERO != 0 {
+                    zeros.push(((entry & OFFSET_MASK) / size) as usize);
+                }
             }
+        }
+    }
+    // Checked above: reserved, but without data. There are no snapshots that could share them.
+    for i in zeros {
+        if let Some(used) = clusters.used.get_mut(i) {
+            *used = false;
         }
     }
 
@@ -254,6 +276,27 @@ mod tests {
     fn finds_the_free_clusters() {
         let c = C as u64;
         assert_eq!(ranges("free", &image()).unwrap(), [6 * c..8 * c, 9 * c..10 * c]);
+    }
+
+    #[test]
+    fn finds_clusters_reserved_for_zeros() {
+        let c = C as u64;
+        let mut b = image();
+        b[4 * C + 8..4 * C + 16].copy_from_slice(&(8 * c | 1 << 63 | ZERO).to_be_bytes());
+        assert_eq!(ranges("zeros", &b).unwrap(), [6 * c..10 * c]);
+        // Marked as zeros but not counted as used: damaged.
+        b[4 * C + 16..4 * C + 24].copy_from_slice(&(6 * c | ZERO).to_be_bytes());
+        assert!(ranges("zeros-free", &b).is_err());
+    }
+
+    #[test]
+    fn reads_the_version() {
+        let path = write("version", &image());
+        assert_eq!(version(&path), Some(3));
+        std::fs::write(&path, [0; 8]).unwrap();
+        assert_eq!(version(&path), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(version(&path), None);
     }
 
     #[test]

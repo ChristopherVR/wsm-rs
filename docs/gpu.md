@@ -46,7 +46,7 @@ To build reims-vgpu yourself instead:
 
    - `qemu/`: reims-vgpu's QEMU, checked for the `reims-graphics-pci` device.
    - `firmware/ReimsGraphics.rom`: the device's option ROM.
-   - `guest/`: reims-vgpu's macOS kexts (Graft, ReimsGraphics and RgfxGate) and their `set.toml`, each kext checked against its SHA-256.
+   - `guest/`: reims-vgpu's macOS kexts (Graft, ReimsGraphics and RgfxGate) and their `set.toml`, each kext checked against its SHA-256. The drivers for reims-vgpu's virtual Wi-Fi card are left out, because Orchard's Mac has no such card.
 
    It then sets `qemu_binary` and `reims_rom` in the `[vm]` section of `wsm.toml`, and rebuilds the OpenCore boot image with the three kexts, keeping the Mac's identity (model, serial number, MLB, UUID and ROM), so macOS sees the same Mac. The previous image is kept beside it as `OpenCore.pre-reims.img`. RgfxGate installs the Metal driver inside macOS at the next boot; nothing needs installing in macOS by hand.
 3. On Windows, if the macOS disk is inside WSL (`\\wsl.localhost\...`), copy it to a Windows folder and point `disk_image` at the copy: reims-vgpu runs on Windows, and reading the disk through WSL is slow.

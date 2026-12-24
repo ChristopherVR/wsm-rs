@@ -136,6 +136,15 @@ fn prepare_unix_socket(path: &std::path::Path) -> Result<()> {
         wsm_core::create_private_dir(dir)
             .with_context(|| format!("cannot create the QEMU control socket folder {}", dir.display()))?;
     }
+    let for_qemu = wsm_core::qemu_path(path);
+    if cfg!(windows) && !for_qemu.as_os_str().is_ascii() {
+        bail!(
+            "QEMU cannot open its control socket in {}: the folder has letters outside English, and its drive \
+             has no short (8.3) names for them. Set a path with only English letters with \
+             `qmp_addr = \"unix:<path>\"` in the [daemon] section of wsm.toml.",
+            path.display()
+        );
+    }
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -475,7 +484,8 @@ impl VmLifecycleManager {
             };
             let log_dir = self.config.data_dir().join("logs");
             let log_path = log_dir.join("qemu.log");
-            let mut cmd = Command::new(&binary);
+            // QEMU looks for its firmware and keymaps beside the path it was started by.
+            let mut cmd = Command::new(wsm_core::qemu_path(&binary));
             cmd.args(&spec.args)
                 .env("REIMS_VGPU_WINDOW", if gui { "1" } else { "0" })
                 .env("REIMS_VGPU_LOG", "info")

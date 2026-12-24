@@ -49,10 +49,12 @@ wsm df -h /
 
 ## Space you free in macOS
 
-When you delete files in macOS, macOS sends TRIM to the disk and Orchard frees the space inside the `qcow2` file, so new data can reuse it. The host gets the space back too:
+When you delete files in macOS, macOS sends TRIM to the disk and Orchard releases the space inside the `qcow2` file. The image keeps the place reserved for later data at the same spot of the macOS disk, so a crash can never mix up old and new data. The host gets the space back:
 
 - **On Linux**, right away.
 - **On Windows**, when macOS stops (`wsm stop`, or a shutdown inside macOS). The image is then a sparse file: Explorer still shows the old length under **Size**, and what the file really takes under **Size on disk**. Images with internal snapshots or encryption are left alone.
+
+This needs QEMU 8.1 or later: reims-vgpu's QEMU and the one in Orchard's own WSL distribution have it. With an older QEMU, or in another WSL distribution, use `wsm compact` instead.
 
 macOS does not do this for files it deleted before the disk supported TRIM (Orchard 0.1.24 and older, or `disk_bus = "sata"`). To free that space once, run this while macOS runs:
 

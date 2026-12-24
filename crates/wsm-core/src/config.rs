@@ -551,7 +551,7 @@ impl QmpEndpoint {
             // QEMU option values end at a comma; a literal comma is written twice.
             Self::Unix(p) => format!(
                 "unix:{},server=on,wait=off",
-                p.display().to_string().replace(',', ",,")
+                qemu_path(p).display().to_string().replace(',', ",,")
             ),
             Self::WslUnix(p) => format!("unix:{},server=on,wait=off", p.replace(',', ",,")),
             Self::Tcp(a) => format!("tcp:{a},server=on,wait=off"),
@@ -592,6 +592,39 @@ pub fn runtime_socket_dir(data_dir: &Path) -> PathBuf {
 /// Socket path for `name` under [`runtime_socket_dir`].
 pub fn qmp_socket_path(data_dir: &Path, name: &str) -> PathBuf {
     runtime_socket_dir(data_dir).join(name)
+}
+
+/// `path` as QEMU's programs on Windows can open it. They read their arguments in Windows' own code
+/// page: under a user folder such as `C:\Users\José` QEMU cannot bind its control socket, and
+/// letters the page lacks arrive as `?`. The short (8.3) name of such a folder is plain ASCII. A
+/// file that does not exist yet keeps its own name behind its folder's short one. The path comes
+/// back unchanged when it is ASCII, or when the drive has no short names.
+#[cfg(windows)]
+pub fn qemu_path(path: &Path) -> PathBuf {
+    if path.as_os_str().is_ascii() {
+        return path.to_path_buf();
+    }
+    let short = short_path(path).or_else(|| Some(short_path(path.parent()?)?.join(path.file_name()?)));
+    short.unwrap_or_else(|| path.to_path_buf())
+}
+
+#[cfg(not(windows))]
+pub fn qemu_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// The short name of an existing file or folder.
+#[cfg(windows)]
+fn short_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buf = vec![0u16; wide.len() + 260];
+    // SAFETY: `wide` ends with a NUL and outlives the call, and the call gets `buf`'s own length.
+    let len = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+    // Zero is an error, and more than the buffer means that it was too small.
+    (1..=buf.len()).contains(&len).then(|| std::ffi::OsString::from_wide(&buf[..len]).into())
 }
 
 /// Create `dir` so only the current user can open it (mode 0700 on Unix; the per-user
@@ -999,6 +1032,30 @@ pub fn default_data_dir() -> PathBuf {
 #[cfg(test)]
 mod interop_default_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn qemu_gets_plain_paths_for_folders_with_other_letters() {
+        let plain = Path::new(r"C:\Users\Jose\x.sock");
+        assert_eq!(qemu_path(plain), plain);
+        for name in ["José", "Юзер"] {
+            let dir = std::env::temp_dir().join(format!("wsm-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("disk.qcow2");
+            std::fs::write(&file, b"x").unwrap();
+            let short = qemu_path(&file);
+            // A drive can have short names turned off. Then the path stays as it is.
+            if short != file {
+                assert!(short.as_os_str().is_ascii(), "{}", short.display());
+                assert_eq!(std::fs::read(&short).unwrap(), b"x");
+                let new = qemu_path(&dir.join("qmp.sock"));
+                assert!(new.as_os_str().is_ascii() && new.ends_with("qmp.sock"), "{}", new.display());
+                let arg = QmpEndpoint::Unix(dir.join("qmp.sock")).qemu_arg();
+                assert!(arg.is_ascii(), "{arg}");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 
     #[test]
     fn sections_left_out_take_defaults() {

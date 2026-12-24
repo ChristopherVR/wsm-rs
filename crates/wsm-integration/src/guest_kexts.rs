@@ -7,6 +7,10 @@
 //! executable against its hash, and puts the bundles into `EFI/OC/Kexts` with an entry each.
 //! One of them (RgfxGate) installs the Metal driver bundle inside macOS, so nothing else is
 //! needed in the guest.
+//!
+//! Since 2026-12-23 the set also holds drivers for reims-vgpu's virtual Wi-Fi card, which
+//! Orchard's VM does not have. They are left out, as reims-vgpu's own tool leaves them out of a VM
+//! without that card.
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +53,12 @@ struct KextEntry {
 
 fn default_arch() -> String {
     "x86_64".into()
+}
+
+/// Whether the kext in `bundle` drives a device Orchard's VM has: all but reims-vgpu's Wi-Fi
+/// drivers (`ReimsWlan.kext`, `ReimsWlan15.kext`, `ReimsWlanAwdl.kext`, ...).
+fn is_for_orchard(bundle: &str) -> bool {
+    !bundle.to_ascii_lowercase().starts_with("reimswlan")
 }
 
 /// One kext of the set, with every file of its bundle.
@@ -94,7 +104,7 @@ impl GuestKext {
     }
 }
 
-/// Read the set in `dir` ([`SET_FILE`] and the bundles beside it). Every executable must match
+/// Read the kexts for Orchard's VM from the set in `dir` ([`SET_FILE`] and the bundles beside it). Every executable must match
 /// its SHA-256, and every path must stay inside `dir`.
 pub fn read_set(dir: &Path) -> Result<Vec<GuestKext>> {
     let set_path = dir.join(SET_FILE);
@@ -109,10 +119,11 @@ pub fn read_set(dir: &Path) -> Result<Vec<GuestKext>> {
             set.format
         );
     }
-    if set.kext.is_empty() {
+    let kexts: Vec<_> = set.kext.iter().filter(|k| is_for_orchard(&k.bundle_path)).collect();
+    if kexts.is_empty() {
         bail!("{} lists no kexts", set_path.display());
     }
-    set.kext.iter().map(|k| read_kext(dir, k)).collect()
+    kexts.into_iter().map(|k| read_kext(dir, k)).collect()
 }
 
 fn read_kext(dir: &Path, k: &KextEntry) -> Result<GuestKext> {
@@ -258,6 +269,25 @@ pub(crate) mod tests {
         let copy = dir.with_extension("copy");
         copy_set(&dir, &copy).unwrap();
         assert_eq!(read_set(&copy).unwrap(), set);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+
+    #[test]
+    fn leaves_out_the_wifi_drivers() {
+        let dir = fake_set("wifi");
+        let set = std::fs::read_to_string(dir.join(SET_FILE)).unwrap();
+        let entry = set.split_once("[[kext]]").unwrap().1;
+        let mut with_wifi = set.clone();
+        for name in ["ReimsWlanAwdl.kext", "ReimsWlan.kext", "ReimsWlan15.kext"] {
+            with_wifi += &format!("[[kext]]{}", entry.replace("Graft.kext", name));
+        }
+        std::fs::write(dir.join(SET_FILE), with_wifi).unwrap();
+        // Their bundles are not even there: Orchard does not read them.
+        let copy = dir.with_extension("copy");
+        for kexts in [read_set(&dir).unwrap(), copy_set(&dir, &copy).unwrap(), read_set(&copy).unwrap()] {
+            assert_eq!(kexts.iter().map(|k| k.bundle.as_str()).collect::<Vec<_>>(), ["Graft.kext"]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&copy);
     }

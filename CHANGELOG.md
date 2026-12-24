@@ -3,6 +3,15 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Fixed
+- **Disk safety:** if QEMU crashed or was killed just after macOS deleted files, a deleted file's old place on the disk could show another file's data, which can damage the macOS disk. This affected 0.1.25. We found it in a test of the image format and have no report of it happening. Orchard now keeps deleted space reserved in the disk image (`discard-no-unref`, as reims-vgpu does) and still gives it back to your drive. With a QEMU older than 8.1, or in a WSL distribution other than Orchard's own, macOS no longer frees space inside the image while it runs; `wsm compact` still shrinks it.
+- Windows: macOS starts when your Windows user name has letters outside English, such as José or Юзер. QEMU could not open its control socket or its files in such a folder (found through WSM #304 and #312). `wsm setup`, `wsm install-os` and `wsm compact` work there too.
+- Windows: Orchard notices when QEMU leaks memory that Windows has already paged out, and shuts macOS down properly before QEMU runs out of memory and aborts. After a lost GPU, such an abort damaged the macOS disk of a WSM user (WSM #225).
+- `wsm gpu install` leaves out the drivers for reims-vgpu's new virtual Wi-Fi card, which Orchard's Mac does not have. reims-vgpu builds from 2026-12-23 on include them.
+- A file with an impossible date no longer breaks the listing of its shared folder in macOS.
+
 ## [0.1.25] - 2026-12-22
 
 ### Added

@@ -2435,10 +2435,10 @@ async fn cmd_install_os(
     // 2. Convert BaseSystem.dmg -> bootable raw HFS+ BaseSystem.img
     if !raw_img.is_file() {
         println!("{}", tr!("[2/4] Converting BaseSystem.dmg to bootable HFS+ image..."));
-        let status = std::process::Command::new(&qemu_img)
+        let status = std::process::Command::new(wsm_core::qemu_path(&qemu_img))
             .args(["convert", "-f", "dmg", "-O", "raw"])
-            .arg(&dmg_path)
-            .arg(&raw_img)
+            .arg(wsm_core::qemu_path(&dmg_path))
+            .arg(wsm_core::qemu_path(&raw_img))
             .status()?;
         if !status.success() {
             anyhow::bail!("{}", tr!("qemu-img convert failed"));
@@ -2481,9 +2481,9 @@ async fn cmd_install_os(
     let disk_path = &config.vm.disk_image;
     if !disk_path.is_file() {
         println!("{}", tr!("[3/4] Creating {} GiB sparse macOS disk at {}...", disk_gb, disk_path.display()));
-        let status = std::process::Command::new(&qemu_img)
+        let status = std::process::Command::new(wsm_core::qemu_path(&qemu_img))
             .args(["create", "-f", "qcow2"])
-            .arg(disk_path)
+            .arg(wsm_core::qemu_path(disk_path))
             .arg(format!("{disk_gb}G"))
             .status()?;
         if !status.success() {
@@ -2557,9 +2557,9 @@ const INSTALLED_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The virtual size of a disk image in GiB, from `qemu-img info`.
 fn qemu_img_virtual_gb(qemu_img: &Path, image: &Path) -> Option<u32> {
-    let out = std::process::Command::new(qemu_img)
+    let out = std::process::Command::new(wsm_core::qemu_path(qemu_img))
         .args(["info", "--output=json", "-U"])
-        .arg(image)
+        .arg(wsm_core::qemu_path(image))
         .output()
         .ok()?;
     if !out.status.success() {

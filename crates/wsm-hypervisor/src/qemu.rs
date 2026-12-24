@@ -158,7 +158,7 @@ pub fn build_macos_qemu_command_with_graphics(
         if is_wsl_kvm {
             windows_path_to_wsl(p)
         } else {
-            p.display().to_string()
+            wsm_core::qemu_path(p).display().to_string()
         }
     };
 
@@ -360,10 +360,17 @@ pub fn build_macos_qemu_command_with_graphics(
     // install would start over. From the first-boot setup on, flushes reach the drive.
     let installing = wsm_core::setup_state::install_media_wanted(&config.data_dir()) == Some(true);
     let cache = if installing { "unsafe" } else { "writeback" };
+    let keeps_trimmed = use_reims_vgpu
+        || match hypervisor {
+            // Orchard's own distribution has a current QEMU. Any other is not asked.
+            HypervisorKind::WslKvm => wsm_core::wsl::distro().as_deref() == Some(wsm_core::wsl::DISTRO),
+            _ => host_os == HostOs::Linux && stock_qemu_keeps_trimmed(&binary),
+        };
+    let trim = trim_options(keeps_trimmed, crate::qcow2::version(&config.vm.disk_image));
     args.extend([
         "-drive".into(),
         format!(
-            "id=MacHDD,if=none,format=qcow2,cache={cache},aio=threads,discard=unmap,detect-zeroes=unmap,l2-cache-size=32M,file={}",
+            "id=MacHDD,if=none,format=qcow2,cache={cache},aio=threads,{trim},l2-cache-size=32M,file={}",
             fmt_path(&config.vm.disk_image)
         ),
     ]);
@@ -601,6 +608,61 @@ fn work_disk_args(config: &WsmConfig, fmt_path: &dyn Fn(&std::path::Path) -> Str
     ]
 }
 
+/// How the macOS disk takes TRIM and zeros, for a QEMU that `keeps_trimmed` clusters (QEMU 8.1 and
+/// later) and an image of qcow2 version `image` (`None`: not known, so a new one).
+///
+/// With `discard=unmap` alone, a trimmed cluster is free at once and the next write can take it,
+/// while the table in the file still says that it belongs to the trimmed place. If QEMU is killed
+/// or crashes then, that place reads the other write's data, and `qemu-img check` finds nothing
+/// wrong. `discard-no-unref` keeps the cluster reserved, so this cannot happen (reims-vgpu's
+/// reims-ctl does the same). Where QEMU or the image cannot do that, TRIM stays off.
+fn trim_options(keeps_trimmed: bool, image: Option<u32>) -> &'static str {
+    if keeps_trimmed && image.is_none_or(|v| v >= 3) {
+        "discard=unmap,discard-no-unref=on,detect-zeroes=unmap"
+    } else {
+        "detect-zeroes=on"
+    }
+}
+
+/// Whether the installed QEMU knows `discard-no-unref`. Asked once per process.
+fn stock_qemu_keeps_trimmed(binary: &std::path::Path) -> bool {
+    static KEEPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEPS.get_or_init(|| {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        let child = Command::new(binary)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else {
+            return false;
+        };
+        // A QEMU that hangs must not hold up macOS.
+        for _ in 0..100 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let _ = child.kill();
+        let mut text = String::new();
+        let _ = child.stdout.take().map(|mut out| out.read_to_string(&mut text));
+        let _ = child.wait();
+        version_keeps_trimmed(&text)
+    })
+}
+
+/// `discard-no-unref` came with QEMU 8.1.
+fn version_keeps_trimmed(text: &str) -> bool {
+    let Some(version) = text.split_once("version ").map(|(_, v)| v) else {
+        return false;
+    };
+    let mut parts = version.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (8, 1)
+}
+
 /// Name of the emulated SATA disk. macOS trims SATA disks only when the name starts with
 /// `APPLE SSD`.
 const SATA_DISK_MODEL: &str = "APPLE SSD SM1024G";
@@ -737,6 +799,22 @@ mod tests {
     }
 
     #[test]
+    fn trim_is_on_only_where_a_crash_cannot_mix_up_data() {
+        let safe = "discard=unmap,discard-no-unref=on,detect-zeroes=unmap";
+        assert_eq!(trim_options(true, Some(3)), safe);
+        assert_eq!(trim_options(true, None), safe);
+        for (keeps, image) in [(false, Some(3)), (false, None), (true, Some(2))] {
+            assert_eq!(trim_options(keeps, image), "detect-zeroes=on");
+        }
+        assert!(version_keeps_trimmed("QEMU emulator version 8.1.0"));
+        assert!(version_keeps_trimmed("QEMU emulator version 11.1.90 (v11.1.0-1)"));
+        assert!(version_keeps_trimmed("QEMU emulator version 10.0.2 (Debian 1:10.0.2)"));
+        for old in ["QEMU emulator version 8.0.5", "QEMU emulator version 6.2.0 (Debian 1:6.2)", "", "version "] {
+            assert!(!version_keeps_trimmed(old), "{old}");
+        }
+    }
+
+    #[test]
     fn retina_doubles_the_display_up_to_4k() {
         assert_eq!(guest_resolution("1920x1080", false), "1920x1080");
         assert_eq!(guest_resolution("1920x1080", true), "3840x2160");
@@ -765,7 +843,7 @@ mod tests {
         assert!(cmd.contains("virtio-sound-pci,id=audio,audiodev=audio0,addr=0x7,streams=1"));
         assert!(cmd.contains("memory-backend-ram,id=ram"));
         assert!(cmd.contains("max-ram-below-4g=1G"));
-        assert!(cmd.contains("discard=unmap,detect-zeroes=unmap,l2-cache-size=32M"));
+        assert!(cmd.contains("discard=unmap,discard-no-unref=on,detect-zeroes=unmap,l2-cache-size=32M"));
         assert!(cmd.contains("qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=8,p3=8"));
         assert!(!cmd.contains("virtio-balloon-pci"));
     }

@@ -69,6 +69,31 @@ pub fn resident(pid: u32) -> Option<u64> {
     }
 }
 
+/// Memory that process `pid` has reserved for itself alone, and what Windows can still promise to
+/// all programs (RAM and page file), in MiB. When the second runs out, QEMU's next allocation
+/// fails and it aborts, whatever its resident size: Windows may have paged most of a leak out.
+#[cfg(windows)]
+pub fn commit(pid: u32) -> Option<(u64, u64)> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut p = PERFORMANCE_INFORMATION::default();
+    // SAFETY: the handle is opened and closed here, and `p` is a valid buffer of the given size.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let counters = counters(process);
+        let _ = CloseHandle(process);
+        K32GetPerformanceInfo(&mut p, std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32).ok().ok()?;
+        let left = p.CommitLimit.saturating_sub(p.CommitTotal) as u64 * p.PageSize as u64;
+        Some(((counters?.PagefileUsage >> 20) as u64, left >> 20))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn commit(_pid: u32) -> Option<(u64, u64)> {
+    None
+}
+
 #[cfg(not(windows))]
 pub fn resident(_pid: u32) -> Option<u64> {
     None
@@ -76,13 +101,21 @@ pub fn resident(_pid: u32) -> Option<u64> {
 
 #[cfg(windows)]
 unsafe fn resident_mb(process: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+    // SAFETY: the caller passes an open handle.
+    unsafe { counters(process) }.map(|m| (m.WorkingSetSize >> 20) as u64)
+}
+
+#[cfg(windows)]
+unsafe fn counters(
+    process: windows::Win32::Foundation::HANDLE,
+) -> Option<windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS> {
     use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     let mut m = PROCESS_MEMORY_COUNTERS::default();
     let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     // SAFETY: `m` is a valid buffer of `size` bytes, and the caller passes an open handle.
     unsafe { K32GetProcessMemoryInfo(process, &mut m, size) }
         .as_bool()
-        .then_some((m.WorkingSetSize >> 20) as u64)
+        .then_some(m)
 }
 
 /// Linux lets only privileged processes page out another process's memory.
@@ -132,9 +165,12 @@ mod tests {
         assert_eq!(line.trim(), "ready");
 
         assert!(resident(child.id()).unwrap() >= 128);
+        let (private, left) = commit(child.id()).unwrap();
+        assert!(private >= 128 && left > 0, "{private} MiB, {left} MiB left");
         let (before, after) = release(child.id()).unwrap().unwrap();
         assert!(before >= 128, "the child holds its buffer: {before} MiB");
         assert!(after < before / 2, "{before} MiB -> {after} MiB");
+        assert!(commit(child.id()).unwrap().0 >= 128, "still reserved, though no longer resident");
 
         child.stdin.take().unwrap().write_all(b"\n").unwrap();
         line.clear();

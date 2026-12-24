@@ -1331,9 +1331,9 @@ async fn workdisk(
         }
         if !paths.work_disk.is_file() {
             let qimg = crate::parity::find_qemu_img(config)?;
-            let st = std::process::Command::new(&qimg)
+            let st = std::process::Command::new(wsm_core::qemu_path(&qimg))
                 .args(["create", "-q", "-f", "qcow2", "-o", "cluster_size=2M"])
-                .arg(&paths.work_disk)
+                .arg(wsm_core::qemu_path(&paths.work_disk))
                 .arg(format!("{WORK_DISK_GIB}G"))
                 .status()
                 .with_context(|| tr!("running {}", qimg.display()))?;

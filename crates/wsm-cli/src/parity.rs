@@ -472,7 +472,7 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
     println!(
         "{}", tr!("Compacting {} ({} GiB) with zstd compression via {}...", disk.display(), format_args!("{:.2}", before as f64 / (1024.0 * 1024.0 * 1024.0)), qimg.display()));
 
-    let status = std::process::Command::new(&qimg)
+    let status = std::process::Command::new(wsm_core::qemu_path(&qimg))
         .args([
             "convert",
             "-c",
@@ -484,8 +484,8 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
             "-o",
             "compression_type=zstd",
         ])
-        .arg(disk)
-        .arg(&tmp)
+        .arg(wsm_core::qemu_path(disk))
+        .arg(wsm_core::qemu_path(&tmp))
         .status()
         .context(tr!("failed to run qemu-img convert"))?;
 
@@ -494,9 +494,9 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
         bail!("{}", tr!("qemu-img convert failed with {}", status));
     }
 
-    let check = std::process::Command::new(&qimg)
+    let check = std::process::Command::new(wsm_core::qemu_path(&qimg))
         .args(["check", "-q"])
-        .arg(&tmp)
+        .arg(wsm_core::qemu_path(&tmp))
         .status()
         .context(tr!("failed to run qemu-img check"))?;
     if !check.success() {
