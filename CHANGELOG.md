@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.26] - 2026-12-25
 
 ### Added
 - `wsm resources --resolution native` gives macOS the size of your PC's main screen, read each time macOS starts (after WSM PR #330).
