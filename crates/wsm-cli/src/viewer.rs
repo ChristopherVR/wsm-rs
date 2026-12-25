@@ -5535,6 +5535,7 @@ impl ResizeEdge {
     /// Where macOS takes hold of this edge of the window `c`. The square corner of a window lies
     /// outside its rounded one (26 points in macOS 26), where macOS finds no window to resize, so
     /// a corner is held a little further in (after WSM PR #290).
+    #[cfg(any(windows, test))]
     pub(crate) fn grab_point(self, c: CropRect) -> (i32, i32) {
         let (x, y, w, h) = (c.x as i32, c.y as i32, c.w as i32, c.h as i32);
         let corner = (self.is_left() || self.is_right()) && (self.is_top() || self.is_bottom());
@@ -5548,6 +5549,7 @@ impl ResizeEdge {
     }
 
     /// Where the pointer is after the window, `start` before, became `dw` wider and `dh` higher.
+    #[cfg(any(windows, test))]
     pub(crate) fn drag_point(self, start: CropRect, dw: i32, dh: i32) -> (i32, i32) {
         let (x, y) = self.grab_point(start);
         let by = |low: bool, high: bool, d: i32| if low { -d } else if high { d } else { 0 };
