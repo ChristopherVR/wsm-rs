@@ -27,6 +27,7 @@ mod parity;
 mod paste;
 mod provision;
 mod setup_text;
+mod redact;
 mod rfb;
 mod selfinstall;
 mod shell;

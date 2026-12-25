@@ -95,14 +95,37 @@ fn find_qemu(qemu: Option<PathBuf>) -> Result<PathBuf> {
     );
 }
 
-/// Whether the QEMU at `exe` has reims-vgpu's device.
+/// Whether the QEMU at `exe` has reims-vgpu's device. An error where QEMU does not start, as on a
+/// Linux that lacks a library of a ready-built release.
 fn has_device(exe: &Path) -> Result<bool> {
     let out = Command::new(exe)
         .args(["-device", "help"])
         .output()
         .with_context(|| tr!("could not run {}", exe.display()))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(text.contains(&format!("\"{DEVICE}\"")))
+    let found = String::from_utf8_lossy(&out.stdout).contains(&format!("\"{DEVICE}\""));
+    if !found && !out.status.success() {
+        bail!("{}", start_failure(exe, &String::from_utf8_lossy(&out.stderr), &out.status.to_string()));
+    }
+    Ok(found)
+}
+
+/// Why the QEMU at `exe` did not start, from its last words `said`, and what helps. Windows says
+/// nothing of a missing DLL, so its exit `status` stands in.
+fn start_failure(exe: &Path, said: &str, status: &str) -> String {
+    let said = said.trim();
+    let why = tr!("{} does not start: {}", exe.display(), if said.is_empty() { status } else { said });
+    // The words of glibc's dynamic loader, which it does not translate this early.
+    let missing = said
+        .split_once("error while loading shared libraries: ")
+        .and_then(|(_, rest)| rest.split_once(": cannot open shared object file"))
+        .map(|(library, _)| library);
+    if let Some(library) = missing {
+        format!("{why}\n{}", tr!("Install the package that contains {}, then try again.", library))
+    } else if said.contains(": undefined symbol: ") || (said.contains(": version `") && said.contains("' not found")) {
+        format!("{why}\n{}", tr!("This Linux has older libraries than this reims-vgpu needs. Update it, or build reims-vgpu on this PC (https://reims-vgpu.com/docs/) and run `wsm gpu install`."))
+    } else {
+        why
+    }
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
@@ -332,6 +355,31 @@ mod tests {
         assert!(!kernel_too_old("7.2.0"));
         assert!(!kernel_too_old("8.0-rc1"));
         assert!(!kernel_too_old("unknown"));
+    }
+
+    #[test]
+    fn says_why_qemu_does_not_start() {
+        let exe = Path::new("qemu");
+        let gone = "qemu: error while loading shared libraries: libfdt.so.1: cannot open shared object file: No such file or directory\n";
+        let text = start_failure(exe, gone, "exit status: 127");
+        assert!(text.contains(gone.trim()), "{text}");
+        assert!(text.contains("the package that contains libfdt.so.1,"), "{text}");
+        for old in [
+            "qemu: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.41' not found (required by qemu)",
+            "qemu: symbol lookup error: qemu: undefined symbol: g_variant_builder_init_static",
+        ] {
+            let text = start_failure(exe, old, "exit status: 1");
+            assert!(text.contains(old) && text.contains("older libraries"), "{text}");
+        }
+        assert_eq!(start_failure(exe, " ", "exit code: 0xc0000135"), "qemu does not start: exit code: 0xc0000135");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_qemu_that_does_not_start_is_not_taken_for_another_one() {
+        // `false` fails without a word, `echo` starts and has no such device.
+        assert!(has_device(Path::new("false")).unwrap_err().to_string().contains("does not start"));
+        assert!(!has_device(Path::new("echo")).unwrap());
     }
 
     #[test]

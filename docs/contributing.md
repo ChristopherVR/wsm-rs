@@ -10,7 +10,7 @@ Orchard is open source and developed on GitHub at [ChristopherVR/wsm-rs](https:/
 ## Report a problem
 
 1. Run `wsm doctor` and check whether it reports a missing requirement (hypervisor, QEMU, OVMF, Vulkan, the Apple SMC key). See [Troubleshooting](troubleshooting.md).
-2. Run `wsm diagnostics`. It writes a report to your Desktop (or Orchard's `logs` folder) with your host capabilities, `wsm.toml` and the tail of the QEMU and serial logs. Your user name and home folder path are replaced by `<redacted>`; read the rest before sharing it.
+2. Run `wsm diagnostics`. It writes a report to your Desktop (or Orchard's `logs` folder) with your host capabilities, `wsm.toml` and the tail of the QEMU and serial logs. Your user name, home folder path, Apple Account and network addresses are replaced; read the rest before sharing it.
 3. Open an issue at <https://github.com/ChristopherVR/wsm-rs/issues>. Include your Orchard version (`wsm --version`), host OS, macOS version, the commands you ran, what you expected and what happened, and the diagnostics report.
 
 Never paste your Apple SMC key into an issue, a log or a pull request.

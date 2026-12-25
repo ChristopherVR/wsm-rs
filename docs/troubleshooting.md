@@ -45,7 +45,7 @@ Shows whether the VM is running, paused or stopped, the hypervisor backend in us
 wsm diagnostics
 ```
 
-Writes a report named `Orchard-diagnostics-<timestamp>.txt` to your Desktop (or to the logs folder if there is no Desktop folder) and prints its path. It contains host details (OS, CPUs, memory, hypervisor, `reims-vgpu`, Vulkan, QEMU, display and audio), your `wsm.toml`, the end of the QEMU logs, and whether `orchard-agent` answers. Your user name and home folder path are replaced before the file is written. Read it before you share it: `wsm.toml` can contain paths and settings you consider private.
+Writes a report named `Orchard-diagnostics-<timestamp>.txt` to your Desktop (or to the logs folder if there is no Desktop folder) and prints its path. It contains host details (OS, CPUs, memory, hypervisor, `reims-vgpu`, Vulkan, QEMU, display and audio), your `wsm.toml`, the end of the QEMU logs, and whether `orchard-agent` answers. Your user name, home folder path, Apple Account (from `wsm.toml` or `WSM_APPLE_ID`), and hardware and IP addresses are replaced before the file is written. The same address gets the same number, such as `<ip 1>`, throughout the report. A public IP address on a line about a version or a driver is kept, because it looks the same as a version number. Read it before you share it: `wsm.toml` can contain paths and settings you consider private.
 
 ## Where things are
 

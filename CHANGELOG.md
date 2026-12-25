@@ -21,6 +21,8 @@ into its GitHub release notes.
 - Windows: macOS starts when your Windows user name has letters outside English, such as José or Юзер. QEMU could not open its control socket or its files in such a folder (found through WSM #304 and #312). `wsm setup`, `wsm install-os` and `wsm compact` work there too.
 - Windows: Orchard notices when QEMU leaks memory that Windows has already paged out, and shuts macOS down properly before QEMU runs out of memory and aborts. After a lost GPU, such an abort damaged the macOS disk of a WSM user (WSM #225).
 - `wsm gpu install` leaves out the drivers for reims-vgpu's new virtual Wi-Fi card, which Orchard's Mac does not have. reims-vgpu builds from 2026-12-23 on include them.
+- `wsm diagnostics` also hides your Apple Account and network addresses (hardware, IPv4 and IPv6), and your home folder in every way it can be written. Before, `wsm.toml` could put your Apple Account email into a report meant for a public issue. Reports you shared earlier may contain it.
+- Linux: `wsm gpu install` says why reims-vgpu's QEMU does not start, such as a missing library or a Linux that is too old, and what to do. Before, it said that the QEMU was not reims-vgpu's. Tested with the loader's messages, not on each distribution.
 - A file with an impossible date no longer breaks the listing of its shared folder in macOS.
 
 ## [0.1.25] - 2026-12-22

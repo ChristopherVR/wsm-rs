@@ -153,7 +153,7 @@ No. Orchard is open source, dual-licensed under the MIT license or the Apache Li
 
 ### Does Orchard collect data about me?
 
-The project's code contains no analytics. `wsm diagnostics` writes a report to your Desktop (or Orchard's `logs` folder) on your own machine. It contains host capability details, your `wsm.toml`, and the tail of the QEMU and serial logs, with your user name and home folder path replaced by `<redacted>`. Nothing is uploaded; you decide whether to attach it to an issue. Read it first, since other details in your logs or configuration are not redacted.
+The project's code contains no analytics. `wsm diagnostics` writes a report to your Desktop (or Orchard's `logs` folder) on your own machine. It contains host capability details, your `wsm.toml`, and the tail of the QEMU and serial logs, with your user name, home folder path, Apple Account and network addresses replaced. Nothing is uploaded; you decide whether to attach it to an issue. Read it first, since other details in your logs or configuration are not redacted.
 
 The SMC key is kept in a local file or environment variable. `wsm` never prints it (`wsm vm-cmd` shows a placeholder in its place).
 

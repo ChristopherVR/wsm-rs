@@ -21,17 +21,6 @@ use crate::agent_client::AgentClient;
 /// Encode a macOS user password into the binary format expected by `/etc/kcpassword`.
 pub use wsm_integration::provision::payload::encode_kcpassword;
 
-/// Redact sensitive host username and profile directory paths from diagnostic text.
-pub fn redact_diagnostic_text(text: &str, username: &str, userprofile: &str) -> String {
-    let mut out = text.to_string();
-    for needle in [userprofile, username] {
-        if needle.len() >= 2 {
-            out = out.replace(needle, "<redacted>");
-        }
-    }
-    out
-}
-
 /// Validate requested guest vCPU and memory bounds against host hardware.
 pub fn validate_resource_limits(
     cpus: u32,
@@ -648,7 +637,8 @@ pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
     let profile = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_default();
-    let clean = redact_diagnostic_text(&report, &username, &profile);
+    let apple_accounts = config.apple_id.account.clone().into_iter().chain(std::env::var("WSM_APPLE_ID").ok()).collect();
+    let clean = crate::redact::Private { username, profile, apple_accounts }.redact(&report);
 
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1641,7 +1631,7 @@ mod tests {
 
     use super::{
         encode_kcpassword, installer_app_name, is_xcode_target, newest_full_installer, stage_installer_script,
-        redact_diagnostic_text, validate_resource_limits,
+        validate_resource_limits,
     };
 
     #[test]
@@ -1712,14 +1702,6 @@ Software Update found the following full installers:\n\
         assert_eq!(enc[7], 0xEA);
         // 12-char password pads to 24 bytes so null terminator is always included
         assert_eq!(encode_kcpassword("123456789012").len(), 24);
-    }
-
-    #[test]
-    fn redacts_username_and_profile_from_diagnostics() {
-        let raw = r"Path: C:\Users\Alice\AppData\Local\wsm-rs\Alice.log";
-        let out = redact_diagnostic_text(raw, "Alice", r"C:\Users\Alice");
-        assert!(!out.contains("Alice"));
-        assert!(out.contains("<redacted>"));
     }
 
     #[test]

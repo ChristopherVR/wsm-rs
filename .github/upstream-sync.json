@@ -2,11 +2,11 @@
   "about": "What the daily upstream review has already looked at. Commits, releases and issues newer than these are new.",
   "upstreams": {
     "mxhm11cr/WSM": {"commit": "28a7ef397c3356fb929c6108a5397ff6452fc8e4", "release": "v0.2.9", "issues_updated": "2026-12-24T00:00:00Z"},
-    "steelbrain/reims-vgpu": {"commit": "b06c0b922e52186b87f82b8146f876bd7bd1b5c5", "release": "nightly-2026-12-24.fbc266b", "issues_updated": "2026-12-24T00:00:00Z"},
+    "steelbrain/reims-vgpu": {"commit": "500cfba84ccce016cf8acd3877b1a489ed017f62", "release": "nightly-2026-12-25.481482c", "issues_updated": "2026-12-24T00:00:00Z"},
     "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-24T00:00:00Z"},
     "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-24T00:00:00Z"},
-    "acidanthera/OpenCorePkg": {"commit": "5a5b1c948ce4aea29d4f0c5c2e1ba1ce0da26047", "release": "1.0.8", "issues_updated": "2026-12-24T00:00:00Z"},
-    "quickemu-project/quickemu": {"commit": "9aae8aaeda1687179d3492f153a50cc5ff16daef", "release": "4.9.10", "issues_updated": "2026-12-24T00:00:00Z"},
+    "acidanthera/OpenCorePkg": {"commit": "e1340b5896d29744b5693e4a92a1ed8c8b47b848", "release": "1.0.8", "issues_updated": "2026-12-24T00:00:00Z"},
+    "quickemu-project/quickemu": {"commit": "fd8dec106edf0db0e2a2e3bd4a7b3f5bd79e5b68", "release": "4.9.10", "issues_updated": "2026-12-24T00:00:00Z"},
     "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2026-12-24T00:00:00Z"}
   },
   "deferred": [
@@ -26,9 +26,19 @@
       "unblocked_by": "A cause or fix upstream."
     },
     {
-      "link": "https://github.com/mxhm11cr/WSM/pull/307",
-      "reason": "Windows input methods swallow keys in WSM's viewer. Not checked yet whether Orchard's viewer, which takes WM_CHAR, has the same problem.",
-      "unblocked_by": "Reading crates/wsm-cli/src/viewer.rs against that change."
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/d557cef73",
+      "reason": "On a slow drive, macOS could panic while it wrote much (an upgrade, an installation). The fix is inside reims-vgpu's QEMU, like gapless recording (a13040bfb) and keeping another USB device of the same model on the host (07a20d2ba).",
+      "unblocked_by": "A weekly release that contains these commits. Then check that an iPhone that changes its mode still comes back to macOS with that QEMU."
+    },
+    {
+      "link": "https://github.com/quickemu-project/quickemu/commit/fd8dec1",
+      "reason": "quickemu installs Cuprum, a Metal driver for macOS on virtio-gpu and Venus, on Linux 6.13 and later. It relaxes System Integrity Protection and breaks the system seal, and it would be a new dependency with a kext and boot changes.",
+      "unblocked_by": "The owner's decision whether Orchard wants a second Metal driver for Linux hosts older than reims-vgpu's Linux 7.2."
+    },
+    {
+      "link": "https://github.com/mxhm11cr/WSM/issues",
+      "reason": "Issues, PR discussions and release notes of all upstreams were not readable on 2026-12-25 (the session's GitHub access covers only Orchard), so issues_updated stays at 2026-12-24. Commits, tags and the code of WSM's PRs up to #332 were reviewed through git.",
+      "unblocked_by": "A run that can read the GitHub API of the upstreams. Then review issues since issues_updated and remove this entry."
     }
   ]
 }
