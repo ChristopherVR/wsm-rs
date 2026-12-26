@@ -13,3 +13,6 @@ apple-smc-key.txt
 
 # Claude Code agent worktrees and local settings
 .claude/
+
+# Python bytecode
+__pycache__/
