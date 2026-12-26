@@ -1075,5 +1075,6 @@
   "Deleted {} GiB of macOS installers from {}.": "macOS インストーラ {} GiB を {} から削除しました。",
   "Instead free the space of files you deleted in macOS. This takes seconds while macOS runs, and the image gets smaller by the next time macOS stops": "代わりに、macOS で削除したファイルの領域を解放します。macOS の実行中に数秒で完了し、遅くとも次に macOS が停止したときにイメージが小さくなります",
   "macOS could not free its unused space: {}": "macOS は未使用の領域を解放できませんでした: {}",
-  "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "macOS が使用していない {} GiB を解放しました。遅くとも次に macOS が停止したとき (`wsm stop`) にディスクイメージが小さくなります。"
+  "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "macOS が使用していない {} GiB を解放しました。遅くとも次に macOS が停止したとき (`wsm stop`) にディスクイメージが小さくなります。",
+  "warning: Linux keeps time by {} instead of the CPU's own clock (TSC), usually because it found that clock unreliable. macOS can then restart over and over with a kernel panic. A BIOS/UEFI update of the PC often helps.": "警告: Linux は CPU 自身のクロック (TSC) ではなく {} で時刻を管理しています。通常は、そのクロックが信頼できないと判断したためです。この場合、macOS がカーネルパニックで再起動を繰り返すことがあります。PC の BIOS/UEFI を更新すると、多くの場合改善します。"
 }

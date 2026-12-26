@@ -287,6 +287,20 @@ pub fn kvm_permission_denied() -> bool {
     }
 }
 
+/// Linux: the clock source the kernel keeps time by, such as `tsc`.
+pub fn clock_source() -> Option<String> {
+    let file = "/sys/devices/system/clocksource/clocksource0/current_clocksource";
+    let name = std::fs::read_to_string(file).ok()?.trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether Linux keeps time by a slow timer, which it does when it found the CPU's own clock (TSC)
+/// unreliable. KVM then lets the clocks of the virtual CPUs drift apart, and macOS can panic with
+/// "Non-monotonic time" (found by reims-vgpu). `kvm-clock` and Hyper-V's clocks are a VM's own.
+pub fn clock_is_untrusted(source: &str) -> bool {
+    matches!(source, "hpet" | "acpi_pm" | "jiffies" | "refined-jiffies")
+}
+
 /// A disk image grows past 4 GiB, the largest file FAT holds: the install would fail midway.
 pub fn check_file_system_with(volume: &str, file_system: &str, msg: FormatMessage) -> Option<PreflightCheck> {
     let fat = matches!(
@@ -372,6 +386,16 @@ pub fn install_preflight_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_slow_timers_mean_that_linux_distrusts_the_cpu_clock() {
+        for bad in ["hpet", "acpi_pm", "refined-jiffies"] {
+            assert!(clock_is_untrusted(bad), "{bad}");
+        }
+        for good in ["tsc", "kvm-clock", "hyperv_clocksource_tsc_page", "arch_sys_counter"] {
+            assert!(!clock_is_untrusted(good), "{good}");
+        }
+    }
 
     #[test]
     fn fat_volumes_cannot_hold_the_disk() {

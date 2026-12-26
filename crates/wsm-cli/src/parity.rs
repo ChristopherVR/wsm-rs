@@ -606,6 +606,10 @@ pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
     report.push_str(&format!("Display Server:    {}\n", caps.display_server));
     report.push_str(&format!("Audio Backend:     {}\n", caps.audio_backend));
 
+    if let Some(clock) = wsm_core::preflight::clock_source() {
+        report.push_str(&format!("Clock source:      {clock}\n"));
+    }
+
     report.push_str("\n== wsm.toml ==\n");
     report.push_str(&read_tail(cfg_path, 16 * 1024));
 
@@ -615,6 +619,11 @@ pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
             report.push_str(&format!("\n== {log_name} (tail) ==\n"));
             report.push_str(&read_tail(&p, 32 * 1024));
         }
+    }
+
+    // The file does not say when the panic was.
+    if let Some(panic) = wsm_core::firmware_vars::last_panic_in(&config.vm.ovmf_vars) {
+        report.push_str(&format!("\n== macOS kernel panic (the last one, maybe from an earlier start) ==\n{panic}\n"));
     }
 
     let agent = AgentClient::new(&config.daemon.guest_agent_addr);

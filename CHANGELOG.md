@@ -3,6 +3,12 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+- `wsm diagnostics` includes the text of macOS's last kernel panic, read from the VM's firmware variables. It is there even when macOS panics while it starts or is being installed. Tested with a made-up panic in OVMF's own variable store, not with one of a real macOS.
+- Linux: `wsm doctor` warns when Linux does not use the CPU's own clock, usually because it found it unreliable. macOS can then restart over and over (found by reims-vgpu). `wsm diagnostics` names the clock Linux uses.
+
 ## [0.1.26] - 2026-12-25
 
 ### Added

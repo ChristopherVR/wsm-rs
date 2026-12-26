@@ -1075,5 +1075,6 @@
   "Deleted {} GiB of macOS installers from {}.": "{} GiB de programmes d'installation de macOS supprimés de {}.",
   "Instead free the space of files you deleted in macOS. This takes seconds while macOS runs, and the image gets smaller by the next time macOS stops": "Libérer à la place l'espace des fichiers supprimés dans macOS. Cela prend quelques secondes pendant que macOS fonctionne, et l'image rétrécit au plus tard au prochain arrêt de macOS",
   "macOS could not free its unused space: {}": "macOS n'a pas pu libérer l'espace inutilisé : {}",
-  "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "Les {} GiB que macOS n'utilise pas ont été libérés. L'image disque rétrécit au plus tard au prochain arrêt de macOS (`wsm stop`)."
+  "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "Les {} GiB que macOS n'utilise pas ont été libérés. L'image disque rétrécit au plus tard au prochain arrêt de macOS (`wsm stop`).",
+  "warning: Linux keeps time by {} instead of the CPU's own clock (TSC), usually because it found that clock unreliable. macOS can then restart over and over with a kernel panic. A BIOS/UEFI update of the PC often helps.": "avertissement : Linux mesure le temps avec {} au lieu de l'horloge du processeur (TSC), en général parce qu'il l'a jugée peu fiable. macOS peut alors redémarrer sans cesse avec un kernel panic. Une mise à jour du BIOS/UEFI du PC aide souvent."
 }

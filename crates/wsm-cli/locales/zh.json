@@ -1075,5 +1075,6 @@
   "Deleted {} GiB of macOS installers from {}.": "已删除 {} GiB 的 macOS 安装程序,位置: {}。",
   "Instead free the space of files you deleted in macOS. This takes seconds while macOS runs, and the image gets smaller by the next time macOS stops": "改为释放在 macOS 中已删除文件的空间。macOS 运行时只需几秒钟,映像最迟会在 macOS 下次停止时变小",
   "macOS could not free its unused space: {}": "macOS 无法释放未使用的空间: {}",
-  "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "已释放 macOS 未使用的 {} GiB。磁盘映像最迟会在 macOS 下次停止时 (`wsm stop`) 变小。"
+  "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "已释放 macOS 未使用的 {} GiB。磁盘映像最迟会在 macOS 下次停止时 (`wsm stop`) 变小。",
+  "warning: Linux keeps time by {} instead of the CPU's own clock (TSC), usually because it found that clock unreliable. macOS can then restart over and over with a kernel panic. A BIOS/UEFI update of the PC often helps.": "警告：Linux 使用 {} 计时，而不是 CPU 自身的时钟 (TSC)，通常是因为它认为该时钟不可靠。macOS 可能因此反复发生内核崩溃并重启。更新电脑的 BIOS/UEFI 通常有帮助。"
 }

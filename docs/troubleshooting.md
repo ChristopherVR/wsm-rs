@@ -22,6 +22,7 @@ Checks the host without touching the VM. It reports:
 | Line | What to look for |
 |---|---|
 | Hypervisor | `READY`. `NOT AVAILABLE` means neither WHPX nor KVM in WSL 2 (Windows), or KVM (Linux), is available; see [macOS does not start](#macos-does-not-start) |
+| `warning: Linux keeps time by ...` (Linux only) | Shown when Linux uses a slow timer such as `hpet` instead of the CPU's clock (TSC); see [macOS restarts again and again on Linux](#macos-restarts-again-and-again-on-linux) |
 | Apple SMC key | Whether the key is present and valid. macOS does not boot without it; see [The Apple SMC key](apple-smc-key.md) |
 | Vulkan Loader | `READY`, or `MISSING` if no Vulkan loader is installed |
 | GPU, GPU check | The GPU `reims-vgpu` would use, and `PASS` when a GPU has Vulkan 1.3 and `shaderInt64`, or `FAIL: <reason>` |
@@ -45,7 +46,7 @@ Shows whether the VM is running, paused or stopped, the hypervisor backend in us
 wsm diagnostics
 ```
 
-Writes a report named `Orchard-diagnostics-<timestamp>.txt` to your Desktop (or to the logs folder if there is no Desktop folder) and prints its path. It contains host details (OS, CPUs, memory, hypervisor, `reims-vgpu`, Vulkan, QEMU, display and audio), your `wsm.toml`, the end of the QEMU logs, and whether `orchard-agent` answers. Your user name, home folder path, Apple Account (from `wsm.toml` or `WSM_APPLE_ID`), and hardware and IP addresses are replaced before the file is written. The same address gets the same number, such as `<ip 1>`, throughout the report. A public IP address on a line about a version or a driver is kept, because it looks the same as a version number. Read it before you share it: `wsm.toml` can contain paths and settings you consider private.
+Writes a report named `Orchard-diagnostics-<timestamp>.txt` to your Desktop (or to the logs folder if there is no Desktop folder) and prints its path. It contains host details (OS, CPUs, memory, hypervisor, `reims-vgpu`, Vulkan, QEMU, display and audio), your `wsm.toml`, the end of the QEMU logs, the text of macOS's last kernel panic if the VM's firmware still has it, and whether `orchard-agent` answers. Your user name, home folder path, Apple Account (from `wsm.toml` or `WSM_APPLE_ID`), and hardware and IP addresses are replaced before the file is written. The same address gets the same number, such as `<ip 1>`, throughout the report. A public IP address on a line about a version or a driver is kept, because it looks the same as a version number. Read it before you share it: `wsm.toml` can contain paths and settings you consider private.
 
 ## Where things are
 
@@ -113,6 +114,16 @@ Stock QEMU on Windows Hypervisor Platform does not boot macOS: it stops right af
 ls -l /dev/kvm
 sudo usermod -aG kvm "$USER"
 ```
+
+### macOS restarts again and again on Linux
+
+macOS reads the CPU's own clock (TSC). When Linux finds that clock unreliable, it keeps time by a slower timer, and KVM can no longer keep the clocks of the virtual CPUs together. macOS may then panic with `Non-monotonic time` and restart within seconds. `wsm doctor` warns about this. To check it yourself:
+
+```bash
+cat /sys/devices/system/clocksource/clocksource0/current_clocksource
+```
+
+`tsc` is right; `hpet` or `acpi_pm` is not. Update the PC's BIOS/UEFI, and remove `clocksource=` or `tsc=unstable` if you added one to the kernel command line. The developers of `reims-vgpu` found this problem and added a workaround to its macOS drivers on 2026-12-26; Orchard has not been tested on such a PC.
 
 ### The Apple SMC key is missing or wrong
 

@@ -5,6 +5,7 @@
 
 pub mod capabilities;
 pub mod config;
+pub mod firmware_vars;
 pub mod gpu_fallback;
 pub mod locale;
 pub mod ports;

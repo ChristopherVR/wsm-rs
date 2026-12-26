@@ -2059,6 +2059,11 @@ fn cmd_doctor(config: &WsmConfig) -> Result<()> {
         "{}", tr!("  System Memory:      {} MiB total / {} MiB available (recommended VM RAM: {} MiB)", caps.total_memory_mb, caps.available_memory_mb, caps.recommended_memory_mb));
     println!(
         "{}", tr!("  Hypervisor:         {} [{}]", format_args!("{:?}", caps.hypervisor), if caps.hypervisor_available { tr!("READY") } else { tr!("NOT AVAILABLE") }));
+    if caps.os == wsm_core::HostOs::Linux
+        && let Some(clock) = wsm_core::preflight::clock_source().filter(|c| wsm_core::preflight::clock_is_untrusted(c))
+    {
+        println!("  {}", tr!("warning: Linux keeps time by {} instead of the CPU's own clock (TSC), usually because it found that clock unreliable. macOS can then restart over and over with a kernel panic. A BIOS/UEFI update of the PC often helps.", clock));
+    }
     println!(
         "{}", tr!("  Apple SMC key:      {}", i18n::translate(&wsm_core::smc_key::smc_key_status())));
     println!(
