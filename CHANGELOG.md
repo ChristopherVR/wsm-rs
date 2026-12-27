@@ -7,6 +7,7 @@ into its GitHub release notes.
 
 ### Fixed
 - Linux, and QEMU in WSL 2: when the drive with the macOS disk image is full, QEMU stops macOS until there is space again. Orchard now says so in `wsm status` and in commands that wait for macOS, and lets macOS go on where it was within about a minute after you freed some space. Before, `wsm status` said `Running` while macOS stayed frozen, and `wsm resume` did nothing. Tested with a small test program on a full drive in a real QEMU, not with macOS.
+- `wsm autologin` and `wsm install-os` keep macOS's login preferences readable for the login window. If only root could read them, macOS would stop at the login window at every start (WSM PR #344).
 - Linux: a sound server (PipeWire) that hangs no longer keeps macOS from starting, and a QEMU that hangs no longer keeps `wsm` commands waiting without end (after reims-vgpu's fix for sound servers).
 
 ## [0.1.27] - 2026-12-26

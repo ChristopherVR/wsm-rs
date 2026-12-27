@@ -272,6 +272,8 @@ orchard_offline_setup() {
     chown 0:0 "$D/private/etc/kcpassword"; chmod 600 "$D/private/etc/kcpassword"
     orchard_dw "$D/Library/Preferences/com.apple.loginwindow" autoLoginUser "$U"
     orchard_dw "$D/Library/Preferences/com.apple.loginwindow" DisableScreenLock -bool true
+    # loginwindow cannot use preferences only root can read (after WSM PR #344).
+    chmod 644 "$D/Library/Preferences/com.apple.loginwindow.plist" 2>/dev/null
     orchard_log "automatic login on"
 
     # 4. orchard-agent: binary, host token (and the marker that keeps it required), bridge port,
