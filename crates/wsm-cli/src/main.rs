@@ -820,6 +820,11 @@ fn check_boot_state(state: wsm_hypervisor::VmState, last_exit: Option<&str>) -> 
     }
 }
 
+/// Why macOS stands still, and what to do.
+fn disk_full_text(disk_image: &Path) -> String {
+    tr!("macOS stands still because the drive with {} is full. Free some space there: macOS goes on where it was within a minute or so.", disk_image.display())
+}
+
 /// Returns None only for the in-process simulator, which launches apps via wsmd.
 /// A failed real boot must never fall through to a second launch via the daemon.
 async fn wait_for_guest_reply(
@@ -877,7 +882,12 @@ async fn wait_for_guest_reply(
             if elapsed >= next_status {
                 let status = timeout(Duration::from_secs(5), send_daemon_request(addr, &DaemonRequest::Status)).await??;
                 match status {
-                    DaemonResponse::Status(st) => check_boot_state(st.state, st.last_exit.as_deref())?,
+                    DaemonResponse::Status(st) => {
+                        check_boot_state(st.state, st.last_exit.as_deref())?;
+                        if st.disk_full {
+                            anyhow::bail!("{}", disk_full_text(&config.vm.disk_image));
+                        }
+                    }
                     DaemonResponse::Error { message } => anyhow::bail!("{message}"),
                     _ => anyhow::bail!("{}", tr!("Unexpected response to VM status request")),
                 }
@@ -1406,6 +1416,9 @@ async fn run(cli: Cli) -> Result<()> {
                 "{}", tr!("  Backend: {}   CPUs: {}   Memory: {} GiB   Uptime: {}", field("backend").as_str().unwrap_or("-"), field("vcpus").as_u64().unwrap_or(0), field("memory_mb").as_u64().unwrap_or(0) / 1024, human_duration(field("uptime_secs").as_u64().unwrap_or(0))));
             if let Some(exit) = field("last_exit").as_str() {
                 println!("{}", tr!("  Last exit: {}", exit));
+            }
+            if field("disk_full") == true {
+                println!("  {}", disk_full_text(&config.vm.disk_image));
             }
             let on_off = |b: bool| if b { tr!("on") } else { tr!("off") };
             println!(

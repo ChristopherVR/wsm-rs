@@ -28,6 +28,15 @@ pub enum QmpError {
     Timeout,
 }
 
+/// Whether the answers to `query-status` and `query-block` say that QEMU stopped macOS's CPUs
+/// because the drive with a disk image is full. It tries the write again when told to go on.
+fn held_by_full_disk(status: &str, blocks: &Value) -> bool {
+    status == "io-error"
+        && blocks
+            .as_array()
+            .is_some_and(|b| b.iter().any(|d| d["io-status"] == "nospace"))
+}
+
 /// Read/write timeout for socket transports, and the overall limit for one async call.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -260,11 +269,33 @@ pub fn wsl_relay_args(path: &str) -> Vec<String> {
     ]
 }
 
+/// Connect to the AF_UNIX socket `path`, giving up after `limit`. On Linux a plain connect waits
+/// without end when the server's queue is full, which a server that stands still never empties:
+/// a hung QEMU (its queue holds one client) or sound server would hang Orchard too.
+#[cfg(unix)]
+pub(crate) fn connect_within(
+    path: &std::path::Path,
+    limit: Duration,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let s = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    // Linux applies the send timeout to the connect as well.
+    s.set_write_timeout(Some(limit))?;
+    s.connect(&SockAddr::unix(path)?).map_err(|e| match e.kind() {
+        std::io::ErrorKind::WouldBlock => {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "the server does not take connections")
+        }
+        _ => e,
+    })?;
+    s.set_write_timeout(None)?;
+    Ok(s.into())
+}
+
 #[cfg(unix)]
 fn connect_unix(
     path: &std::path::Path,
 ) -> std::io::Result<(Box<dyn Read + Send>, Box<dyn Write + Send>)> {
-    let s = std::os::unix::net::UnixStream::connect(path)?;
+    let s = connect_within(path, IO_TIMEOUT)?;
     s.set_read_timeout(Some(IO_TIMEOUT))?;
     s.set_write_timeout(Some(IO_TIMEOUT))?;
     Ok((Box::new(s.try_clone()?), Box::new(s)))
@@ -343,6 +374,16 @@ impl QmpClient {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string())
+    }
+
+    /// Whether QEMU holds macOS because the drive its disk image is on is full.
+    pub async fn held_by_full_disk(&mut self) -> Result<bool, QmpError> {
+        let status = self.query_status().await?;
+        if status != "io-error" {
+            return Ok(false);
+        }
+        let blocks = self.execute("query-block", None).await?;
+        Ok(held_by_full_disk(&status, &blocks))
     }
 
     /// Pause vCPU execution immediately (used for idle auto-pause power saving).
@@ -478,6 +519,46 @@ mod tests {
             let (s, _) = l.accept().unwrap();
             (Box::new(s.try_clone().unwrap()), Box::new(s))
         }
+    }
+
+    #[test]
+    fn only_a_vm_qemu_stopped_for_space_is_held_by_a_full_disk() {
+        let blocks = |s: &str| json!([{ "device": "OpenCoreBoot" }, { "device": "MacHDD", "io-status": s }]);
+        assert!(held_by_full_disk("io-error", &blocks("nospace")));
+        assert!(!held_by_full_disk("io-error", &blocks("failed")));
+        // Told to go on, or paused by a person.
+        assert!(!held_by_full_disk("running", &blocks("nospace")));
+        assert!(!held_by_full_disk("paused", &blocks("nospace")));
+    }
+
+    /// A server that stands still with a full queue, like a hung QEMU, does not hang the client.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connect_to_a_full_queue_gives_up() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        let dir = std::env::temp_dir().join(format!("wsm-qmp-full-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("f.sock");
+        let _ = std::fs::remove_file(&path);
+        let server = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        server.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+        server.listen(1).unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let mut taken = Vec::new();
+            let err = loop {
+                match connect_within(&p, Duration::from_millis(200)) {
+                    Ok(s) if taken.len() < 8 => taken.push(s),
+                    Ok(_) => break None,
+                    Err(e) => break Some(e.kind()),
+                }
+            };
+            let _ = done.send(err);
+        });
+        let err = wait.recv_timeout(Duration::from_secs(10)).expect("the connect never returned");
+        assert_eq!(err, Some(std::io::ErrorKind::TimedOut));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A fake QEMU: greeting, then an event and a `return` per request line.

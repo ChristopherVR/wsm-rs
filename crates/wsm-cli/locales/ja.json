@@ -830,6 +830,7 @@
   "macOS restarts into Recovery for a few minutes; save your work in macOS first.": "macOS は数分間回復モードで再起動します。まず macOS で作業を保存してください。",
   "macOS settings applied (scroll direction, no screensaver or display sleep, Setup Assistant keys).": "macOS の設定を適用しました (スクロール方向、スクリーンセーバーとディスプレイスリープの無効化、設定アシスタントの設定)。",
   "macOS settings applied (scroll direction, no screensaver, Setup Assistant keys). Display sleep and the screen lock need administrator rights: run `wsm trim --password`.": "macOS の設定を適用しました (スクロール方向、スクリーンセーバーの無効化、設定アシスタントの設定)。ディスプレイスリープと画面ロックの変更には管理者権限が必要です。`wsm trim --password` を実行してください。",
+  "macOS stands still because the drive with {} is full. Free some space there: macOS goes on where it was within a minute or so.": "{} があるドライブがいっぱいのため、macOS は停止しています。空き容量を増やすと、macOS は約 1 分以内に続きから再開します。",
   "macOS started, but orchard-agent never answered": "macOS は起動しましたが、orchard-agent から応答がありませんでした",
   "macOS time zone left as chosen in macOS (host: {}; `wsm trim --force` applies it).": "macOS のタイムゾーンは変更していません。ホストのタイムゾーン ({}) を適用するには `wsm trim --force` を実行してください。",
   "macOS time zone set to {}.": "macOS タイムゾーンを {} に設定しました。",

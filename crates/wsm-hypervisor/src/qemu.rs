@@ -770,8 +770,10 @@ fn split_host_port(addr: &str) -> (&str, &str) {
 fn pipewire_answers() -> bool {
     #[cfg(unix)]
     {
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .is_some_and(|d| std::os::unix::net::UnixStream::connect(std::path::Path::new(&d).join("pipewire-0")).is_ok())
+        std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| {
+            let socket = std::path::Path::new(&d).join("pipewire-0");
+            crate::qmp::connect_within(&socket, std::time::Duration::from_secs(2)).is_ok()
+        })
     }
     #[cfg(not(unix))]
     false

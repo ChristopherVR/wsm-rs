@@ -1066,6 +1066,7 @@ impl WsmDaemon {
 
         if !self.simulator_mode {
             tokio::spawn(Arc::clone(&self).watch_health());
+            tokio::spawn(Arc::clone(&self).watch_disk());
         }
 
         if cfg!(windows) && !self.simulator_mode {

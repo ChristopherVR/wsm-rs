@@ -1,8 +1,8 @@
 {
   "about": "What the daily upstream review has already looked at. Commits, releases and issues newer than these are new.",
   "upstreams": {
-    "mxhm11cr/WSM": {"commit": "28a7ef397c3356fb929c6108a5397ff6452fc8e4", "release": "v0.2.9", "issues_updated": "2026-12-24T00:00:00Z"},
-    "steelbrain/reims-vgpu": {"commit": "6e55b5db128c4496a4952b458bde1ac4339d0bd3", "release": "nightly-2026-12-26.90f8976", "issues_updated": "2026-12-24T00:00:00Z"},
+    "mxhm11cr/WSM": {"commit": "869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8", "release": "v0.2.9", "issues_updated": "2026-12-24T00:00:00Z"},
+    "steelbrain/reims-vgpu": {"commit": "492057102aaeb957fa82e0e0d3ed0306dc9c4745", "release": "nightly-2026-12-27.3fb32b0", "issues_updated": "2026-12-24T00:00:00Z"},
     "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-24T00:00:00Z"},
     "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-24T00:00:00Z"},
     "acidanthera/OpenCorePkg": {"commit": "e1340b5896d29744b5693e4a92a1ed8c8b47b848", "release": "1.0.8", "issues_updated": "2026-12-24T00:00:00Z"},
@@ -22,8 +22,8 @@
     },
     {
       "link": "https://github.com/mxhm11cr/WSM/issues/322",
-      "reason": "Endless login restarts. WSM PR #344 (open) writes missing automatic login settings back over SSH at the login window. Orchard has no way in there: orchard-agent runs only in the user's session, and SignInWatch already limits its own restarts. It touches the saved password, so an Orchard version needs a pull request.",
-      "unblocked_by": "PR #344 merged and confirmed to help, or a report of the same in Orchard. Then let `wsm autologin` check both settings and keep com.apple.loginwindow.plist readable (mode 644)."
+      "reason": "Endless login restarts. WSM PR #344 (merged 2026-12-26) writes missing automatic login settings back over SSH at the login window. Orchard has no way in there: orchard-agent runs only in the user's session, and SignInWatch already limits its own restarts. The part that fits, keeping com.apple.loginwindow.plist readable in `wsm autologin`, is in a pull request from upstream/autologin-readable-prefs.",
+      "unblocked_by": "The owner tests and merges that pull request. Then remove this entry."
     },
     {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/d557cef73",
@@ -41,13 +41,28 @@
       "unblocked_by": "The owner tests it with macOS on a Linux host with SMT."
     },
     {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/df5df479c",
+      "reason": "macOS opens the Keyboard Setup Assistant for QEMU's keyboard at login. reims-vgpu's QEMU has `usb-kbd,layout=ansi|iso|jis` for it, and its RgfxGate kext saves the type. It changes QEMU's machine arguments, which cannot be tested without macOS.",
+      "unblocked_by": "A weekly release that contains it (nightly 2026-12-27 does), and the owner's test of the option with macOS."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/fd6cbb079",
+      "reason": "`reims-ctl resize` makes a VM's disk larger. Orchard has no command for it (docs/disk-space.md says so). It changes the disk image, so it needs a pull request and a test with macOS.",
+      "unblocked_by": "The owner's decision whether Orchard should have it."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/d1fc2ab0f",
+      "reason": "reims-ctl shuts macOS down when the Linux session ends, and now also where systemd's stop limit is short. wsmd does not handle the end of a session at all, so macOS loses its power then.",
+      "unblocked_by": "A run with time to design it for wsmd (SIGTERM, systemd's limits, and Windows' shutdown messages). It needs a pull request, as it decides over unsaved work."
+    },
+    {
       "link": "https://github.com/quickemu-project/quickemu/commit/fd8dec1",
       "reason": "quickemu installs Cuprum, a Metal driver for macOS on virtio-gpu and Venus, on Linux 6.13 and later. It relaxes System Integrity Protection and breaks the system seal, and it would be a new dependency with a kext and boot changes.",
       "unblocked_by": "The owner's decision whether Orchard wants a second Metal driver for Linux hosts older than reims-vgpu's Linux 7.2."
     },
     {
       "link": "https://github.com/mxhm11cr/WSM/issues",
-      "reason": "Issues, PR discussions and release notes of all upstreams were not readable on 2026-12-25 and 2026-12-26 (the session's GitHub access covers only Orchard), so issues_updated stays at 2026-12-24. Commits, tags and the code of WSM's PRs up to #344 and reims-vgpu's up to #377 were reviewed through git.",
+      "reason": "Issues, PR discussions and release notes of all upstreams were not readable on 2026-12-25 to 2026-12-27 (the session's GitHub access covers only Orchard), so issues_updated stays at 2026-12-24. Commits, tags and the code of WSM's PRs up to #344 and reims-vgpu's up to #389 were reviewed through git.",
       "unblocked_by": "A run that can read the GitHub API of the upstreams. Then review issues since issues_updated and remove this entry."
     }
   ]

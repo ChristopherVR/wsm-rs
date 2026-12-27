@@ -830,6 +830,7 @@
   "macOS restarts into Recovery for a few minutes; save your work in macOS first.": "O macOS reinicia na Recuperação por alguns minutos; salve seu trabalho no macOS primeiro.",
   "macOS settings applied (scroll direction, no screensaver or display sleep, Setup Assistant keys).": "Ajustes do macOS aplicados (direção de rolagem, protetor e suspensão da tela desativados, Assistente de Configuração ajustado).",
   "macOS settings applied (scroll direction, no screensaver, Setup Assistant keys). Display sleep and the screen lock need administrator rights: run `wsm trim --password`.": "Ajustes do macOS aplicados (direção de rolagem, protetor de tela desativado e configurações do Assistente de Configuração). A suspensão e o bloqueio da tela exigem privilégios de administrador. Execute `wsm trim --password`.",
+  "macOS stands still because the drive with {} is full. Free some space there: macOS goes on where it was within a minute or so.": "O macOS está parado porque a unidade com {} está cheia. Libere espaço nela: o macOS continuará de onde estava em cerca de um minuto.",
   "macOS started, but orchard-agent never answered": "O macOS iniciou, mas o orchard-agent não respondeu em nenhum momento",
   "macOS time zone left as chosen in macOS (host: {}; `wsm trim --force` applies it).": "O fuso horário do macOS foi deixado como escolhido no macOS (host: {}; `wsm trim --force` aplica-o).",
   "macOS time zone set to {}.": "O fuso horário do macOS está definido como {}.",

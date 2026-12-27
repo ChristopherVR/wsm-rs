@@ -830,6 +830,7 @@
   "macOS restarts into Recovery for a few minutes; save your work in macOS first.": "macOS перезагружается в режиме восстановления на несколько минут; сначала сохраните свою работу в macOS.",
   "macOS settings applied (scroll direction, no screensaver or display sleep, Setup Assistant keys).": "Применены настройки macOS (направление прокрутки, отключение заставки и сна дисплея, параметры Ассистента настройки).",
   "macOS settings applied (scroll direction, no screensaver, Setup Assistant keys). Display sleep and the screen lock need administrator rights: run `wsm trim --password`.": "Применены настройки macOS (направление прокрутки, отключение заставки, параметры Ассистента настройки). Для изменения параметров сна дисплея и блокировки экрана нужны права администратора. Выполните `wsm trim --password`.",
+  "macOS stands still because the drive with {} is full. Free some space there: macOS goes on where it was within a minute or so.": "macOS стоит, потому что диск с {} заполнен. Освободите на нём место: примерно через минуту macOS продолжит работу с того же места.",
   "macOS started, but orchard-agent never answered": "macOS запустилась, но orchard-agent так и не ответил",
   "macOS time zone left as chosen in macOS (host: {}; `wsm trim --force` applies it).": "Часовой пояс macOS оставлен без изменений. Чтобы применить часовой пояс хоста ({}), выполните `wsm trim --force`.",
   "macOS time zone set to {}.": "Часовой пояс macOS изменён на {}.",

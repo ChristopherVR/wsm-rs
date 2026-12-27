@@ -4,7 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-use tracing::warn;
+use tracing::{debug, warn};
 use wsm_core::gpu_fallback::{
     GpuAction, GpuFallbackState, GpuFault, GraphicsChoice, gpu_fault_in_log, recovery_action,
 };
@@ -117,6 +117,27 @@ async fn wsl_memory(pid_file: &str) -> Option<(u64, u64)> {
 }
 
 impl WsmDaemon {
+    /// Notice when QEMU holds macOS because its disk image has no space. QEMU is asked only while orchard-agent does not answer: it serves one client at a time, and in WSL each
+    /// question starts a `wsl.exe`.
+    pub(super) async fn watch_disk(self: Arc<Self>) {
+        loop {
+            let st = self.vm.status();
+            let wsl = st.backend == VmBackendKind::QemuWslKvm;
+            tokio::time::sleep(Duration::from_secs(if wsl { 60 } else { 15 })).await;
+            // An installation holds QEMU's control connection itself.
+            if self.vm.status().state != VmState::Running
+                || wsm_core::setup_state::setup_in_progress(&self.config.data_dir())
+                || (!st.disk_full
+                    && self.agent_call(|a| Ok(a.ping())).await.unwrap_or(false))
+            {
+                continue;
+            }
+            if let Err(e) = self.vm.check_disk_full().await {
+                debug!(error = %e, "could not ask QEMU about the disk");
+            }
+        }
+    }
+
     pub(super) async fn watch_health(self: Arc<Self>) {
         let mut launch = 0;
         let mut offset = 0;

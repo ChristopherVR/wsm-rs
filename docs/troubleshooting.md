@@ -123,7 +123,7 @@ macOS reads the CPU's own clock (TSC). When Linux finds that clock unreliable, i
 cat /sys/devices/system/clocksource/clocksource0/current_clocksource
 ```
 
-`tsc` is right; `hpet` or `acpi_pm` is not. Update the PC's BIOS/UEFI, and remove `clocksource=` or `tsc=unstable` if you added one to the kernel command line. The developers of `reims-vgpu` found this problem and added a workaround to its macOS drivers on 2026-12-26; Orchard has not been tested on such a PC.
+`tsc` is right; `hpet` or `acpi_pm` is not. Update the PC's BIOS/UEFI, and remove `clocksource=` or `tsc=unstable` if you added one to the kernel command line. The developers of `reims-vgpu` found this problem and added a workaround to its macOS drivers on 2026-12-26. Its nightly builds from 2026-12-27 on have it (`wsm gpu install --download --nightly`), its weekly release of 2026-12-22 does not. Orchard has not been tested on such a PC.
 
 ### The Apple SMC key is missing or wrong
 
@@ -182,6 +182,10 @@ Resuming paused macOS subsystem...
 That is expected. A stopped VM prints `Starting macOS subsystem...` instead, followed by `Waiting for macOS to finish booting and sign in...` for up to three minutes. To free all of the VM's RAM, stop it with `wsm stop` or `wsm --shutdown`. The idle timings are `idle_pause_secs` and `idle_shutdown_secs` in `[vm]`; see [Advanced settings configuration](config.md).
 
 You can also pause and resume by hand with `wsm pause` and `wsm resume`.
+
+### macOS stands still because the drive is full
+
+On Linux, and with QEMU in WSL 2, QEMU stops macOS when the drive that holds the macOS disk image has no space left. `wsm status` says so. Free some space on that drive: Orchard lets macOS go on where it was within about a minute, and macOS does not notice the failed write. If you stop macOS instead, unsaved work is lost.
 
 ## orchard-agent is not responding
 

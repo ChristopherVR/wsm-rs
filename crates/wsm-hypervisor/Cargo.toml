@@ -13,11 +13,11 @@ anyhow.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 wsm-core.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-socket2.workspace = true
 windows.workspace = true

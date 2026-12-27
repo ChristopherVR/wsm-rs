@@ -830,6 +830,7 @@
   "macOS restarts into Recovery for a few minutes; save your work in macOS first.": "macOS가 복구 모드로 몇 분 동안 다시 시작됩니다. 먼저 macOS에서 작업을 저장하십시오.",
   "macOS settings applied (scroll direction, no screensaver or display sleep, Setup Assistant keys).": "macOS 설정을 적용했습니다 (스크롤 방향, 화면 보호기와 디스플레이 절전 비활성화, 설정 지원 키).",
   "macOS settings applied (scroll direction, no screensaver, Setup Assistant keys). Display sleep and the screen lock need administrator rights: run `wsm trim --password`.": "macOS 설정을 적용했습니다 (스크롤 방향, 화면 보호기 비활성화, 설정 지원 키). 디스플레이 절전 및 화면 잠금 설정을 변경하려면 관리자 권한이 필요합니다. `wsm trim --password`를 실행하세요.",
+  "macOS stands still because the drive with {} is full. Free some space there: macOS goes on where it was within a minute or so.": "{}이(가) 있는 드라이브가 가득 차서 macOS가 멈춰 있습니다. 공간을 확보하면 약 1분 안에 macOS가 멈춘 곳부터 계속됩니다.",
   "macOS started, but orchard-agent never answered": "macOS가 시작되었지만 orchard-agent가 응답하지 않았습니다",
   "macOS time zone left as chosen in macOS (host: {}; `wsm trim --force` applies it).": "macOS에서 선택한 시간대를 유지했습니다. 호스트 시간대({})를 적용하려면 `wsm trim --force`를 실행하세요.",
   "macOS time zone set to {}.": "macOS 시간대가 {}으로 설정되었습니다.",

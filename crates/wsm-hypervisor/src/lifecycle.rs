@@ -48,6 +48,9 @@ pub struct VmStatusReport {
     /// Why the VM last stopped unexpectedly (QEMU crashed or exited on its own), if it did.
     #[serde(default)]
     pub last_exit: Option<String>,
+    /// QEMU holds a `Running` macOS because the drive its disk image is on is full.
+    #[serde(default)]
+    pub disk_full: bool,
 }
 
 struct InnerState {
@@ -68,6 +71,8 @@ struct InnerState {
     memory_released_at: Option<Instant>,
     /// QEMU closed the disk image cleanly, and its free space was not given back yet.
     disk_space_due: bool,
+    /// What [`VmLifecycleManager::check_disk_full`] last found.
+    disk_full: bool,
 }
 
 impl InnerState {
@@ -210,6 +215,7 @@ impl VmLifecycleManager {
                 launches: 0,
                 memory_released_at: None,
                 disk_space_due: false,
+                disk_full: false,
             })),
             transition: tokio::sync::Mutex::new(()),
             gpu_floor: RwLock::new(GpuFloor::Unknown),
@@ -265,6 +271,7 @@ impl VmLifecycleManager {
             uptime_secs,
             pid,
             last_exit: guard.last_exit.clone(),
+            disk_full: guard.disk_full && guard.state == VmState::Running,
         }
     }
 
@@ -513,6 +520,7 @@ impl VmLifecycleManager {
         guard.graphics = Some(decision.choice);
         guard.launches += 1;
         guard.memory_released_at = None;
+        guard.disk_full = false;
         guard.started_at = Some(Instant::now());
         guard.state = VmState::Running;
         drop(guard);
@@ -649,6 +657,48 @@ impl VmLifecycleManager {
                 Err(e) => warn!(error = %e, "could not offer the VM's memory to the host"),
             }
         });
+    }
+
+    /// Notice when QEMU holds macOS because the drive with its disk image is full, for
+    /// [`Self::status`], and tell it to go on: it tries the failed write again, macOS never sees an
+    /// error, and QEMU holds it again if there is still no space. Nothing else would wake macOS
+    /// after the user freed some.
+    pub async fn check_disk_full(&self) -> Result<()> {
+        let launch = {
+            let guard = self.inner.read();
+            if guard.state != VmState::Running || guard.backend == VmBackendKind::InProcessSimulator {
+                return Ok(());
+            }
+            guard.launches
+        };
+        let mut qmp = QmpClient::connect(&self.qmp_endpoint()).await?;
+        let mut full = qmp.held_by_full_disk().await?;
+        if full {
+            // Not behind a stop or a pause that is under way.
+            let Ok(_transition) = self.transition.try_lock() else {
+                return Ok(());
+            };
+            let same = {
+                let guard = self.inner.read();
+                guard.state == VmState::Running && guard.launches == launch
+            };
+            if !same {
+                return Ok(());
+            }
+            qmp.resume_vm().await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            full = qmp.held_by_full_disk().await?;
+        }
+        let mut guard = self.inner.write();
+        if guard.state == VmState::Running && guard.launches == launch && guard.disk_full != full {
+            if full {
+                warn!("the drive with the macOS disk image is full; QEMU holds macOS");
+            } else {
+                info!("the drive with the macOS disk image has space again; macOS goes on");
+            }
+            guard.disk_full = full;
+        }
+        Ok(())
     }
 
     pub async fn resume(&self) -> Result<()> {
@@ -863,6 +913,75 @@ mod tests {
         assert_eq!(vm.status().state, VmState::Running);
         vm.stop(false).await.unwrap();
         assert_eq!(vm.status().state, VmState::Stopped);
+    }
+
+    /// A QEMU whose drive is full until `goes_on` times `cont`, on a socket of its own. Returns the
+    /// manager of its VM and the commands it was sent.
+    #[cfg(unix)]
+    fn vm_held_by_a_full_drive(name: &str, goes_on: usize) -> (VmLifecycleManager, Arc<parking_lot::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = std::env::temp_dir().join(format!("wsm-full-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("q.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&sent);
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let mut w = client.unwrap();
+                let mut r = BufReader::new(w.try_clone().unwrap());
+                w.write_all(b"{\"QMP\":{}}\n").unwrap();
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap_or(0) > 0 {
+                    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let command = v["execute"].as_str().unwrap().to_string();
+                    line.clear();
+                    log.lock().push(command.clone());
+                    let held = log.lock().iter().filter(|c| *c == "cont").count() < goes_on;
+                    let answer = match command.as_str() {
+                        "query-status" => serde_json::json!({ "status": if held { "io-error" } else { "running" } }),
+                        "query-block" => serde_json::json!([{ "io-status": if held { "nospace" } else { "ok" } }]),
+                        _ => serde_json::json!({}),
+                    };
+                    let _ = writeln!(w, "{}", serde_json::json!({ "return": answer }));
+                }
+            }
+        });
+        let mut cfg = WsmConfig::default();
+        cfg.daemon.qmp_addr = format!("unix:{}", socket.display());
+        let vm = VmLifecycleManager::new(cfg, detect_host_capabilities(), false);
+        {
+            let mut g = vm.inner.write();
+            g.backend = VmBackendKind::QemuKvm;
+            g.child = Some(Command::new("sleep").arg("60").kill_on_drop(true).spawn().unwrap());
+            g.state = VmState::Running;
+        }
+        (vm, sent)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn macos_goes_on_once_a_full_drive_has_space() {
+        let (vm, _) = vm_held_by_a_full_drive("full", 2);
+        assert!(!vm.status().disk_full);
+        vm.check_disk_full().await.unwrap();
+        assert!(vm.status().disk_full);
+        vm.check_disk_full().await.unwrap();
+        assert!(!vm.status().disk_full);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_paused_or_stopping_vm_is_not_told_to_go_on() {
+        let (vm, sent) = vm_held_by_a_full_drive("busy", 1);
+        {
+            let _stopping = vm.transition.lock().await;
+            vm.check_disk_full().await.unwrap();
+        }
+        vm.inner.write().state = VmState::Paused;
+        vm.check_disk_full().await.unwrap();
+        assert!(!sent.lock().iter().any(|c| c == "cont"), "{:?}", sent.lock());
     }
 
     #[tokio::test]
