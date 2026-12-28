@@ -8,6 +8,7 @@
 //! starts. The report is in English, as the rest of the file is.
 
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -31,12 +32,16 @@ enum End {
 pub fn command(config: &WsmConfig, wsl: bool) -> Option<Command> {
     config.reims_guest_kexts()?;
     let qemu = config.vm.qemu_binary.as_deref().filter(|_| !wsl)?;
-    let mut cmd = Command::new(wsm_core::qemu_path(qemu));
+    Some(with_qemu(Path::new(&wsm_core::qemu_path(qemu))))
+}
+
+fn with_qemu(qemu: &Path) -> Command {
+    let mut cmd = Command::new(qemu);
     cmd.args(["-M", "none", "-nodefaults", "-display", "none", "-object"])
         .arg(format!("{OBJECT},id=check"))
         .env("REIMS_VGPU_LOG", "info")
         .env("REIMS_VGPU_WINDOW", "0");
-    Some(cmd)
+    cmd
 }
 
 /// Run the check: how it went, then what it wrote.
@@ -200,6 +205,29 @@ mod tests {
         assert!(odd.starts_with("QEMU ended early") && odd.ends_with("a library is missing"), "{odd}");
         let gone = run(Command::new("orchard-no-such-program"), LIMIT);
         assert!(conclusion(&gone.0, &gone.1, &gone.2).starts_with("not checked: QEMU could not start"));
+    }
+
+    /// Lines reims-vgpu 2026-12-28.5b25cbd wrote on an RTX 5080 with driver 617.14 (shortened).
+    #[test]
+    fn reads_a_real_check() {
+        let stdout = "reims-vgpu: build 5b25cbd on metal2vulkan 8a3f8b8\n\
+            GPU: NVIDIA GeForce RTX 5080 (10de:2c02), driver 617.14\n\
+            driver-reload: wrong: its own word: 32 of 32 words, first at 0 (377 ms)\n\
+            compute-reload: right (585 ms)\n\
+            texture-over-imported-buffer: not run: not run: this system has no dma-buf (30 ms)\n\
+            driver-video-landing: right (180 ms)\n\
+            every check is done, after 3879 ms\n";
+        let said = conclusion(&exit(1), stdout, "");
+        assert!(said.starts_with("the driver has a fault that reims-vgpu avoids: driver-reload: wrong"), "{said}");
+    }
+
+    #[test]
+    #[ignore = "needs reims-vgpu's QEMU in ORCHARD_REIMS_QEMU, and a GPU"]
+    fn runs_the_real_check() {
+        let Some(qemu) = std::env::var_os("ORCHARD_REIMS_QEMU") else { return };
+        let said = report(with_qemu(Path::new(&qemu)));
+        println!("{said}");
+        assert!(said.contains("every check is done"), "{said}");
     }
 
     #[test]
