@@ -110,15 +110,16 @@ b=$(diskutil info $d|sed -n 's/.*Disk Size:.*(\\([0-9]*\\) Bytes).*/\\1/p');\
         (Step::PickTarget, true) => from_stick("orchard_pick_target"),
         (Step::PickTarget, false) => "diskutil info '/Volumes/Macintosh HD'|grep -qE '(Volume Read-Only|Read-Only Volume): *No'".into(),
         (Step::StageInstaller { bytes }, true) => from_stick(&format!("orchard_stage_installer {bytes}")),
+        // `N`: see orchard_clear_restricted in orchard-setup.sh.
         (Step::StageInstaller { bytes }, false) => format!(
-            "V='/Volumes/Macintosh HD';S=;for d in $(diskutil list|grep '^/dev/disk'|cut -d' ' -f1);do \
+            "V='/Volumes/Macintosh HD';N(){{ chflags norestricted \"$V\" \"$V/Applications\" \"$V/Library\" 2>/dev/null;true;}};S=;for d in $(diskutil list|grep '^/dev/disk'|cut -d' ' -f1);do \
 b=$(diskutil info $d|sed -n 's/.*Disk Size:.*(\\([0-9]*\\) Bytes).*/\\1/p');\
 [ \"${{b:-0}}\" -ge {bytes} ]&&[ \"${{b:-0}}\" -lt {end} ]&&S=$d;done;[ -n \"$S\" ]||exit 3;\
-ls \"$V\"/Applications/Install\\ macOS*.app/Contents/SharedSupport/SharedSupport.dmg&&exit 0;\
+ls \"$V\"/Applications/Install\\ macOS*.app/Contents/SharedSupport/SharedSupport.dmg&&N&&exit 0;\
 P=\"$V/OrchardInstallAssistant.pkg\";dd if=/dev/r${{S#/dev/}} bs=8m|head -c {bytes} >\"$P\";\
 [ \"$(stat -f %z \"$P\")\" = {bytes} ]||exit 1;installer -pkg \"$P\" -target \"$V\";\
 A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app|tail -1);[ -x \"$A/Contents/Resources/startosinstall\" ]||exit 1;\
-mkdir -p \"$A/Contents/SharedSupport\";ln -f \"$P\" \"$A/Contents/SharedSupport/SharedSupport.dmg\"&&rm -f \"$P\"",
+mkdir -p \"$A/Contents/SharedSupport\";ln -f \"$P\" \"$A/Contents/SharedSupport/SharedSupport.dmg\"&&rm -f \"$P\"&&N",
             end = bytes + 512
         ),
         (Step::StartInstall, true) => from_stick("orchard_start_install"),
@@ -228,6 +229,15 @@ mod tests {
                 .unwrap()
                 .ends_with("orchard_offline_setup \"${S%/*}/setup\"")
         );
+    }
+
+    #[test]
+    fn typed_installer_copy_leaves_no_restricted_folders() {
+        let c = step_command(Step::StageInstaller { bytes: 9 }, false).unwrap();
+        assert!(c.contains("N(){ chflags norestricted \"$V\" \"$V/Applications\" \"$V/Library\" 2>/dev/null;true;};"), "{c}");
+        assert!(c.contains("SharedSupport.dmg&&N&&exit 0;"), "{c}");
+        // A failed `ln` still fails the step.
+        assert!(c.ends_with("&&rm -f \"$P\"&&N"), "{c}");
     }
 
     #[test]

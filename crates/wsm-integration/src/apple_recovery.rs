@@ -35,6 +35,12 @@ const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Abort a transfer when no bytes arrive for this long. Slow but steady links never trip it.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Download attempts in a row that bring nothing new, and in all, before giving up.
+const ATTEMPTS: u32 = 5;
+const MAX_ATTEMPTS: u32 = 20;
+/// The wait after the first of them. It doubles each time.
+const RETRY_PAUSE: Duration = Duration::from_secs(1);
+
 /// Chunklist header magic: the ASCII bytes `CNKL` read as a little-endian u32.
 const CHUNKLIST_MAGIC: u32 = 0x4C4B_4E43;
 const CHUNKLIST_HEADER_SIZE: usize = 36;
@@ -604,9 +610,10 @@ pub fn verify_cached_recovery(dir: &std::path::Path) -> Result<bool> {
 ///
 /// The chunklist signature is verified first, then the image is streamed into
 /// `BaseSystem.dmg.part` with every chunk SHA-256 checked as it arrives, fsynced, and only then
-/// renamed to `BaseSystem.dmg`. An interrupted `.part` is resumed from its last verified chunk
-/// (HTTP Range) on the next run; unverifiable leftovers are discarded. `on_progress` receives
-/// `(bytes_on_disk, Some(total_image_size))`.
+/// renamed to `BaseSystem.dmg`. Apple's servers often end the transfer early: an interrupted
+/// `.part` is resumed from its last verified chunk (HTTP Range), a few times here and then on the
+/// next run; unverifiable leftovers are discarded. `on_progress` receives
+/// `(bytes_on_disk, Some(total_image_size))`, and fewer bytes again after an interruption.
 pub async fn download_recovery_assets<F>(
     manifest: &RecoveryImageManifest,
     dest_dir: &Path,
@@ -615,14 +622,69 @@ pub async fn download_recovery_assets<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
-    download_inner(
+    download_retrying(
         manifest,
         dest_dir,
         SignaturePolicy::RequireApple,
         STALL_TIMEOUT,
+        RETRY_PAUSE,
         on_progress,
     )
     .await
+}
+
+/// A download that broke off for a reason that can pass, with `verified` bytes of the image done.
+#[derive(Debug, thiserror::Error)]
+#[error("{what}")]
+struct Interrupted {
+    what: String,
+    verified: u64,
+}
+
+async fn download_retrying<F>(
+    manifest: &RecoveryImageManifest,
+    dest_dir: &Path,
+    policy: SignaturePolicy,
+    stall_timeout: Duration,
+    first_pause: Duration,
+    mut on_progress: F,
+) -> Result<DownloadedRecoveryAssets>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let (mut in_all, mut in_a_row, mut best) = (0, 0, 0);
+    loop {
+        let err = match download_inner(manifest, dest_dir, policy, stall_timeout, &mut on_progress).await {
+            Ok(assets) => return Ok(assets),
+            Err(e) => e,
+        };
+        let Some(verified) = err.downcast_ref::<Interrupted>().map(|i| i.verified) else {
+            return Err(err);
+        };
+        in_all += 1;
+        in_a_row = if verified > best { 1 } else { in_a_row + 1 };
+        best = best.max(verified);
+        if in_a_row >= ATTEMPTS || in_all >= MAX_ATTEMPTS {
+            return Err(err);
+        }
+        tracing::info!("{err:#}; trying again from byte {verified}");
+        tokio::time::sleep(first_pause * (1 << (in_a_row - 1))).await;
+    }
+}
+
+/// Request `what`. No connection and a server that is busy or broken can pass.
+async fn request(request: reqwest::RequestBuilder, what: &str, verified: u64) -> Result<reqwest::Response> {
+    use reqwest::StatusCode;
+    let what = format!("failed to download {what}");
+    match request.send().await.and_then(|r| r.error_for_status()) {
+        Ok(response) => Ok(response),
+        Err(e) => match e.status() {
+            Some(s) if !s.is_server_error() && ![StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS].contains(&s) => {
+                Err(e).context(what)
+            }
+            _ => Err(e).context(Interrupted { what, verified }),
+        },
+    }
 }
 
 async fn download_inner<F>(
@@ -656,18 +718,14 @@ where
     let chunklist_cookie = format!("AssetToken={chunklist_token}");
 
     // 1. Chunklist (small) using Apple's CT (chunklist token); verify before trusting it.
-    let cl_resp = client
+    let cl_req = client
         .get(&manifest.chunklist_url)
         .header(USER_AGENT, APPLE_USER_AGENT)
-        .header(COOKIE, &chunklist_cookie)
-        .send()
-        .await
-        .context("failed to download BaseSystem.chunklist")?
-        .error_for_status()
-        .context("failed to download BaseSystem.chunklist")?;
+        .header(COOKIE, &chunklist_cookie);
+    let cl_resp = request(cl_req, "BaseSystem.chunklist", 0).await?;
     let cl_bytes = read_body_capped(cl_resp, CHUNKLIST_MAX_BYTES, stall_timeout)
         .await
-        .context("failed to download BaseSystem.chunklist")?;
+        .context(Interrupted { what: "failed to download BaseSystem.chunklist".into(), verified: 0 })?;
     let chunklist = Chunklist::parse(&cl_bytes).context("invalid BaseSystem.chunklist")?;
     if policy == SignaturePolicy::RequireApple {
         chunklist.verify_apple_signature()?;
@@ -698,12 +756,7 @@ where
         if start_bytes > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={start_bytes}-"));
         }
-        let resp = req
-            .send()
-            .await
-            .context("failed to download BaseSystem.dmg")?
-            .error_for_status()
-            .context("failed to download BaseSystem.dmg")?;
+        let resp = request(req, "BaseSystem.dmg", start_bytes).await?;
 
         let mut offset = start_bytes;
         if offset > 0 && !range_honored(&resp, offset) {
@@ -724,24 +777,35 @@ where
         }
 
         let mut stream = resp.bytes_stream();
-        loop {
-            let next = tokio::time::timeout(stall_timeout, stream.next())
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "BaseSystem.dmg download stalled: no data for {}s at byte {offset}",
-                        stall_timeout.as_secs()
-                    )
-                })?;
-            let Some(chunk) = next else { break };
-            let data = chunk.context("BaseSystem.dmg download interrupted")?;
+        let received = loop {
+            let interrupted = |what: String| Interrupted { what, verified: verifier.verified_bytes() };
+            let data = match tokio::time::timeout(stall_timeout, stream.next()).await {
+                Err(_) => {
+                    let secs = stall_timeout.as_secs();
+                    break Err(interrupted(format!("BaseSystem.dmg download stalled: no data for {secs}s at byte {offset}")).into());
+                }
+                Ok(None) if offset < total => {
+                    break Err(interrupted(format!("BaseSystem.dmg download ended at byte {offset} of {total}")).into());
+                }
+                Ok(None) => break Ok(()),
+                Ok(Some(chunk)) => match chunk {
+                    Ok(data) => data,
+                    Err(e) => {
+                        let what = format!("BaseSystem.dmg download interrupted at byte {offset}");
+                        break Err(anyhow::Error::new(e).context(interrupted(what)));
+                    }
+                },
+            };
             // Verify before writing so a bad chunk never reaches disk past the verified prefix
             // by more than one network buffer; the .part is never renamed on failure anyway.
             verifier.update(&data)?;
             file.write_all(&data).await?;
             offset += data.len() as u64;
             on_progress(offset, Some(total));
-        }
+        };
+        // The next attempt goes on from what is in the file.
+        file.flush().await?;
+        received?;
     }
 
     verifier.finish()?;
@@ -1189,6 +1253,27 @@ CH: cafebabe
         image: Vec<u8>,
         ranges: bool,
     ) -> (String, Arc<AtomicUsize>, Arc<parking_lot::Mutex<Vec<String>>>) {
+        serve_with(chunklist, image, ranges, Fault::None).await
+    }
+
+    /// What goes wrong with the image.
+    #[derive(Clone, Copy)]
+    enum Fault {
+        None,
+        /// The first answer breaks off after this many bytes.
+        CutOnce(usize),
+        /// No answer goes past this byte of the image.
+        CutAt(usize),
+        /// The first answer has this status, and with `true` every other too.
+        Status(&'static str, bool),
+    }
+
+    async fn serve_with(
+        chunklist: Vec<u8>,
+        image: Vec<u8>,
+        ranges: bool,
+        fault: Fault,
+    ) -> (String, Arc<AtomicUsize>, Arc<parking_lot::Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let image_hits = Arc::new(AtomicUsize::new(0));
@@ -1214,10 +1299,20 @@ CH: cafebabe
                         .lines()
                         .find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(String::from))
                         .and_then(|r| r.trim_end_matches('-').parse::<usize>().ok());
+                    let mut sent = usize::MAX;
                     let (status, extra, body) = if path.ends_with(".chunklist") {
                         ("200 OK", String::new(), chunklist)
                     } else {
-                        hits.fetch_add(1, Ordering::SeqCst);
+                        let first = hits.fetch_add(1, Ordering::SeqCst) == 0;
+                        match fault {
+                            Fault::CutOnce(n) if first => sent = n,
+                            Fault::CutAt(end) => sent = end - range_start.unwrap_or(0),
+                            Fault::Status(status, always) if first || always => {
+                                let _ = sock.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                                return;
+                            }
+                            _ => {}
+                        }
                         if let Some(start) = range_start {
                             seen.lock().push(format!("{start}"));
                         }
@@ -1239,7 +1334,7 @@ CH: cafebabe
                         body.len()
                     );
                     let _ = sock.write_all(head.as_bytes()).await;
-                    let _ = sock.write_all(&body).await;
+                    let _ = sock.write_all(&body[..sent.min(body.len())]).await;
                     let _ = sock.shutdown().await;
                 });
             }
@@ -1272,11 +1367,12 @@ CH: cafebabe
     }
 
     async fn run(base: &str, dir: &Path, progress: &mut Vec<(u64, Option<u64>)>) -> Result<DownloadedRecoveryAssets> {
-        download_inner(
+        download_retrying(
             &test_manifest(base),
             dir,
             SignaturePolicy::SkipForTests,
             Duration::from_secs(10),
+            Duration::from_millis(1),
             |d, t| progress.push((d, t)),
         )
         .await
@@ -1303,10 +1399,11 @@ CH: cafebabe
         let image = sample_image(50_000);
         let mut served = image.clone();
         served[30_000] ^= 1;
-        let (base, _, _) = serve(build_chunklist(&image, 8192), served, false).await;
+        let (base, hits, _) = serve(build_chunklist(&image, 8192), served, false).await;
         let dir = temp_dir("tamper");
         let err = run(&base, &dir, &mut Vec::new()).await.unwrap_err();
         assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "wrong data is not asked for again");
         assert!(!dir.join("BaseSystem.dmg").exists());
         assert!(!dir.join("BaseSystem.chunklist").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1341,6 +1438,47 @@ CH: cafebabe
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(ranges.lock().as_slice(), ["16384".to_string()]);
         assert_eq!(progress.first(), Some(&(16_384, Some(50_000))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_download_goes_on_from_the_last_whole_chunk() {
+        let image = sample_image(50_000);
+        let dir = temp_dir("cut-once");
+        let (base, hits, ranges) =
+            serve_with(build_chunklist(&image, 8192), image.clone(), true, Fault::CutOnce(20_000)).await;
+        let assets = run(&base, &dir, &mut Vec::new()).await.unwrap();
+        assert_eq!(std::fs::read(&assets.dmg_path).unwrap(), image);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(ranges.lock().as_slice(), ["16384".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("busy");
+        let (base, hits, _) =
+            serve_with(build_chunklist(&image, 8192), image.clone(), true, Fault::Status("503 Busy", false)).await;
+        run(&base, &dir, &mut Vec::new()).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_download_that_never_gets_further_ends() {
+        let image = sample_image(50_000);
+        let dir = temp_dir("cut-at");
+        let (base, hits, _) =
+            serve_with(build_chunklist(&image, 8192), image.clone(), true, Fault::CutAt(20_000)).await;
+        let err = run(&base, &dir, &mut Vec::new()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("interrupted at byte"), "{err:#}");
+        assert_eq!(hits.load(Ordering::SeqCst), ATTEMPTS as usize);
+        let part = std::fs::read(dir.join("BaseSystem.dmg.part")).unwrap();
+        assert!(part.len() >= 16_384 && part[..] == image[..part.len()], "the next run goes on from here");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("refused");
+        let (base, hits, _) =
+            serve_with(build_chunklist(&image, 8192), image.clone(), true, Fault::Status("403 Forbidden", true)).await;
+        assert!(run(&base, &dir, &mut Vec::new()).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -368,7 +368,7 @@ pub struct DevicesConfig {
     /// Additional host USB devices to pass through by `vid:pid` hex format (e.g. ["05ac:12a8"]).
     #[serde(default)]
     pub usb_passthrough: Vec<String>,
-    /// Give iPhones and iPads (Apple `05ac:1290`-`05ac:12af`) to macOS automatically while it
+    /// Give iPhones and iPads (Apple `05ac:1290`-`05ac:12bf`) to macOS automatically while it
     /// runs, for Xcode and Finder. `wsm devices detach` keeps one on the host until unplugged.
     #[serde(default = "default_true")]
     pub auto_attach_ios: bool,
@@ -943,11 +943,56 @@ impl WsmConfig {
 
     /// Write the config atomically: the TOML goes to a temporary file next to `path`, is
     /// flushed to disk, and then replaces `path` with a rename. A crash or a full disk mid-write
-    /// leaves the previous file intact instead of a truncated one.
+    /// leaves the previous file intact instead of a truncated one. A `path` that is a link, as
+    /// into a dotfiles repository, stays one: the file it names is replaced.
     pub fn save(&self, path: &Path) -> Result<()> {
         let toml_str = toml::to_string_pretty(self)?;
-        write_file_atomically(path, toml_str.as_bytes())
+        write_file_atomically(&link_target(path), toml_str.as_bytes())
             .with_context(|| format!("failed to write config file {}", path.display()))
+    }
+}
+
+/// The file that `path` names through symbolic links, also one that does not exist yet. `path`
+/// itself where it is no link, or its links lead nowhere.
+fn link_target(path: &Path) -> PathBuf {
+    let mut target = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(next) = std::fs::read_link(&target) else {
+            return target;
+        };
+        // A relative link starts from the folder it is in.
+        target = target.parent().unwrap_or(Path::new("")).join(next);
+    }
+    path.to_path_buf()
+}
+
+/// `std::fs::rename`, which on Windows waits up to 30 seconds for a program that holds the file
+/// open, or one in the folder: a virus scanner reads just-written files for several seconds.
+pub fn rename_held(from: &Path, to: &Path) -> std::io::Result<()> {
+    // Windows never replaces a folder, and says "access denied" for that too.
+    if !cfg!(windows) || to.is_dir() {
+        return std::fs::rename(from, to);
+    }
+    retry_held(|| std::fs::rename(from, to), std::thread::sleep)
+}
+
+/// Repeat `rename` while Windows says that access is denied (5) or the file is in use (32, 33).
+fn retry_held(
+    mut rename: impl FnMut() -> std::io::Result<()>,
+    mut pause: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    use std::time::Duration;
+    let mut left = Duration::from_secs(30);
+    let mut wait = Duration::from_millis(100);
+    loop {
+        match rename() {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && !left.is_zero() => {
+                pause(wait);
+                left = left.saturating_sub(wait);
+                wait = (wait * 2).min(Duration::from_secs(1));
+            }
+            done => return done,
+        }
     }
 }
 
@@ -1198,6 +1243,98 @@ mod interop_default_tests {
         assert!(!set.guest.sync_time_zone);
         let empty: GuestConfig = toml::from_str("").unwrap();
         assert!(empty.sync_time_zone);
+    }
+
+    /// `false`: Windows makes links only for administrators or in its developer mode.
+    fn link(target: &Path, at: &Path) -> bool {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(target, at) {
+            eprintln!("skipped: {e}");
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn saving_through_a_link_keeps_the_link() {
+        let dir = std::env::temp_dir().join(format!("wsm-config-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let real = dir.join("dotfiles").join("wsm.toml");
+        let mut cfg = WsmConfig::default();
+        let mut saves = |path: &Path, file: &Path| {
+            cfg.vm.vcpus += 2;
+            cfg.save(path).unwrap();
+            assert_eq!(WsmConfig::load_or_default(file).unwrap().vm.vcpus, cfg.vm.vcpus);
+            std::fs::symlink_metadata(path).unwrap().is_symlink()
+        };
+        let plain = dir.join("plain.toml");
+        for _ in 0..2 {
+            assert!(!saves(&plain, &plain));
+        }
+        // The first save finds no file behind the link yet.
+        let (direct, relative) = (dir.join("direct.toml"), dir.join("relative.toml"));
+        let next = Path::new("direct.toml");
+        if link(&real, &direct) && link(next, &relative) {
+            for path in [&direct, &direct, &relative] {
+                assert!(saves(path, &real), "{path:?}");
+            }
+            assert!(std::fs::symlink_metadata(&direct).unwrap().is_symlink());
+            let round = dir.join("round.toml");
+            assert!(link(Path::new("round.toml"), &round));
+            assert_eq!(link_target(&round), round);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rename_waits_for_a_file_in_use_but_not_forever() {
+        use std::io::Error;
+        use std::time::Duration;
+        let attempt = |fails: u32, code: i32| {
+            let (mut tries, mut waited) = (0, Duration::ZERO);
+            let done = retry_held(
+                || {
+                    tries += 1;
+                    if tries > fails { Ok(()) } else { Err(Error::from_raw_os_error(code)) }
+                },
+                |pause| waited += pause,
+            );
+            (done.map_err(|e| e.raw_os_error()), tries, waited)
+        };
+        assert_eq!(attempt(0, 5), (Ok(()), 1, Duration::ZERO));
+        assert_eq!(attempt(2, 5), (Ok(()), 3, Duration::from_millis(300)));
+        assert_eq!(attempt(9, 2), (Err(Some(2)), 1, Duration::ZERO));
+        let (done, tries, waited) = attempt(u32::MAX, 32);
+        assert_eq!(done, Err(Some(32)));
+        assert!(tries < 40 && (30..32).contains(&waited.as_secs()), "{tries} {waited:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_moves_once_its_file_is_closed() {
+        let dir = std::env::temp_dir().join(format!("wsm-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (from, to) = (dir.join("new"), dir.join("now"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("qemu.exe"), b"x").unwrap();
+        let held = std::fs::File::open(from.join("qemu.exe")).unwrap();
+        assert!(std::fs::rename(&from, &to).is_err());
+        let scanner = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(held);
+        });
+        rename_held(&from, &to).unwrap();
+        scanner.join().unwrap();
+        assert!(to.join("qemu.exe").is_file());
+        // A folder in the way does not go away by waiting.
+        std::fs::create_dir_all(&from).unwrap();
+        let start = std::time::Instant::now();
+        assert!(rename_held(&from, &to).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

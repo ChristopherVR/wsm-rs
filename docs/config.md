@@ -29,6 +29,8 @@ wsm --config ./test.toml status
 wsm -d dev resources --cpus 4
 ```
 
+The file can be a symbolic link, for example into a dotfiles repository: commands that change a setting write to the file it names.
+
 Orchard also keeps runtime data (disk images, firmware, logs, caches, the agent token) in a separate data folder:
 
 | Host | Data folder |
@@ -198,7 +200,7 @@ Optional section; every key is optional. Usually changed with `wsm devices`; see
 | `webcam_passthrough` | boolean | `false` | Pass a USB webcam through. |
 | `webcam_usb` | string | none | The webcam's USB ID, `"vid:pid"`. |
 | `usb_passthrough` | list of strings | `[]` | More USB devices to pass through, each `"vid:pid"`. |
-| `auto_attach_ios` | boolean | `true` | Give iPhones and iPads (Apple `05ac:1290` to `05ac:12af`) to macOS automatically while it runs. See [iPhone and iPad](devices.md#iphone-and-ipad). |
+| `auto_attach_ios` | boolean | `true` | Give iPhones and iPads (Apple `05ac:1290` to `05ac:12bf`) to macOS automatically while it runs. See [iPhone and iPad](devices.md#iphone-and-ipad). |
 | `auto_attach_ios_recovery` | boolean | `false` | Also follow Apple devices into recovery (`05ac:1281`) and DFU (`05ac:1227`) mode, for restores from Finder in macOS. Only used when `auto_attach_ios` is on. |
 | `keep_on_host` | list of strings | `[]` | USB devices (`"vid:pid"`) that are never attached automatically. `wsm devices detach ID --keep-on-host` adds one. |
 

@@ -219,8 +219,11 @@ pub fn build_macos_qemu_command_with_graphics(
             _ => "q35,sata=off,memory-backend=ram,max-ram-below-4g=1G",
         };
         let ram_backend = if host_os == HostOs::Linux {
+            // QEMU fills the RAM before the first vCPU runs, so every CPU of the host can help.
+            // It lowers a number that is too high by itself.
+            let threads = std::thread::available_parallelism().map_or(vcpus as usize, |n| n.get());
             format!(
-                "memory-backend-memfd,id=ram,size={}M,share=on,prealloc=on,prealloc-threads={vcpus}",
+                "memory-backend-memfd,id=ram,size={}M,share=on,prealloc=on,prealloc-threads={threads}",
                 config.vm.memory_mb
             )
         } else {
@@ -390,8 +393,12 @@ pub fn build_macos_qemu_command_with_graphics(
 
     // While Apple's installer writes tens of GiB, macOS's flushes (0.2 s each on a Windows
     // drive) are the slowest part, and only a power cut on the host could make them matter: the
-    // install would start over. From the first-boot setup on, flushes reach the drive.
-    let installing = wsm_core::setup_state::install_media_wanted(&config.data_dir()) == Some(true);
+    // install would start over. From the first-boot setup on, flushes reach the drive. So they do
+    // when no `wsm install-os` is at work: after one that failed, or was closed 15 minutes ago,
+    // the user may finish by hand and keep files there. A QEMU that runs at that moment stays as
+    // it is until it stops.
+    let installing = wsm_core::setup_state::setup_in_progress(&config.data_dir())
+        && wsm_core::setup_state::install_media_wanted(&config.data_dir()) == Some(true);
     let cache = if installing { "unsafe" } else { "writeback" };
     let keeps_trimmed = use_reims_vgpu
         || match hypervisor {
@@ -564,7 +571,10 @@ pub fn build_macos_qemu_command_with_graphics(
         if use_reims_vgpu {
             args.extend([
                 "-audiodev".into(),
-                audiodev.into(),
+                // macOS plays 32-bit float at 48 kHz. QEMU's default turns that into 16 bit at
+                // 44.1 kHz, which cuts loud samples, and the host converts it again (after
+                // reims-vgpu 131a1de79).
+                format!("{audiodev},out.fixed-settings=off,in.fixed-settings=off"),
                 "-device".into(),
                 "virtio-sound-pci,id=audio,audiodev=audio0,addr=0x7,streams=1".into(),
             ]);
@@ -865,7 +875,7 @@ mod tests {
         assert!(cmd.contains("isa-applesmc,osk=<apple-smc-key>"), "key must be masked: {cmd}");
         assert!(spec.args.iter().any(|a| a.starts_with("isa-applesmc,osk=") && !a.contains('<')));
         assert!(!cmd.contains("virtio-balloon-pci"));
-        assert!(cmd.contains("dsound,id=audio0"));
+        assert!(cmd.contains("-audiodev dsound,id=audio0 "), "{cmd}");
         assert!(!cmd.contains("iothread"), "slower on Windows: {cmd}");
         assert!(cmd.contains("hostfwd=tcp:127.0.0.1:4444-:4444"));
         let qmp = &spec.args[spec.args.iter().position(|a| a == "-qmp").unwrap() + 1];
@@ -951,12 +961,29 @@ mod tests {
         assert!(cmd.contains("-accel whpx"));
         assert!(cmd.contains("reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,resolution=1920x1080"));
         assert!(cmd.contains("-vnc 127.0.0.1:0,display=gfx"));
+        assert!(cmd.contains("-audiodev dsound,id=audio0,out.fixed-settings=off,in.fixed-settings=off "), "{cmd}");
         assert!(cmd.contains("virtio-sound-pci,id=audio,audiodev=audio0,addr=0x7,streams=1"));
+        assert!(!cmd.contains("prealloc"));
         assert!(cmd.contains("memory-backend-ram,id=ram"));
         assert!(cmd.contains("max-ram-below-4g=1G"));
         assert!(cmd.contains("discard=unmap,discard-no-unref=on,detect-zeroes=unmap,l2-cache-size=32M"));
         assert!(cmd.contains("qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=8,p3=8"));
         assert!(!cmd.contains("virtio-balloon-pci"));
+    }
+
+    #[test]
+    fn generates_linux_kvm_reims_vgpu_command() {
+        let rom = std::env::temp_dir().join(format!("wsm_test_reims_linux_{}.rom", std::process::id()));
+        std::fs::write(&rom, b"ROM").unwrap();
+        let mut cfg = WsmConfig::default();
+        cfg.vm.reims_rom = Some(rom.clone());
+        cfg.vm.vcpus = 2;
+        let cmd = build_macos_qemu_command(&cfg, HostOs::Linux, HypervisorKind::Kvm).to_command_line();
+        let _ = std::fs::remove_file(&rom);
+        let cpus = std::thread::available_parallelism().unwrap();
+        assert!(cmd.contains(&format!("prealloc=on,prealloc-threads={cpus} ")), "{cmd}");
+        let own = "id=audio0,out.fixed-settings=off,in.fixed-settings=off ";
+        assert!(cmd.contains(&format!("pipewire,{own}")) || cmd.contains(&format!("none,{own}")), "{cmd}");
     }
 
     #[test]
@@ -1137,12 +1164,22 @@ mod tests {
         cfg.vm.disk_bus = DiskBus::Virtio;
         // An install in progress keeps the recovery image although the disk already grew.
         let mut st = SetupState::new(SetupMode::Automatic, "sequoia", 80, 1);
-        st.enter(SetupStage::Installing, 2);
+        st.enter(SetupStage::Installing, wsm_core::setup_state::unix_now());
         save(&dir, &st).unwrap();
         assert_eq!(select_install_media_in(&cfg, &dir), Some(img.clone()));
         let cmd = command(&cfg);
         assert!(cmd.contains("id=MacHDD,if=none,format=qcow2,cache=unsafe,"), "{cmd}");
         assert!(cmd.contains(SATA_DISK_MODEL) && !cmd.contains("virtio-blk-pci"), "{cmd}");
+        // It stays after a failure or an abandoned run, but then the user may work in macOS.
+        st.fail("no space", None, wsm_core::setup_state::unix_now());
+        save(&dir, &st).unwrap();
+        for _ in 0..2 {
+            let cmd = command(&cfg);
+            assert!(cmd.contains("id=MacHDD,if=none,format=qcow2,cache=writeback,"), "{cmd}");
+            assert!(cmd.contains("drive=MacRecovery"), "{cmd}");
+            st.enter(SetupStage::Installing, 2);
+            save(&dir, &st).unwrap();
+        }
         // From the first-boot setup on, it is gone, and what macOS flushes reaches the drive.
         st.enter(SetupStage::FirstBootSetup, 3);
         save(&dir, &st).unwrap();

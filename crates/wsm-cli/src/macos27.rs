@@ -1197,6 +1197,7 @@ async fn build(
     state.save(&paths.state)?;
 
     let guest = Guest::new(&config, admin_password(password)?);
+    let _awake = crate::awake::hold();
     if start > 0 && config.vm.opencore_image == paths.recovery_opencore {
         bail!("{}", tr!("select 'wsm macos27 boot-image system' before resuming the build"));
     }

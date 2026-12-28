@@ -4,6 +4,7 @@ mod cli_help;
 mod agent_client;
 mod airdrop;
 mod apple_id;
+mod awake;
 mod browser;
 mod wsl_store;
 #[cfg(any(windows, target_os = "linux"))]
@@ -2428,6 +2429,8 @@ async fn cmd_install_os(
     if !opts.manual {
         ensure_macos_license_accepted(&data_dir, macos_release, opts.accept_macos_license)?;
     }
+    // The downloads and the installation take an hour or more, with nobody at the PC.
+    let awake = awake::hold();
 
     let release = requested;
     let supplied = if let Some(path) = opts.installer.as_deref() {
@@ -2562,6 +2565,8 @@ async fn cmd_install_os(
     let disk_gb = qemu_img_virtual_gb(&qemu_img, disk_path).unwrap_or(disk_gb);
 
     if opts.manual {
+        // From here on, the user is at the PC.
+        drop(awake);
         // The guided path keeps the older rule (recovery attached while the disk is small).
         let _ = std::fs::remove_file(setup_state::setup_state_path(&data_dir));
         let _ = std::fs::remove_file(setup_state::setup_stick_path(&data_dir));
@@ -2776,6 +2781,7 @@ async fn cmd_repair(config: WsmConfig, cfg_path: &Path) -> Result<()> {
         anyhow::bail!(
             "{}", tr!("{} does not hold an installed macOS yet; run `wsm install-os` first", config.vm.disk_image.display()));
     }
+    let _awake = awake::hold();
     let now = setup_state::unix_now();
     let previous = setup_state::load(&data_dir).unwrap_or(None);
     let mut state = SetupState::new(SetupMode::Repair, "", 0, now);

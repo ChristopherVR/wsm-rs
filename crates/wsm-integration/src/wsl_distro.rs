@@ -200,6 +200,10 @@ async fn download_rootfs(dir: &Path, msg: FormatMessage) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Copy `$1` to `$2`. The copy is on the drive before it gets its name, and the name before the
+/// script ends: `wsm wsl move-disk --delete-original` deletes the only other copy right after.
+const COPY: &str = "set -e; mkdir -p \"$(dirname \"$2\")\"; cp --sparse=always \"$1\" \"$2.part\" 2>/dev/null || cp \"$1\" \"$2.part\"; sync; mv \"$2.part\" \"$2\"; sync";
+
 /// Copy `src` (any Windows path) into the distribution's store as `rel` (`images/macos.qcow2`)
 /// with Linux `cp`, and return its Windows path. Copies over WSL's file sharing at most once.
 pub fn copy_into_store(src: &Path, rel: &str) -> Result<PathBuf> {
@@ -209,10 +213,9 @@ pub fn copy_into_store(src: &Path, rel: &str) -> Result<PathBuf> {
 pub fn copy_into_store_with(src: &Path, rel: &str, msg: FormatMessage) -> Result<PathBuf> {
     ensure!(!rel.contains("..") && !rel.starts_with('/'), "{}", msg("invalid storage path: {}", &[&rel]));
     let dest = format!("{STORE_LINUX}/{rel}");
-    let script = "set -e; mkdir -p \"$(dirname \"$2\")\"; cp --sparse=always \"$1\" \"$2.part\" 2>/dev/null || cp \"$1\" \"$2.part\"; mv \"$2.part\" \"$2\"";
     run(
         Command::new("wsl.exe")
-            .args(["-d", DISTRO, "-u", "root", "-e", "sh", "-c", script, "orchard-copy"])
+            .args(["-d", DISTRO, "-u", "root", "-e", "sh", "-c", COPY, "orchard-copy"])
             .arg(wsl::linux_path(src))
             .arg(&dest),
         &msg("could not copy the file to the WSL distribution", &[]),
@@ -247,6 +250,27 @@ mod tests {
         assert_eq!(err.unwrap_err().to_string(), format!("Path [{rel}]"));
         let err = copy_into_store(source, rel);
         assert_eq!(err.unwrap_err().to_string(), format!("invalid storage path: {rel}"));
+    }
+
+    #[test]
+    fn a_copy_is_on_the_drive_before_it_counts() {
+        let steps: Vec<&str> = COPY.split("; ").collect();
+        assert_eq!(steps[steps.len() - 3..], ["sync", "mv \"$2.part\" \"$2\"", "sync"]);
+        assert_eq!(steps[0], "set -e", "a failed copy or sync must not reach the mv");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_copy_script_copies() {
+        let dir = std::env::temp_dir().join(format!("wsm-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("a b.qcow2"), dir.join("images").join("macos.qcow2"));
+        let copy = || Command::new("sh").args(["-c", COPY, "orchard-copy"]).arg(&src).arg(&dst).status().unwrap();
+        assert!(!copy().success() && !dst.exists());
+        std::fs::write(&src, b"disk").unwrap();
+        assert!(copy().success());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"disk");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

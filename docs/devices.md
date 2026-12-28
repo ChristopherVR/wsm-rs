@@ -95,7 +95,7 @@ wsm devices detach 1050:0407
 
 For Xcode (run on device, "Devices and Simulators"), Finder sync and backups, Orchard gives iPhones and iPads to macOS like a USB cable to a Mac:
 
-- While macOS runs, `wsmd` checks every 3 seconds for Apple devices in normal mode (USB IDs `05ac:1290` to `05ac:12af`) and attaches each one it finds. The phone then shows up in macOS as if it was plugged into a Mac.
+- While macOS runs, `wsmd` checks every 3 seconds for Apple devices in normal mode (USB IDs `05ac:1290` to `05ac:12bf`) and attaches each one it finds. The phone then shows up in macOS as if it was plugged into a Mac.
 - The phone resets and comes back during "Trust This Computer", after unlock prompts, and when it switches to the mode Xcode uses. QEMU matches it by vendor and product ID only, so it follows the phone without a new attach. Two identical models are told apart by the USB port they are plugged into.
 - `wsm devices detach 05ac:12a8` gives the phone back to the host until you unplug it. `wsm devices attach 05ac:12a8` hands it to macOS again.
 - If QEMU refuses a phone three times, `wsmd` stops trying until it is unplugged and plugged in again; `wsm devices list` shows the error and what to check.

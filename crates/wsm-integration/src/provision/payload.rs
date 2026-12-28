@@ -496,6 +496,79 @@ mod tests {
         assert!(!SETUP_SCRIPT.contains('\u{2014}'), "no em-dash");
     }
 
+    /// Runs `call` after the setup script and `stubs` in a real shell, with `V` a new folder.
+    /// Returns the exit status, the folder and the paths `chflags` got below it.
+    #[cfg(unix)]
+    fn run_setup_script(name: &str, stubs: &str, call: &str) -> (Option<i32>, std::path::PathBuf, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("wsm-setup-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("vol").join("Applications")).unwrap();
+        std::fs::create_dir_all(dir.join("vol").join("Library")).unwrap();
+        let script = dir.join(STEPS_FILE);
+        std::fs::write(&script, SETUP_SCRIPT).unwrap();
+        let run = format!(
+            ". '{}'; V='{}'; orchard_pick_target() {{ :; }}\nchflags() {{ echo \"$@\" >> '{}'; false; }}\n{stubs}\n{call}",
+            script.display(),
+            dir.join("vol").display(),
+            dir.join("flags").display()
+        );
+        let status = std::process::Command::new("bash").arg("-c").arg(run).status().unwrap();
+        let log = std::fs::read_to_string(dir.join("flags")).unwrap_or_default();
+        let root = dir.join("vol").display().to_string();
+        let paths = log.lines().map(|l| l.replace(&root, "V")).collect();
+        (status.code(), dir, paths)
+    }
+
+    /// Stands in for an attached package disk of 9 bytes and for the tools that copy and expand it.
+    #[cfg(unix)]
+    const INSTALLER_STUBS: &str = r#"
+diskutil() { echo '/dev/disk9 (internal):'; }
+orchard_size_bytes() { echo 512; }
+dd() { case "$*" in *of=*) : > "$P" ;; *) printf 'pkg-bytes' ;; esac; }
+stat() { wc -c < "$3" | tr -d ' '; }
+installer() {
+    mkdir -p "$V/Applications/Install macOS Ventura.app/Contents/Resources"
+    touch "$V/Applications/Install macOS Ventura.app/Contents/Resources/startosinstall"
+    chmod 755 "$V/Applications/Install macOS Ventura.app/Contents/Resources/startosinstall"
+}"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_copy_leaves_no_restricted_folders() {
+        let cleared = ["norestricted V", "norestricted V/Applications", "norestricted V/Library"];
+        // The second call finds the app expanded. A `chflags` that fails does not fail the step.
+        for call in ["orchard_stage_installer 9", "orchard_stage_installer 9 && : > \"$V/../flags\"; orchard_stage_installer 9"] {
+            let (code, dir, paths) = run_setup_script("stage", INSTALLER_STUBS, call);
+            assert_eq!(code, Some(0), "{call}");
+            assert_eq!(paths, cleared, "{call}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_clears_the_restricted_flag_on_macos_13_only() {
+        let call = |version: &str| {
+            let stubs = format!(
+                "orchard_find_data_volume() {{ D=$V; }}\ndefaults() {{ echo {version}; }}\nmkdir -p \"$V/Users/orchard\"; \
+                 P=\"$V/..\"; echo orchard > \"$P/user\"; touch \"$P/password\" \"$P/kcpassword\""
+            );
+            // It stops right after: there is no local directory.
+            let (code, dir, paths) = run_setup_script("repair", &stubs, "orchard_offline_setup \"$P\"");
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(code, Some(1));
+            paths
+        };
+        assert_eq!(call("13.7.8"), [
+            "norestricted V",
+            "norestricted V/Applications",
+            "norestricted V/Library",
+            "norestricted V/Users",
+            "-R norestricted V/Users/orchard",
+        ]);
+        assert!(call("14.8").is_empty() && call("26.1").is_empty());
+    }
+
     /// `wsm repair` on a signed-in account: dscl asks for the old password on the terminal
     /// unless it is given, and nothing answers there.
     #[test]

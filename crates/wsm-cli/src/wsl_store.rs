@@ -150,6 +150,9 @@ async fn move_disk(mut config: WsmConfig, cfg_path: &Path, delete_original: bool
     if !matches!(crate::wsl::instance_state(&config).await, VmState::Stopped | VmState::Error) {
         bail!("{}", tr!("shut macOS down first (`wsm --shutdown`)"));
     }
+    // What macOS writes to the original from here on would be missing in the copy.
+    let hold = crate::parity::hold_disk(&disk)?;
+    let _awake = crate::awake::hold();
     ensure_distro(false).await?;
     let size = std::fs::metadata(&disk).map(|m| m.len()).unwrap_or(0);
     let name = disk.file_name().and_then(|n| n.to_str()).unwrap_or("macos.qcow2").to_string();
@@ -172,6 +175,7 @@ async fn move_disk(mut config: WsmConfig, cfg_path: &Path, delete_original: bool
     config.save(cfg_path)?;
     // wsmd re-reads the config when it starts.
     let _ = wsm_daemon::send_daemon_request(&config.daemon.control_addr, &wsm_daemon::DaemonRequest::Shutdown).await;
+    drop(hold);
     if delete_original {
         std::fs::remove_file(&disk).with_context(|| tr!("could not delete {}", disk.display()))?;
         println!("{}", tr!("Deleted {}.", disk.display()));

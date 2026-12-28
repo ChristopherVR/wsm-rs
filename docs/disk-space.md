@@ -48,15 +48,19 @@ wsm --shutdown
 wsm resources --disk-gb 160
 ```
 
-This changes only the size of the disk, not what the image takes on the host. macOS uses the new space after you run these commands in its Terminal, with the numbers the first one shows (Orchard prints them too):
+This changes only the size of the disk, not what the image takes on the host. macOS uses the new space after you run these commands in one Terminal window in macOS, one at a time (Orchard prints them too):
 
 ```bash
-diskutil list                             # note the names of the macOS disk and its APFS container's partition
-sudo diskutil repairDisk disk0            # the disk: updates its partition table to the new size
-diskutil apfs resizeContainer disk0s2 0   # the partition: 0 means all free space
+D=$(diskutil info / | awk '/Physical Store/ {print $NF}'); echo $D
+diskutil repairDisk ${D%s*}
+diskutil apfs resizeContainer $D 0
 ```
 
-A disk can only grow. Make a backup first if macOS holds anything you cannot replace (`wsm --export`): growing the image is tested, the commands in macOS come from reims-vgpu and have not been tried in Orchard yet.
+1. Finds the partition that macOS is on, such as `disk1s2`. The number can change between starts.
+2. Fits the partition map to the new size of the disk. It warns that it may erase a small partition: answer `y`.
+3. Gives macOS the space. Without step 2, it changes nothing, although it says that it finished.
+
+A disk can only grow. Make a backup first if macOS holds anything you cannot replace (`wsm --export`): growing the image is tested. The commands in macOS come from reims-vgpu, whose developers ran such commands on macOS 26.7.2, and have not been tried in Orchard yet.
 
 `wsm setup --disk-image <path>` points an instance at a different, existing disk instead.
 
@@ -97,7 +101,10 @@ What it does:
 
 1. Refuses to run unless the VM is stopped (it checks both `wsmd` and the agent; a paused VM counts as running).
 2. Converts the disk with `qemu-img convert` into a new file next to it (`macos.compact.qcow2`), skipping unallocated and all-zero blocks and compressing the data with zstd.
-3. Verifies the new file with `qemu-img check`, then replaces the original and prints the size before and after.
+3. Verifies the new file with `qemu-img check` and waits until it is on the drive itself, so that a power cut cannot leave you without a whole disk.
+4. Replaces the original and prints the size before and after. If the original changed or macOS started in the meantime, it stays.
+
+While it runs, macOS cannot start from this disk, and the PC does not go to sleep by itself.
 
 Things to know:
 

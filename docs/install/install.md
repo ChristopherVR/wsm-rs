@@ -171,7 +171,7 @@ wsm install-os --macos tahoe
 6. When macOS has installed, it starts the disk's own Recovery once more and sets macOS up offline: the account `orchard` with a random password, automatic login, no password for `sudo`, every Setup Assistant screen marked as seen, and orchard-agent with its token.
 7. Starts macOS and waits until orchard-agent answers from the signed-in desktop.
 
-It prints the stage, percent and elapsed time as it goes, for example `[Installing macOS] 61% (installing, disk 14.2 GiB) - 42m10s`. The whole install takes about 1 to 2 hours, mostly Apple's download. Leave the VM's keyboard alone while Orchard types into Recovery (`wsm view` shows the screen). `wsm status` shows the progress from another terminal, and everything is logged to `logs/provision.log` in the data folder.
+It prints the stage, percent and elapsed time as it goes, for example `[Installing macOS] 61% (installing, disk 14.2 GiB) - 42m10s`. The whole install takes about 1 to 2 hours, mostly Apple's download. The PC does not go to sleep by itself meanwhile, but closing the lid still works as usual. Leave the VM's keyboard alone while Orchard types into Recovery (`wsm view` shows the screen). `wsm status` shows the progress from another terminal, and everything is logged to `logs/provision.log` in the data folder.
 
 If a stage fails, `wsm install-os` stops with the reason, saves the screen as `logs/failure-screen.png` and keeps its progress in `runtime/setup-state.json`. Run `wsm install-os` again to continue from that stage (it does not erase an installed disk again).
 
@@ -215,7 +215,7 @@ When the macOS Recovery for your release has no command-line installer, Orchard 
 
 ### `wsm repair`
 
-`wsm repair` redoes only the first-boot setup on a disk that already holds macOS: it restarts macOS into the disk's Recovery and writes the `orchard` account (same password), automatic login, the Setup Assistant settings and orchard-agent again, then waits for the agent. Use it when macOS stops at Setup Assistant or the login window, or the agent is broken. Save your work in macOS first: the VM restarts.
+`wsm repair` redoes only the first-boot setup on a disk that already holds macOS: it restarts macOS into the disk's Recovery and writes the `orchard` account (same password), automatic login, the Setup Assistant settings and orchard-agent again, then waits for the agent. Use it when macOS stops at Setup Assistant or the login window, or the agent is broken. On macOS 13 it also takes off the protection that Apple's installer left on folders such as `/Users` when an older Orchard installed it from the full installer. Save your work in macOS first: the VM restarts.
 
 `--macos` accepts `tahoe` (26), `sequoia` (15), `sonoma` (14), `ventura` (13) and `monterey` (12), by name or number. The default is `tahoe`. See [macOS versions and the Apple SMC key](macos-versions.md).
 

@@ -24,8 +24,9 @@ use crate::qmp::{QmpClient, QmpError};
 
 /// Apple's USB vendor ID.
 pub const APPLE_VENDOR_ID: u16 = 0x05ac;
-/// Apple product IDs of an iPhone, iPad or iPod touch in normal mode (same range as WSM).
-pub const IOS_PRODUCT_IDS: std::ops::RangeInclusive<u16> = 0x1290..=0x12af;
+/// Apple product IDs of an iPhone, iPad or iPod touch in normal mode (the range of usbmuxd's
+/// udev rule).
+pub const IOS_PRODUCT_IDS: std::ops::RangeInclusive<u16> = 0x1290..=0x12bf;
 /// Apple product IDs of a device in recovery mode (0x1281) or DFU mode (0x1227).
 pub const APPLE_RESTORE_PRODUCT_IDS: [u16; 2] = [0x1281, 0x1227];
 /// Attach attempts per device and QEMU process before giving up until the device is replugged.
@@ -794,8 +795,10 @@ mod tests {
     fn ios_range_boundaries() {
         assert!(!is_ios_device(UsbId::new(0x05ac, 0x128f)));
         assert!(is_ios_device(UsbId::new(0x05ac, 0x1290)));
-        assert!(is_ios_device(UsbId::new(0x05ac, 0x12af)));
-        assert!(!is_ios_device(UsbId::new(0x05ac, 0x12b0)));
+        for newer in [0x12af, 0x12b0, 0x12bf] {
+            assert!(is_ios_device(UsbId::new(0x05ac, newer)), "{newer:04x}");
+        }
+        assert!(!is_ios_device(UsbId::new(0x05ac, 0x12c0)));
         assert!(!is_ios_device(UsbId::new(0x1234, 0x12a8)));
         assert!(is_apple_restore_mode(UsbId::new(0x05ac, 0x1281)));
         assert!(is_apple_restore_mode(UsbId::new(0x05ac, 0x1227)));

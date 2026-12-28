@@ -67,6 +67,17 @@ orchard_pick_target() {
     [ -n "$V" ]
 }
 
+# Take the `restricted` flag off each path that exists. macOS 13's `installer` sets it on the
+# volume it writes a package to, and new folders inherit it: System Integrity Protection then lets
+# nobody write to the installed system's /Users, /Applications or /Volumes (after reims-util
+# 03cc8f5d2). Where the flag is not set, this changes nothing.
+orchard_clear_restricted() {
+    for r in "$@"; do
+        [ -e "$r" ] && chflags norestricted "$r" 2>/dev/null
+    done
+    orchard_log "cleared the restricted flag"
+}
+
 # Apple's full installer, downloaded once on the host by `wsm install-os` and attached as a raw
 # disk of exactly $1 bytes (rounded up to a sector): copy it to Macintosh HD and expand it there,
 # so the installation needs no download. `installer` checks the package's Apple signature and
@@ -84,7 +95,10 @@ orchard_stage_installer() {
     done
     [ -n "$S" ] || { orchard_log "the installer disk ($N bytes) is not attached"; return 3; }
     for a in "$V"/Applications/Install\ macOS*.app; do
-        [ -f "$a/Contents/SharedSupport/SharedSupport.dmg" ] && { orchard_log "already expanded: $a"; return 0; }
+        [ -f "$a/Contents/SharedSupport/SharedSupport.dmg" ] || continue
+        orchard_clear_restricted "$V" "$V/Applications" "$V/Library"
+        orchard_log "already expanded: $a"
+        return 0
     done
     P="$V/OrchardInstallAssistant.pkg"
     orchard_log "copying $N bytes from $S"
@@ -109,6 +123,7 @@ orchard_stage_installer() {
     chmod 644 "$D/SharedSupport.dmg"
     rm -f "$P"
     [ "$(stat -f %z "$D/SharedSupport.dmg")" = "$N" ] || { orchard_log "SharedSupport.dmg has the wrong size"; return 1; }
+    orchard_clear_restricted "$V" "$V/Applications" "$V/Library"
     orchard_log "ready: $A"
 }
 
@@ -179,6 +194,13 @@ orchard_offline_setup() {
     U=$(cat "$P/user")
     PW=$(cat "$P/password")
     case "$U" in ''|*[!a-z0-9_]*) orchard_log "bad user name"; return 1 ;; esac
+    # A macOS 13 installed before orchard_stage_installer cleared the flag. All that is in the
+    # home folder inherited it too.
+    case "$VER" in 13.*)
+        orchard_clear_restricted "$D" "$D/Applications" "$D/Library" "$D/Users" "$D/Volumes" "$D/private" \
+            "$D/cores" "$D/home" "$D/mnt" "$D/opt" "$D/sw"
+        [ -d "$D/Users/$U" ] && chflags -R norestricted "$D/Users/$U" 2>/dev/null ;;
+    esac
     DS="$D/private/var/db/dslocal/nodes/Default"
     [ -d "$DS" ] || { orchard_log "no local directory at $DS"; return 1; }
 

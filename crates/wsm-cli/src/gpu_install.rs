@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use wsm_core::config::WsmConfig;
+use wsm_core::config::{WsmConfig, rename_held};
 
 /// The device reims-vgpu's QEMU must have.
 const DEVICE: &str = "reims-graphics-pci";
@@ -148,17 +148,32 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 /// Replace `dst` with a copy of `src`, through a sibling folder, so a failed copy leaves the
 /// old one in place.
 fn replace_dir(src: &Path, dst: &Path) -> Result<()> {
+    replace_dir_with(src, dst, rename_held)
+}
+
+fn replace_dir_with(src: &Path, dst: &Path, rename: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<()> {
     let staging = dst.with_extension("new");
     let old = dst.with_extension("old");
+    // A run that was cut off between the two moves below.
+    if !dst.exists() && old.exists() {
+        rename(&old, dst)?;
+    }
     let _ = std::fs::remove_dir_all(&staging);
     copy_tree(src, &staging)?;
     let _ = std::fs::remove_dir_all(&old);
-    if dst.exists() {
-        std::fs::rename(dst, &old).with_context(|| {
-            tr!("could not replace {} (is macOS still running? Run `wsm shutdown` first)", dst.display())
+    let replaces = dst.exists();
+    if replaces {
+        rename(dst, &old).with_context(|| {
+            tr!("could not replace {} (is macOS still running, or another program using a file in it? Run `wsm shutdown` first)", dst.display())
         })?;
     }
-    std::fs::rename(&staging, dst)?;
+    if let Err(e) = rename(&staging, dst) {
+        if replaces && rename(&old, dst).is_err() {
+            bail!("{}", tr!("could not put the new files at {}: {}. The previous ones are in {}: run the command again to bring them back.", dst.display(), e, old.display()));
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        bail!("{}", tr!("could not put the new files at {}: {}. Another program, often antivirus, may still read them. Nothing was replaced: try again.", dst.display(), e));
+    }
     let _ = std::fs::remove_dir_all(&old);
     Ok(())
 }
@@ -407,6 +422,25 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("bin").join("q")).unwrap(), b"new");
         assert!(!dst.join("stale").exists());
         assert!(!base.join("qemu.new").exists() && !base.join("qemu.old").exists());
+
+        // The new folder cannot be moved: the one in place stays.
+        std::fs::write(src.join("bin").join("q"), b"newer").unwrap();
+        let held = |from: &Path, to: &Path| {
+            if from.ends_with("qemu.new") { Err(std::io::Error::other("held")) } else { std::fs::rename(from, to) }
+        };
+        let err = replace_dir_with(&src, &dst, held).unwrap_err().to_string();
+        assert!(err.contains("held"), "{err}");
+        assert_eq!(std::fs::read(dst.join("bin").join("q")).unwrap(), b"new");
+        assert!(!base.join("qemu.new").exists() && !base.join("qemu.old").exists());
+
+        // Nor can the old one be moved back. The next run does it, even if it cannot copy.
+        let stuck = |from: &Path, to: &Path| {
+            if to.ends_with("qemu") { Err(std::io::Error::other("held")) } else { std::fs::rename(from, to) }
+        };
+        let err = replace_dir_with(&src, &dst, stuck).unwrap_err().to_string();
+        assert!(err.contains("qemu.old") && !dst.exists(), "{err}");
+        assert!(replace_dir(&base.join("missing"), &dst).is_err());
+        assert_eq!(std::fs::read(dst.join("bin").join("q")).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

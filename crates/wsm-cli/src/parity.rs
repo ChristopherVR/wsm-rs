@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use wsm_core::config::rename_held;
 use wsm_core::{WsmConfig, default_data_dir, detect_host_capabilities};
 use wsm_gpu::probe_vulkan;
 use wsm_hypervisor::build_macos_qemu_command;
@@ -433,10 +434,10 @@ fn reg_set_hkcu(subkey: &str, value_name: &str, data: &str) -> Result<()> {
     Ok(())
 }
 
-/// Compact `macos.qcow2` with zstd compression while the VM is stopped (WSM `RuntimeHost::compact` parity).
-pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
-    // The agent does not answer while macOS is paused or booting, and QEMU on Windows does
-    // not lock its disk image, so ask wsmd for the real VM state before rewriting the disk.
+/// Fail unless macOS is shut down.
+fn ensure_stopped_for_compact(config: &WsmConfig) -> Result<()> {
+    // The agent does not answer while macOS is paused or booting, so ask wsmd for the real VM
+    // state too.
     if let Some(state) = daemon_vm_state(&config.daemon.control_addr)
         && state != "Stopped"
         && state != "Error"
@@ -447,11 +448,19 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
     if agent.ping() {
         bail!("{}", tr!("the macOS runtime is still running. Run `wsm stop` before `wsm compact`."));
     }
+    Ok(())
+}
 
+/// Compact `macos.qcow2` with zstd compression while the VM is stopped (WSM `RuntimeHost::compact` parity).
+pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
+    ensure_stopped_for_compact(config)?;
     let disk = &config.vm.disk_image;
     if !disk.is_file() {
         bail!("{}", tr!("macOS disk image not found at {}", disk.display()));
     }
+    let hold = hold_disk(disk)?;
+    let unchanged = disk_stamp(disk)?;
+    let _awake = crate::awake::hold();
     // A sparse image takes less room on the drive than its length says.
     let before = wsm_hypervisor::qcow2::size_on_drive(disk)?;
     let qimg = find_qemu_img(config)?;
@@ -495,12 +504,38 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
         bail!("{}", tr!("compacted image failed integrity check"));
     }
 
+    // qemu-img leaves its output in the PC's memory. The original goes only once the new disk is
+    // on the drive, or a power cut could leave neither.
+    println!("{}", tr!("Writing the compacted disk to the drive..."));
+    if let Err(e) = flush_to_drive(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("{}", tr!("could not write the compacted disk to the drive, so the original stays: {}", e));
+    }
+    // The hold does not reach a QEMU on Linux or in WSL.
+    if disk_stamp(disk)? != unchanged {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("{}", tr!("the macOS disk changed while it was compacted, so it was not replaced. Shut macOS down and try again."));
+    }
+    // Nor does the stamp tell of a macOS that started during the check above and wrote nothing
+    // yet. It would go on with the file that is deleted below.
+    if let Err(e) = ensure_stopped_for_compact(config) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(disk, &old).context(tr!("failed to move original disk aside (is it in use?)"))?;
-    if let Err(e) = std::fs::rename(&tmp, disk) {
-        let _ = std::fs::rename(&old, disk);
+    rename_held(disk, &old).context(tr!("failed to move original disk aside (is it in use?)"))?;
+    if let Err(e) = rename_held(&tmp, disk) {
+        if rename_held(&old, disk).is_err() {
+            bail!("{}", tr!("failed to put compacted disk into place: {}. The original disk is now {}: rename it to {}.", e, old.display(), disk.display()));
+        }
         bail!("{}", tr!("failed to put compacted disk into place: {}", e));
     }
+    #[cfg(unix)]
+    if let Some(dir) = disk.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    drop(hold);
     let _ = std::fs::remove_file(&old);
 
     let after = wsm_hypervisor::qcow2::size_on_drive(disk)?;
@@ -510,10 +545,70 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
     Ok(())
 }
 
+/// Wait until everything written to `path` is on the drive itself.
+fn flush_to_drive(path: &Path) -> std::io::Result<()> {
+    // Windows flushes only a file that is open for writing.
+    std::fs::File::options().write(true).open(path)?.sync_all()
+}
+
+/// The length and the time of the last change of `disk`.
+fn disk_stamp(disk: &Path) -> std::io::Result<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(disk)?;
+    Ok((meta.len(), meta.modified()?))
+}
+
+/// Keep `disk` for this command until the file is dropped: on Windows no program can open it for
+/// writing, and nowhere can a second `wsm compact` hold it. It can still be read and renamed. On
+/// Linux, QEMU's own locks keep macOS off a disk that qemu-img reads.
+pub fn hold_disk(disk: &Path) -> Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        options.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0);
+    }
+    const SHARING_VIOLATION: i32 = 32;
+    let file = match options.open(disk) {
+        Err(e) if cfg!(windows) && e.raw_os_error() == Some(SHARING_VIOLATION) => None,
+        opened => Some(opened.with_context(|| tr!("failed to read {}", disk.display()))?),
+    };
+    file.filter(lock_for_compact)
+        .with_context(|| tr!("{} is in use, by macOS or another `wsm compact`. Try again when it has stopped.", disk.display()))
+}
+
+/// `false` when another `wsm compact` has the lock. A file system without locks does without.
+#[cfg(unix)]
+fn lock_for_compact(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for as long as `file` is borrowed.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    locked == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock
+}
+
+#[cfg(windows)]
+fn lock_for_compact(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+    use windows::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    use windows::Win32::System::IO::OVERLAPPED;
+    // One byte far behind the end of any image: nobody can read a locked byte.
+    let mut at = OVERLAPPED::default();
+    at.Anonymous.Anonymous.OffsetHigh = i32::MAX as u32;
+    // SAFETY: the handle is open for as long as `file` is borrowed, and the call does not wait.
+    let locked = unsafe {
+        LockFileEx(HANDLE(file.as_raw_handle()), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, None, 1, 0, &mut at)
+    };
+    !locked.is_err_and(|e| e.code() == ERROR_LOCK_VIOLATION.to_hresult())
+}
+
 /// What to run in macOS for it to use the space its disk grew by (after reims-ctl's `resize`).
-const USE_GROWN_DISK: &str = "  diskutil list                             # note the names of the macOS disk and its APFS container's partition
-  sudo diskutil repairDisk disk0            # the disk: updates its partition table to the new size
-  diskutil apfs resizeContainer disk0s2 0   # the partition: 0 means all free space";
+/// No comments: macOS's zsh takes none in a command that is typed. The disk's number changes
+/// between starts.
+const USE_GROWN_DISK: &str = "  D=$(diskutil info / | awk '/Physical Store/ {print $NF}'); echo $D
+  diskutil repairDisk ${D%s*}
+  diskutil apfs resizeContainer $D 0";
 
 /// `wsm resources --disk-gb`: make the disk image larger. It never gets smaller, as that would cut
 /// off the end of macOS's volume.
@@ -529,8 +624,9 @@ pub async fn cmd_grow_disk(config: &WsmConfig, disk_gb: u64) -> Result<()> {
         bail!("{}", tr!("shut macOS down first (`wsm --shutdown`)"));
     }
     let (from, to) = grow_disk(&find_qemu_img(config)?, disk, disk_gb)?;
-    println!("{}", tr!("The macOS disk grew from {} to {} GiB. To let macOS use the space, run these commands in its Terminal, with the numbers the first one shows:", from, to));
+    println!("{}", tr!("The macOS disk grew from {} to {} GiB. To let macOS use the space, run these commands in one Terminal window in macOS, one at a time:", from, to));
     println!("{USE_GROWN_DISK}");
+    println!("{}", tr!("The first finds the partition that macOS is on. The second fits the partition map to the new size: it warns that it may erase a small partition, answer y. The third gives macOS the space. Without the second, it changes nothing, although it says that it finished."));
     Ok(())
 }
 
@@ -1693,6 +1789,115 @@ mod tests {
         std::fs::write(&disk, b"no qcow2 image, but longer than its header would be").unwrap();
         assert!(super::grow_disk(&img, &disk, 100).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_held_disk_can_be_read_and_moved_but_not_changed() {
+        use std::fs::File;
+        let dir = std::env::temp_dir().join(format!("wsm-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, old) = (dir.join("macos.qcow2"), dir.join("macos.old.qcow2"));
+        assert!(super::hold_disk(&disk).is_err());
+        assert!(super::flush_to_drive(&disk).is_err());
+        std::fs::write(&disk, b"disk").unwrap();
+        super::flush_to_drive(&disk).unwrap();
+
+        // A QEMU that runs shares its disk with every other program.
+        let qemu = File::options().read(true).write(true).open(&disk).unwrap();
+        assert_eq!(super::hold_disk(&disk).is_err(), cfg!(windows));
+        drop(qemu);
+
+        let hold = super::hold_disk(&disk).unwrap();
+        assert!(super::hold_disk(&disk).is_err(), "a second `wsm compact`");
+        assert_eq!(std::fs::read(&disk).unwrap(), b"disk");
+        assert_eq!(File::options().write(true).open(&disk).is_err(), cfg!(windows));
+        super::rename_held(&disk, &old).unwrap();
+        std::fs::write(&disk, b"new").unwrap();
+        drop(hold);
+        std::fs::remove_file(&old).unwrap();
+        drop(super::hold_disk(&disk).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_changed_disk_has_another_stamp() {
+        let disk = std::env::temp_dir().join(format!("wsm-stamp-{}.qcow2", std::process::id()));
+        std::fs::write(&disk, b"disk").unwrap();
+        let before = super::disk_stamp(&disk).unwrap();
+        assert_eq!(super::disk_stamp(&disk).unwrap(), before);
+        let file = std::fs::File::options().write(true).open(&disk).unwrap();
+        file.set_modified(before.1 + std::time::Duration::from_secs(1)).unwrap();
+        assert_ne!(super::disk_stamp(&disk).unwrap(), before);
+        file.set_len(5).unwrap();
+        file.set_modified(before.1).unwrap();
+        assert_ne!(super::disk_stamp(&disk).unwrap(), before);
+        drop(file);
+        std::fs::remove_file(&disk).unwrap();
+    }
+
+    /// Runs qemu-img where there is one, against a daemon address that nobody listens on.
+    #[test]
+    fn compacting_replaces_the_disk() {
+        let img = std::path::PathBuf::from(std::env::var_os("QEMU_IMG").unwrap_or("qemu-img".into()));
+        let dir = std::env::temp_dir().join(format!("wsm-compact-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = super::WsmConfig::default();
+        config.vm.disk_image = dir.join("macos.qcow2");
+        config.vm.qemu_binary = Some(img.with_file_name("qemu-system-x86_64"));
+        config.daemon.control_addr = "127.0.0.1:1".into();
+        config.daemon.guest_agent_addr = "127.0.0.1:1".into();
+        let made = std::process::Command::new(&img)
+            .args(["create", "-q", "-f", "qcow2"])
+            .arg(&config.vm.disk_image)
+            .arg("1G")
+            .status();
+        if made.is_ok_and(|s| s.success()) {
+            super::cmd_compact(&config).unwrap();
+            assert_eq!(wsm_hypervisor::qcow2::virtual_size(&config.vm.disk_image).unwrap(), 1 << 30);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no copy stays behind");
+
+            // macOS starts while qemu-img works, and has not written anything yet.
+            let wsmd = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            config.daemon.control_addr = wsmd.local_addr().unwrap().to_string();
+            let answers = std::thread::spawn(move || {
+                use std::io::{BufRead, Write};
+                for state in ["Stopped", "Starting"] {
+                    let mut client = wsmd.accept().unwrap().0;
+                    std::io::BufReader::new(&client).read_line(&mut String::new()).unwrap();
+                    writeln!(client, "{{\"Status\":{{\"state\":\"{state}\"}}}}").unwrap();
+                }
+            });
+            let before = std::fs::read(&config.vm.disk_image).unwrap();
+            let err = super::cmd_compact(&config).unwrap_err().to_string();
+            answers.join().unwrap();
+            assert!(err.contains("Starting"), "{err}");
+            assert_eq!(std::fs::read(&config.vm.disk_image).unwrap(), before);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no copy stays behind");
+        } else {
+            eprintln!("skipped: no qemu-img");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn commands_for_a_grown_disk_can_be_pasted() {
+        for line in super::USE_GROWN_DISK.lines() {
+            // zsh takes a comment for more arguments, and an apostrophe in it opens a quote.
+            assert!(!line.contains('#') && line.matches('\'').count() % 2 == 0, "{line}");
+            assert!(!line.contains("disk0"), "{line}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commands_for_a_grown_disk_find_its_partition() {
+        let script = format!(
+            "diskutil() {{ if [ \"$1\" = info ]; then echo '   APFS Physical Store:       disk1s2'; else echo \"$@\"; fi; }}\n{}",
+            super::USE_GROWN_DISK
+        );
+        let out = std::process::Command::new("sh").arg("-c").arg(script).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "disk1s2\nrepairDisk disk1\napfs resizeContainer disk1s2 0\n");
     }
 
     #[test]
