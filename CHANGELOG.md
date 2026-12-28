@@ -3,6 +3,46 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+None of these changes was tried with a running macOS yet. Each line says what was tested instead.
+
+### Added
+- `wsm status` and `wsm gpu info` say when your PC's graphics driver was updated while macOS ran, so that heavy GPU work can fail until you restart macOS. It needs reims-vgpu's release of 2026-12-28 or later. Tested with a made-up log line.
+- `wsm diagnostics` runs reims-vgpu's own GPU check (from its release of 2026-12-28) and puts the result in the report, so a GPU driver that computes or decodes wrongly shows up. It takes some seconds and is stopped after 30. Tested on a GeForce RTX 5080.
+- Your PC does not go to sleep by itself while `wsm install-os`, `wsm repair`, `wsm compact`, `wsm wsl move-disk` or `wsm macos27 build` works (after reims-vgpu). Closing the lid and your own Sleep still work. Windows accepts the request in a test; the Linux tools were not tried on a real desktop.
+
+### Changed
+- `wsm stop` says when macOS did not shut down within 90 seconds and QEMU was closed, names what can hold a shutdown up, and exits with code 3. A failed stop now exits with 1 instead of 0 (after reims-vgpu). An older `wsm` with a newer `wsmd` shows the same text but exits with 0. Tested on Linux with a small program in place of QEMU.
+- `wsm macos27 remove-26`, the end of a macOS 27 build and the docs say that apps, documents and settings from macOS 26 are not copied to macOS 27 and are deleted with macOS 26 (after WSM 0.2.9).
+- The macOS 27 build and its docs warn to leave FileVault off in macOS 27, which may not start again with it on. This rests on reports to Liberator.
+- With reims-vgpu, QEMU opens the sound devices in macOS's own format (48 kHz, 32-bit float) instead of converting to 44.1 kHz, 16-bit, which cut loud samples. QEMU accepts the options for Windows sound; PipeWire was not tried, and nobody listened to it yet.
+- Linux with reims-vgpu: all CPUs of the PC prepare macOS's memory at a start, not only as many as macOS has. The time saved was not measured.
+
+### Fixed
+- **`wsm stop` no longer cuts macOS's power after about 20 seconds** when QEMU's control socket is busy or gone. It keeps trying for 45 seconds, waits if macOS was already asked to shut down, and otherwise leaves macOS running and says so (after reims-vgpu). If one instance cannot be stopped, `wsm --shutdown` goes on with the others and then reports the error. Tested on Linux with a small program in place of QEMU; the change to `--shutdown` has no test.
+- Windows: time your PC sleeps during `wsm stop` no longer uses up the 90 seconds macOS has to shut down (after reims-vgpu). The wait is tested, not a real sleep.
+- **Disk safety:** `wsm compact` and `wsm wsl move-disk --delete-original` wait until the new disk is on the drive before they delete the old one, so that a power cut right after does not leave you without a whole disk (after reims-vgpu). No power cut was tried.
+- **Disk safety:** macOS can no longer start from its disk on Windows while `wsm compact` rewrites it or `wsm wsl move-disk` copies it, which lost what macOS wrote in that time. On Linux and for a disk in WSL, `wsm compact` keeps the original if macOS started or the disk changed meanwhile. A second `wsm compact` stops. Tested with QEMU's own disk tools; `move-disk` as a whole was not run.
+- **Disk safety:** after an unattended install that failed, or was closed at least 15 minutes ago, macOS's disk flushes reach the drive again the next time macOS starts. Before, they were dropped until the setup was finished, and a power cut could destroy the disk (after reims-vgpu). The QEMU command is tested.
+- A UEFI variable store left incomplete by a killed QEMU or a power cut is repaired before macOS starts. Before, it could keep the VM from ever starting again, or lose the startup disk and boot arguments. The old file is kept as `OVMF_VARS.fd.broken`, and the first line of `qemu.log` says what was done (reims-vgpu found the problem). Tested with files of a real OVMF that was killed at that moment, not with macOS.
+- `wsm status` and commands that wait for macOS say when KVM or the Windows Hypervisor Platform could not go on with macOS. `wsm stop` then closes QEMU at once and exits with code 3 (after reims-vgpu). Tested with a small program in place of QEMU, not with a real hypervisor failure.
+- When QEMU fails, `Last exit` in `wsm status` and the error of the waiting command show QEMU's own last lines instead of only its exit status (after reims-vgpu). Tested with made-up logs and a process that fails.
+- Punctuation and digits typed with a non-US keyboard layout (such as / # @ = on a German keyboard) arrive as typed when macOS uses the U.S. input source, and so do + and * on the number pad on Windows (after WSM PR #277). Characters outside ASCII, such as umlauts, are still not typed. Tested against a simulated US layout.
+- Sideways scrolling with a tilt wheel or touchpad reaches macOS, sent as Shift + wheel because QEMU's virtual mouse has no sideways wheel (after WSM 0.2.8). Very fast sideways flings lose some distance.
+- Fast scrolling no longer loses most of its distance: wheel notches are sent to macOS one at a time, 4 ms apart, because macOS hardly scrolls when several arrive together (measured by WSM). The timing is tested, not the distance.
+- Dragging a file out of a macOS window no longer risks macOS dropping it where the pointer left the window: held keys are released first, and the mouse button only 100 ms after Escape (after reims-vgpu). We have not seen the problem in Orchard.
+- Windows: a file dragged out of a macOS window and released over that same window is no longer copied back into macOS (after reims-vgpu). Other Orchard windows still accept it.
+- When Apple's server breaks off the macOS Recovery download, `wsm install-os` and `wsm setup --download` go on from the last checked part by themselves instead of stopping (after quickemu). Tested with a local server that breaks off.
+- macOS 13 installed from Apple's full installer no longer gets system-protected `/Users`, `/Applications` and `/Volumes` folders, which kept the account from getting a working home folder. `wsm repair` mends an installed macOS 13 (after reims-vgpu). Tested with stand-ins for Apple's tools.
+- The commands that `wsm resources --disk-gb` prints can be pasted into macOS's Terminal, and they find the macOS disk themselves instead of assuming `disk0` (after reims-vgpu). Tested with a stand-in for `diskutil`.
+- Windows: `wsm gpu install` no longer leaves you without reims-vgpu's QEMU when a virus scanner still reads the new files. It waits up to 30 seconds, and otherwise puts the previous version back. `wsm compact` waits in the same way (after reims-vgpu).
+- `wsm gpu info`, `wsm gpu encoder` and the docs no longer say that low-latency H.264 needs an NVIDIA GPU and macOS 26: reims-vgpu of 2026-12-28 can also offer it on AMD and Intel, depending on the GPU's driver, and to macOS 12 and later. We have not tested the encoder there.
+- `wsm diagnostics` hides public IP addresses on lines that also mention a version, a driver or Vulkan, addresses with a port appended by tcpdump, and IPv4 addresses written inside IPv6 ones. Reports you shared earlier may contain them.
+- Linux: `wsm doctor` and `wsm gpu info` name the group to join (usually `render`) when no GPU is found because your user may not open `/dev/dri/renderD*` (after reims-vgpu). Tested in a container with a stand-in.
+- Newer iPhones and iPads (USB IDs up to `05ac:12bf`) are recognised and given to macOS automatically (after reims-vgpu). Not tested with such a device.
+- A `wsm.toml` that is a symbolic link, for example into a dotfiles repository, stays one when a command changes a setting (after reims-vgpu).
+
 ## [0.1.29] - 2026-12-28
 
 ### Added
