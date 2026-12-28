@@ -263,12 +263,57 @@ impl WlPopup {
     }
 }
 
+/// The most buffers one surface gets. Most compositors need two. One may keep the buffer it drew
+/// last and the one after it, for example KWin while another window covers ours.
+const MAX_BUFFERS: usize = 4;
+
+/// Why [`ShmPresenter::frame`] has no buffer to draw in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoFrame {
+    /// The compositor holds every buffer. Keep the damage and draw once
+    /// [`ShmPresenter::can_draw_again`] says so.
+    Busy,
+    /// A buffer of this size cannot be made.
+    Failed,
+}
+
+/// What to draw the next frame in.
+#[derive(Debug, PartialEq, Eq)]
+enum Pick {
+    Reuse(usize),
+    New,
+    Busy,
+}
+
+/// Chooses from a surface's buffers, given as (released by the compositor, age): the free one
+/// with the latest frame, which needs the least redrawing, or a new one up to [`MAX_BUFFERS`].
+/// Never waits: a compositor may keep a buffer for as long as it likes, and this runs on the
+/// thread that handles the window's input (reims-vgpu's desktop app froze that way on KWin).
+fn pick_buffer(bufs: impl Iterator<Item = (bool, u8)>) -> Pick {
+    let mut count = 0;
+    let mut best: Option<(u16, usize)> = None;
+    for (i, (released, age)) in bufs.enumerate() {
+        count += 1;
+        let rank = if age == 0 { u16::MAX } else { u16::from(age) };
+        if released && best.is_none_or(|(b, _)| rank < b) {
+            best = Some((rank, i));
+        }
+    }
+    match best {
+        Some((_, i)) => Pick::Reuse(i),
+        None if count < MAX_BUFFERS => Pick::New,
+        None => Pick::Busy,
+    }
+}
+
 /// ARGB8888 (premultiplied) shared-memory presenter for one `wl_surface`, with buffer ages
 /// like softbuffer's so partial redraws stay correct.
 pub struct ShmPresenter {
     surface: wl_surface::WlSurface,
     bufs: Vec<ShmBuf>,
     cur: Option<usize>,
+    /// The last [`Self::frame`] found every buffer busy, so a frame is still to be drawn.
+    waiting: bool,
 }
 
 impl ShmPresenter {
@@ -277,6 +322,7 @@ impl ShmPresenter {
             surface,
             bufs: Vec::new(),
             cur: None,
+            waiting: false,
         }
     }
 
@@ -297,37 +343,42 @@ impl ShmPresenter {
     }
 
     /// A free `w x h` back buffer and its age (0: undefined content, n: holds the frame
-    /// presented n frames ago). Waits for the compositor to release a buffer if all are busy.
-    pub fn frame(&mut self, ctx: &mut WlCtx, w: u32, h: u32) -> Option<(&mut [u32], u8)> {
+    /// presented n frames ago). Never waits for the compositor: see [`NoFrame::Busy`].
+    pub fn frame(&mut self, ctx: &mut WlCtx, w: u32, h: u32) -> Result<(&mut [u32], u8), NoFrame> {
+        self.waiting = false;
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
-            return None;
+            return Err(NoFrame::Failed);
         }
         let _ = ctx.queue.dispatch_pending(&mut ctx.state);
-        let idx = loop {
-            // Prefer the most recently presented free buffer (smallest non-zero age).
-            let free = self
-                .bufs
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.released.load(Ordering::SeqCst))
-                .min_by_key(|(_, b)| if b.age == 0 { u16::MAX } else { b.age as u16 })
-                .map(|(i, _)| i);
-            if let Some(i) = free {
-                break i;
+        let idx = match pick_buffer(self.bufs.iter().map(|b| (b.released.load(Ordering::SeqCst), b.age))) {
+            Pick::Reuse(i) => i,
+            Pick::New => {
+                self.bufs.push(ShmBuf::new(ctx, w, h).ok_or(NoFrame::Failed)?);
+                self.bufs.len() - 1
             }
-            if self.bufs.len() < 3 {
-                self.bufs.push(ShmBuf::new(ctx, w, h)?);
-                break self.bufs.len() - 1;
+            Pick::Busy => {
+                self.waiting = true;
+                return Err(NoFrame::Busy);
             }
-            ctx.queue.blocking_dispatch(&mut ctx.state).ok()?;
         };
         if (self.bufs[idx].w, self.bufs[idx].h) != (w, h) {
-            self.bufs[idx] = ShmBuf::new(ctx, w, h)?;
+            self.bufs[idx] = ShmBuf::new(ctx, w, h).ok_or(NoFrame::Failed)?;
         }
         self.cur = Some(idx);
         let b = &mut self.bufs[idx];
         let age = b.age;
-        Some((b.pixels_mut(), age))
+        Ok((b.pixels_mut(), age))
+    }
+
+    /// A frame is still to be drawn because the compositor held every buffer.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// The frame that waits can be drawn now: the compositor gave a buffer back. Its events must
+    /// have been dispatched ([`WlCtx::dispatch`]).
+    pub fn can_draw_again(&self) -> bool {
+        self.waiting && self.bufs.iter().any(|b| b.released.load(Ordering::SeqCst))
     }
 
     /// Attach and commit the buffer returned by the last [`Self::frame`].
@@ -715,5 +766,24 @@ impl Dispatch<wl_data_source::WlDataSource, SourceData> for State {
             wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => source.destroy(),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_never_waits_for_the_compositor_to_give_a_buffer_back() {
+        // The latest free frame wins, and content that is unknown (age 0) comes last.
+        assert_eq!(pick_buffer([(false, 1), (true, 3), (true, 2), (true, 0)].into_iter()), Pick::Reuse(2));
+        assert_eq!(pick_buffer([(false, 1), (true, 0)].into_iter()), Pick::Reuse(1));
+        // Another buffer while the compositor holds them all, then none: the caller draws later.
+        for held in 0..MAX_BUFFERS {
+            assert_eq!(pick_buffer((0..held).map(|i| (false, i as u8 + 1))), Pick::New);
+        }
+        assert_eq!(pick_buffer((0..MAX_BUFFERS).map(|i| (false, i as u8 + 1))), Pick::Busy);
+        // One that comes back is used again.
+        assert_eq!(pick_buffer([(false, 1), (false, 2), (false, 3), (true, 4)].into_iter()), Pick::Reuse(3));
     }
 }

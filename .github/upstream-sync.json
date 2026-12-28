@@ -2,7 +2,7 @@
   "about": "What the daily upstream review has already looked at. Commits, releases and issues newer than these are new.",
   "upstreams": {
     "mxhm11cr/WSM": {"commit": "869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8", "release": "v0.2.9", "issues_updated": "2026-12-28T12:00:00Z"},
-    "steelbrain/reims-vgpu": {"commit": "63fc317c0195c22657af0bbca38dba89aa72275b", "release": "2026-12-28.5b25cbd", "issues_updated": "2026-12-28T12:00:00Z"},
+    "steelbrain/reims-vgpu": {"commit": "2ed0a17a81727ba53724aef41665136baf569669", "release": "2026-12-28.5b25cbd", "issues_updated": "2026-12-28T12:00:00Z"},
     "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-28T12:00:00Z"},
     "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-28T12:00:00Z"},
     "acidanthera/OpenCorePkg": {"commit": "e1340b5896d29744b5693e4a92a1ed8c8b47b848", "release": "1.0.8", "issues_updated": "2026-12-28T12:00:00Z"},
@@ -99,6 +99,16 @@
       "link": "https://github.com/mxhm11cr/WSM/releases/tag/v0.2.9",
       "reason": "WSM copies apps from macOS 26 to macOS 27 after the build. Orchard only warns that they are not copied.",
       "unblocked_by": "A working macOS 27 in Orchard to test the copy with."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/9fc34923f",
+      "reason": "A Wayland window can wait without end for a buffer. Fixed in Orchard's own presenter (viewer_linux/wl.rs), but the fallback through softbuffer 0.4 (WSM_VIEWER_SOFTBUFFER=1, or a desktop without what the presenter needs) still waits inside softbuffer.",
+      "unblocked_by": "A softbuffer release that does not wait in buffer_mut."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/5a2f959de",
+      "reason": "USB audio interfaces given to macOS lost their sound on Windows hosts, and the USB frame counter's wrap came late (afbf083c1). Both are fixed in reims-vgpu's QEMU, after the weekly release 2026-12-28.5b25cbd. Orchard needs no change.",
+      "unblocked_by": "The next weekly release of reims-vgpu. Then say in docs/devices.md which release USB audio needs."
     }
   ]
 }

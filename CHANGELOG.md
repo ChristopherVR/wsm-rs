@@ -3,6 +3,11 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Fixed
+- Linux on Wayland: a macOS window no longer freezes when the desktop keeps all the image buffers it was given, which left it deaf to clicks, keys and closing. It now draws the newest picture as soon as it gets a buffer back (reims-vgpu found the problem in its own app on KDE Plasma). Reproduced and tested with a simulated macOS on the Weston desktop, with the return of buffers held back on purpose; not tried on KDE Plasma or with a real macOS. With `WSM_VIEWER_SOFTBUFFER=1` the freeze is still possible.
+
 ## [0.1.30] - 2026-12-28
 
 None of these changes was tried with a running macOS yet. Each line says what was tested instead.

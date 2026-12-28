@@ -77,6 +77,10 @@ const MENUBAR_GRACE: Duration = Duration::from_millis(250);
 /// Wait this long after the last user-driven resize before snapping to the macOS window.
 const RESIZE_SETTLE: Duration = Duration::from_millis(700);
 const PIXELS_PER_WHEEL_CLICK: f64 = 40.0;
+/// Look for a free Wayland buffer at least this often while a frame waits for one.
+const BUFFER_RETRY: Duration = Duration::from_millis(250);
+/// More damage rectangles than this waiting for a frame are joined into one.
+const MAX_DAMAGE: usize = 256;
 
 /// Settings read once from `wsm.toml`.
 #[derive(Clone)]
@@ -878,6 +882,15 @@ impl App {
             .map(|p| p.to_guest(px, py))
     }
 
+    /// A frame of the window or of a popup waits for the Wayland compositor to give a buffer back.
+    fn waits_for_buffer(&self) -> bool {
+        let main = matches!(&self.win, Some(HostWin { presenter: Presenter::Wl(p), .. }) if p.is_waiting());
+        main || self
+            .popup_surfaces
+            .iter()
+            .any(|ps| matches!(&ps.kind, PopupKind::Wl(p) if p.presenter.is_waiting()))
+    }
+
     fn redraw(&mut self) {
         let Some(hw) = self.win.as_ref() else {
             return;
@@ -921,10 +934,11 @@ impl App {
                     return;
                 }
             },
-            Presenter::Wl(p) => match self.wl.as_mut().and_then(|ctx| p.frame(ctx, w, h)) {
-                Some((b, age)) => (b, age as usize),
-                None => {
-                    vdebug!("no Wayland buffer for {w}x{h}");
+            // Without a buffer the damage stays, and `about_to_wait` draws it once one is back.
+            Presenter::Wl(p) => match self.wl.as_mut().ok_or(wl::NoFrame::Failed).and_then(|ctx| p.frame(ctx, w, h)) {
+                Ok((b, age)) => (b, age as usize),
+                Err(e) => {
+                    vdebug!("no Wayland buffer for {w}x{h}: {e:?}");
                     return;
                 }
             },
@@ -1070,6 +1084,8 @@ impl App {
         }
         let hw = self.win.as_mut().expect("window");
         hw.damage.extend(out);
+        // Damage piles up while no frame can be drawn (see `wl::NoFrame::Busy`).
+        join_damage(&mut hw.damage);
         hw.window.request_redraw();
     }
 
@@ -1287,8 +1303,13 @@ impl App {
                     }),
                     ..scene
                 };
-                let Some((buf, _)) = p.presenter.frame(ctx, bw, bh) else {
-                    return;
+                let buf = match p.presenter.frame(ctx, bw, bh) {
+                    Ok((buf, _)) => buf,
+                    Err(e) => {
+                        // Drawn by `about_to_wait` once the compositor gives a buffer back.
+                        ps.dirty = e == wl::NoFrame::Busy;
+                        return;
+                    }
                 };
                 compose::compose_1to1(buf, bw, bh, buf_rect, &fb, &scene);
                 compose::finish_alpha_in(buf, bw, bh, buf_rect, content, POPUP_RADIUS);
@@ -2191,6 +2212,17 @@ impl ApplicationHandler<UserEvent> for App {
                 self.draw_popup(idx);
             }
         }
+        if let Some(HostWin { window, presenter: Presenter::Wl(p), .. }) = &self.win
+            && p.can_draw_again()
+        {
+            window.request_redraw();
+        }
+        // With no deadline, winit does not run this function for events of our own queue alone,
+        // such as a buffer coming back. With one, any event wakes it at once.
+        if self.waits_for_buffer() {
+            let retry = Instant::now() + BUFFER_RETRY;
+            wake = Some(wake.map_or(retry, |w: Instant| w.min(retry)));
+        }
         if let Some(t) = self.last_user_resize {
             let settle = t + RESIZE_SETTLE;
             if Instant::now() >= settle {
@@ -2209,6 +2241,14 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         self.shutdown_inner();
+    }
+}
+
+/// Replaces a long list of damage by its bounds, so that it cannot grow without end.
+fn join_damage(damage: &mut Vec<Rect>) {
+    if damage.len() > MAX_DAMAGE {
+        let all = damage.iter().fold(Rect::default(), |a, r| a.union(r));
+        *damage = vec![all];
     }
 }
 
@@ -2796,6 +2836,19 @@ mod tests {
         assert_eq!(x11_popup_position(pos(100, 120), &p), pos(85, 155));
         assert_eq!(x11_popup_position(pos(-1024, 40), &p), pos(-1039, 75));
         assert_eq!(p.to_guest(-15, 35), (120, 100));
+    }
+
+    #[test]
+    fn damage_of_frames_not_drawn_yet_is_joined_and_none_is_lost() {
+        let mut damage = Vec::new();
+        for i in 0..10 * MAX_DAMAGE as u32 {
+            damage.push(Rect::new(i, 2 * i, 3, 4));
+            join_damage(&mut damage);
+            assert!(damage.len() <= MAX_DAMAGE);
+        }
+        let all = damage.iter().fold(Rect::default(), |a, r| a.union(r));
+        let last = 10 * MAX_DAMAGE as u32 - 1;
+        assert_eq!(all, Rect::new(0, 0, last + 3, 2 * last + 4));
     }
 
     #[test]
