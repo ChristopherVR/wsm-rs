@@ -664,6 +664,25 @@ pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What `wsm autologin` runs in macOS. The preferences stay readable for everyone (macOS's own
+/// mode): loginwindow cannot use the automatic login in a file only root can read, and with the
+/// `umask` for the password file `defaults` may create one (after WSM PR #344).
+fn autologin_script(disable: bool) -> &'static str {
+    if disable {
+        "S() { printf '%s\\n' \"$ORCHARD_PW\" | sudo -S -p '' \"$@\"; }; \
+         S defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true; \
+         S rm -f /etc/kcpassword && echo 'Automatic login disabled.'"
+    } else {
+        "set -e; umask 077; S() { printf '%s\\n' \"$ORCHARD_PW\" | sudo -S -p '' \"$@\"; }; \
+         kc=$(mktemp /tmp/orchard.kc.XXXXXX); printf '%s' \"$ORCHARD_KC_B64\" | base64 -D > \"$kc\"; \
+         S mv \"$kc\" /etc/kcpassword; S chmod 600 /etc/kcpassword; S chown root:wheel /etc/kcpassword; \
+         S defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string \"$ORCHARD_USER\"; \
+         S defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true; \
+         S chmod 644 /Library/Preferences/com.apple.loginwindow.plist; \
+         echo \"Automatic login enabled for $ORCHARD_USER.\""
+    }
+}
+
 /// Configure hands-free macOS automatic login (`/etc/kcpassword` + `autoLoginUser`).
 pub fn cmd_autologin(
     config: &WsmConfig,
@@ -679,26 +698,13 @@ pub fn cmd_autologin(
     // Secrets travel in the exec environment ($ORCHARD_PW, $ORCHARD_KC_B64), never in a
     // command line other macOS users could see with `ps`.
     let kc_b64 = b64_encode(&encode_kcpassword(password));
-    let cmd = if disable {
-        "S() { printf '%s\\n' \"$ORCHARD_PW\" | sudo -S -p '' \"$@\"; }; \
-         S defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true; \
-         S rm -f /etc/kcpassword && echo 'Automatic login disabled.'"
-            .to_string()
-    } else {
-        "set -e; umask 077; S() { printf '%s\\n' \"$ORCHARD_PW\" | sudo -S -p '' \"$@\"; }; \
-         kc=$(mktemp /tmp/orchard.kc.XXXXXX); printf '%s' \"$ORCHARD_KC_B64\" | base64 -D > \"$kc\"; \
-         S mv \"$kc\" /etc/kcpassword; S chmod 600 /etc/kcpassword; S chown root:wheel /etc/kcpassword; \
-         S defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string \"$ORCHARD_USER\"; \
-         S defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true; \
-         echo \"Automatic login enabled for $ORCHARD_USER.\""
-            .to_string()
-    };
+    let cmd = autologin_script(disable);
     let env = [
         ("ORCHARD_PW", password),
         ("ORCHARD_KC_B64", kc_b64.as_str()),
         ("ORCHARD_USER", user),
     ];
-    let (code, stdout, stderr) = exec_agent_long_env(&agent, &cmd, &env, Duration::from_secs(60))?;
+    let (code, stdout, stderr) = exec_agent_long_env(&agent, cmd, &env, Duration::from_secs(60))?;
     if !stdout.is_empty() {
         print!("{stdout}");
     }
@@ -1699,6 +1705,15 @@ Software Update found the following full installers:\n\
         for t in ["Safari", "XcodeHelper", "Xcodes", "xcode-select", "Instruments", ""] {
             assert!(!is_xcode_target(t), "{t}");
         }
+    }
+
+    #[test]
+    fn autologin_leaves_the_login_preferences_readable() {
+        let script = super::autologin_script(false);
+        let readable = script.find("chmod 644 /Library/Preferences/com.apple.loginwindow.plist").unwrap();
+        assert!(script.rfind("defaults write").unwrap() < readable, "defaults may replace the file");
+        assert!(script.contains("chmod 600 /etc/kcpassword"));
+        assert!(!super::autologin_script(true).contains("chmod"));
     }
 
     #[test]

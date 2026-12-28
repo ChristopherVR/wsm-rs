@@ -3,6 +3,11 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Fixed
+- `wsm autologin` and `wsm install-os` keep macOS's login preferences readable for the login window. If only root could read them, macOS would stop at the login window at every start (WSM PR #344).
+
 ## [0.1.28] - 2026-12-27
 
 ### Fixed
