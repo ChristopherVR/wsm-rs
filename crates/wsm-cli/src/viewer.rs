@@ -463,6 +463,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
     use crate::agent_client::AgentClient;
     use crate::dcomp::{DCompDevice, DCompSurface, apply_opaque_and_round_corners};
+    use crate::input_steps::{SHIFT_L, Scroll, Step, TYPED_REPEAT, Wheel, cancel_drag, typed_char};
 
     fn primary_down() -> bool {
         use windows::Win32::UI::WindowsAndMessaging::SM_SWAPBUTTON;
@@ -745,13 +746,32 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             let _ = self.input_tx.send(InputEv::Pointer { mask, x, y });
         }
 
-        fn flush_held_inputs(&self) {
-            let keys: Vec<u32> = self
-                .held_keys
+        /// Send `steps` at the pointer's last place in macOS.
+        fn send_steps(&self, steps: impl IntoIterator<Item = Step>) {
+            let (x, y) = self.last_ptr_xy.lock().map(|p| *p).unwrap_or_default();
+            for step in steps {
+                let _ = self.input_tx.send(match step {
+                    Step::Key { down, keysym } => InputEv::Key { down, keysym },
+                    Step::Pointer { mask } => InputEv::Pointer { mask, x, y },
+                    Step::DelayMs(ms) => InputEv::DelayMs(ms),
+                });
+            }
+        }
+
+        fn shift_held(&self) -> bool {
+            self.held_keys.lock().is_ok_and(|hk| hk.contains(&SHIFT_L))
+        }
+
+        /// Forget the held keys. The caller releases them in macOS.
+        fn take_held_keys(&self) -> Vec<u32> {
+            self.held_keys
                 .lock()
                 .map(|mut hk| hk.drain().collect())
-                .unwrap_or_default();
-            for ks in keys {
+                .unwrap_or_default()
+        }
+
+        fn flush_held_inputs(&self) {
+            for ks in self.take_held_keys() {
                 let _ = self.input_tx.send(InputEv::Key {
                     down: false,
                     keysym: ks,
@@ -1111,6 +1131,13 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             (g.px_w as u16, g.px_h as u16)
         };
         let _ = writer_stream.write_all(&build_fb_update_req(false, 0, 0, fw, fh));
+        let request_frame = |stream: &mut TcpStream, inc| {
+            let (fw, fh) = {
+                let g = fb_writer.lock().unwrap_or_else(|e| e.into_inner());
+                (g.px_w as u16, g.px_h as u16)
+            };
+            stream.write_all(&build_fb_update_req(inc, 0, 0, fw, fh))
+        };
 
         // Wake on either queue without consuming a frame request ahead of input.
         // The timeout only checks for shutdown when both queues stay empty.
@@ -1173,7 +1200,14 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                         {
                             return;
                         }
-                        std::thread::sleep(Duration::from_millis(ms));
+                        // Pictures go on meanwhile: scrolling is full of short pauses.
+                        let until = Instant::now() + Duration::from_millis(ms);
+                        while let Ok(inc) = frame_rx.recv_deadline(until) {
+                            if request_frame(&mut writer_stream, inc).is_err() {
+                                return;
+                            }
+                        }
+                        std::thread::sleep(until.saturating_duration_since(Instant::now()));
                     }
                 }
             }
@@ -1193,14 +1227,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             }
             if let Some(inc) = req_inc {
                 // Ask for the next picture at once, so QEMU can send it as soon as it looks.
-                let (fw, fh) = {
-                    let g = fb_writer.lock().unwrap_or_else(|e| e.into_inner());
-                    (g.px_w as u16, g.px_h as u16)
-                };
-                if writer_stream
-                    .write_all(&build_fb_update_req(inc, 0, 0, fw, fh))
-                    .is_err()
-                {
+                if request_frame(&mut writer_stream, inc).is_err() {
                     return;
                 }
             }
@@ -3692,6 +3719,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     // Wheel remainders (WHEEL_DELTA units) for vertical and horizontal scrolling
     let mut wheel_acc_v: i32 = 0;
     let mut wheel_acc_h: i32 = 0;
+    let mut wheel = Wheel::default();
+    // When a character that needed another Shift state was last typed
+    let mut last_typed: Option<Instant> = None;
     // AltGr (synthetic LCtrl + RAlt) currently held: neither modifier is forwarded and the
     // Ctrl -> Cmd shortcut path is bypassed so WM_CHAR delivers the composed character.
     let mut altgr_active = false;
@@ -3793,15 +3823,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             }
             let _ = unsafe { ReleaseCapture() };
             btn_mask &= !1;
-            // Cleanly cancel the macOS drag ghost (Escape + mouse-up)
-            let _ = input_tx.send(InputEv::Key {
-                down: true,
-                keysym: 0xFF1B,
-            });
-            let _ = input_tx.send(InputEv::Key {
-                down: false,
-                keysym: 0xFF1B,
-            });
+            // Cleanly cancel the macOS drag ghost, then release the button. DoDragDrop also takes
+            // the release of keys that are held now.
+            shared.send_steps(cancel_drag(&shared.take_held_keys()));
             let mut cur = POINT::default();
             let _ = unsafe { GetCursorPos(&mut cur) };
             let _ = unsafe { ScreenToClient(hwnd, &mut cur) };
@@ -3812,7 +3836,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             }
             // Hand off directly into native Windows Explorer drag-and-drop (OLE needs the
             // UI thread). DoDragDrop consumes the button release, so re-arm for the next drag.
+            let refuse = crate::ole_drag::RefuseDrops::new(hwnd);
             let _ = crate::ole_drag::start_windows_file_drag(&win_files);
+            drop(refuse);
             drag_out = DragOut::Idle;
         }
 
@@ -4196,12 +4222,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 accumulate_wheel(&mut wheel_acc_v, delta)
                             };
                             if notches != 0 {
-                                // RFB buttons 4/5 = up/down, 6/7 = left/right
-                                let wheel_bit: u8 = match (horizontal, notches > 0) {
-                                    (false, true) => 0x08,
-                                    (false, false) => 0x10,
-                                    (true, true) => 0x40,
-                                    (true, false) => 0x20,
+                                let to = match (horizontal, notches > 0) {
+                                    (false, true) => Scroll::Up,
+                                    (false, false) => Scroll::Down,
+                                    (true, true) => Scroll::Right,
+                                    (true, false) => Scroll::Left,
                                 };
                                 let mut pt = POINT {
                                     x: (msg.lParam.0 & 0xFFFF) as i16 as i32,
@@ -4211,18 +4236,16 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 if let Some((gx, gy, _, _)) =
                                     shared.map_client_point(hwnd, pt.x, pt.y, is_seamless)
                                 {
-                                    for _ in 0..notches.unsigned_abs().min(20) {
-                                        let _ = input_tx.send(InputEv::Pointer {
-                                            mask: btn_mask | wheel_bit,
-                                            x: gx,
-                                            y: gy,
-                                        });
-                                        let _ = input_tx.send(InputEv::Pointer {
-                                            mask: btn_mask,
-                                            x: gx,
-                                            y: gy,
-                                        });
+                                    if let Ok(mut lp) = shared.last_ptr_xy.lock() {
+                                        *lp = (gx, gy);
                                     }
+                                    shared.send_steps(wheel.steps(
+                                        Instant::now(),
+                                        to,
+                                        notches.unsigned_abs(),
+                                        btn_mask,
+                                        shared.shift_held(),
+                                    ));
                                 }
                             }
                             // Handled: do not let DefWindowProc bubble the wheel elsewhere
@@ -4348,12 +4371,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                             if !shift_down
                                                 && let Some(steps) = crate::paste::typed_for_prompt(ag, &wtxt)
                                             {
-                                                for step in steps {
-                                                    let _ = input_tx.send(match step {
-                                                        crate::paste::Step::Key { down, keysym } => InputEv::Key { down, keysym },
-                                                        crate::paste::Step::DelayMs(ms) => InputEv::DelayMs(ms),
-                                                    });
-                                                }
+                                                shared.send_steps(steps);
                                                 continue 'pump;
                                             }
                                             let need_push = clip_sync
@@ -4450,9 +4468,18 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             // Any Unicode character (incl. AltGr / dead-key compositions and
                             // UTF-16 surrogate pairs) is typed via its X11 keysym.
                             let unit = msg.wParam.0 as u32;
-                            if let Some(ks) = feed_utf16_unit(&mut pending_high_surrogate, unit)
-                                .and_then(unicode_to_keysym)
+                            let ks = feed_utf16_unit(&mut pending_high_surrogate, unit)
+                                .and_then(unicode_to_keysym);
+                            let held: &[u32] = if shared.shift_held() { &[SHIFT_L] } else { &[] };
+                            if let Some(steps) =
+                                ks.and_then(char::from_u32).and_then(|c| typed_char(c, held))
                             {
+                                let is_repeat = (msg.lParam.0 & (1 << 30)) != 0;
+                                if !is_repeat || last_typed.is_none_or(|t| t.elapsed() >= TYPED_REPEAT) {
+                                    last_typed = Some(Instant::now());
+                                    shared.send_steps(steps);
+                                }
+                            } else if let Some(ks) = ks {
                                 let _ = input_tx.send(InputEv::Key {
                                     down: true,
                                     keysym: ks,
@@ -4899,7 +4926,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                 x: close_x,
                 y: close_y,
             });
-            std::thread::sleep(Duration::from_millis(120));
+            // Scrolling can still be ahead of the click, and macOS needs its release.
+            let limit = Instant::now() + Duration::from_secs(1);
+            while !input_tx.is_empty() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(65));
         }
     } else if let (Some(app_name), Some(ag)) = (&opts.seamless_app, &agent) {
         if let Some(sharing) = &helper_sharing {

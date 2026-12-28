@@ -330,7 +330,8 @@ impl RfbWriter {
         Ok(())
     }
 
-    /// PointerEvent. `mask` bits: 0 left, 1 middle, 2 right, 3..=6 wheel up/down/left/right.
+    /// PointerEvent. `mask` bits: 0 left, 1 middle, 2 right, 3 wheel up, 4 wheel down. QEMU ignores
+    /// the bits for a sideways wheel (see [`crate::input_steps::Wheel`]).
     pub fn pointer_event(&self, mask: u8, x: u16, y: u16) -> io::Result<()> {
         let mut pkt = [0u8; 6];
         pkt[0] = 5;
@@ -340,17 +341,6 @@ impl RfbWriter {
         self.send(&pkt)?;
         self.note_input();
         Ok(())
-    }
-
-    /// One wheel click: press then release of RFB button `button` (4 up, 5 down, 6 left,
-    /// 7 right) while keeping the currently held buttons in `held_mask`.
-    pub fn wheel_click(&self, held_mask: u8, button: u8, x: u16, y: u16) -> io::Result<()> {
-        let bit = match button {
-            4..=7 => 1u8 << (button - 1),
-            _ => return Ok(()),
-        };
-        self.pointer_event(held_mask | bit, x, y)?;
-        self.pointer_event(held_mask & !bit, x, y)
     }
 
     /// ClientCutText. Characters outside Latin-1 become `?` (the RFB text encoding).
@@ -972,7 +962,7 @@ mod tests {
         let sess = connect(&addr, &RfbOptions::default()).unwrap();
         sess.writer.key_event(true, 0x61).unwrap();
         sess.writer.pointer_event(1, 3, 2).unwrap();
-        sess.writer.wheel_click(0, 5, 3, 2).unwrap();
+        sess.writer.pointer_event(16, 3, 2).unwrap();
         sess.writer.client_cut_text("hi\u{263A}").unwrap();
         sess.writer.shutdown();
         let got = server.join().unwrap();
@@ -984,8 +974,7 @@ mod tests {
         assert_eq!(&rest[10..18], &[4, 1, 0, 0, 0, 0, 0, 0x61]);
         assert_eq!(&rest[18..24], &[5, 1, 0, 3, 0, 2]);
         assert_eq!(&rest[24..30], &[5, 16, 0, 3, 0, 2]);
-        assert_eq!(&rest[30..36], &[5, 0, 0, 3, 0, 2]);
-        assert_eq!(&rest[36..], &[6, 0, 0, 0, 0, 0, 0, 3, b'h', b'i', b'?']);
+        assert_eq!(&rest[30..], &[6, 0, 0, 0, 0, 0, 0, 3, b'h', b'i', b'?']);
     }
 
     #[test]

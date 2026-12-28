@@ -3,6 +3,8 @@
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use wsm_core::KeyboardRemapMode;
 
+use crate::input_steps::Scroll;
+
 pub const XK_BACKSPACE: u32 = 0xFF08;
 pub const XK_TAB: u32 = 0xFF09;
 pub const XK_RETURN: u32 = 0xFF0D;
@@ -80,7 +82,6 @@ pub fn named_keysym(k: &NamedKey) -> Option<u32> {
         N::Shift => XK_SHIFT_L,
         N::Control => XK_CONTROL_L,
         N::Alt => XK_ALT_L,
-        N::AltGraph => 0xFE03,
         N::Super | N::Meta => XK_SUPER_L,
         N::F1 => 0xFFBE,
         N::F2 => 0xFFBF,
@@ -132,12 +133,18 @@ fn keypad_keysym(code: KeyCode) -> Option<u32> {
 /// `logical` is winit's layout-aware key; `unmodified` is the same key without modifiers
 /// (`key_without_modifiers`). When Ctrl, Alt or Super is held the unmodified key is used so
 /// shortcuts reach macOS as the base key (Cmd+C, never Cmd+ETX).
+///
+/// AltGr is not sent: macOS would take the right Alt key for Option and change the character that
+/// AltGr already made.
 pub fn resolve_keysym(
     physical: PhysicalKey,
     logical: &Key,
     unmodified: &Key,
     chord_modifier_held: bool,
 ) -> Option<u32> {
+    if *logical == Key::Named(NamedKey::AltGraph) {
+        return None;
+    }
     if let PhysicalKey::Code(code) = physical {
         if let Some(ks) = physical_keysym(code) {
             return Some(ks);
@@ -188,7 +195,7 @@ pub fn remap_keysym(ks: u32, swap: bool) -> u32 {
     }
 }
 
-/// Accumulates fractional wheel deltas into whole RFB wheel clicks.
+/// Accumulates fractional wheel deltas into whole wheel notches.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WheelAccumulator {
     x: f64,
@@ -197,27 +204,26 @@ pub struct WheelAccumulator {
 
 impl WheelAccumulator {
     /// Add a delta in "lines" using winit's convention (positive = content moves right/down,
-    /// i.e. scrolling up or left) and return the RFB buttons to click (4 up, 5 down, 6 left,
-    /// 7 right).
-    pub fn push(&mut self, dx: f64, dy: f64) -> Vec<u8> {
+    /// i.e. scrolling up or left) and return the notches to send.
+    pub fn push(&mut self, dx: f64, dy: f64) -> Vec<Scroll> {
         self.x += dx;
         self.y += dy;
         let mut out = Vec::new();
         while self.y >= 1.0 {
             self.y -= 1.0;
-            out.push(4);
+            out.push(Scroll::Up);
         }
         while self.y <= -1.0 {
             self.y += 1.0;
-            out.push(5);
+            out.push(Scroll::Down);
         }
         while self.x >= 1.0 {
             self.x -= 1.0;
-            out.push(6);
+            out.push(Scroll::Left);
         }
         while self.x <= -1.0 {
             self.x += 1.0;
-            out.push(7);
+            out.push(Scroll::Right);
         }
         // Cap a single burst so a huge touchpad fling never floods the guest.
         out.truncate(24);
@@ -255,6 +261,11 @@ mod tests {
         assert_eq!(resolve_keysym(PhysicalKey::Code(KeyCode::ControlRight), &n, &n, true), Some(XK_CONTROL_R));
         let f5 = Key::Named(NamedKey::F5);
         assert_eq!(resolve_keysym(PhysicalKey::Code(KeyCode::F5), &f5, &f5, false), Some(0xFFC2));
+        // The right Alt key is Option, unless the layout makes it AltGr.
+        let right_alt = PhysicalKey::Code(KeyCode::AltRight);
+        let (alt, altgr) = (Key::Named(NamedKey::Alt), Key::Named(NamedKey::AltGraph));
+        assert_eq!(resolve_keysym(right_alt, &alt, &alt, true), Some(XK_ALT_R));
+        assert_eq!(resolve_keysym(right_alt, &altgr, &altgr, false), None);
         let kp = PhysicalKey::Code(KeyCode::Numpad7);
         assert_eq!(resolve_keysym(kp, &ch("7"), &ch("7"), false), Some(0xFFB7));
     }
@@ -276,8 +287,8 @@ mod tests {
     fn wheel_accumulates_fractions() {
         let mut w = WheelAccumulator::default();
         assert!(w.push(0.0, 0.4).is_empty());
-        assert_eq!(w.push(0.0, 0.7), vec![4]);
-        assert_eq!(w.push(-2.0, -1.1), vec![5, 7, 7]);
+        assert_eq!(w.push(0.0, 0.7), vec![Scroll::Up]);
+        assert_eq!(w.push(-2.0, -1.1), vec![Scroll::Down, Scroll::Right, Scroll::Right]);
         assert_eq!(w.push(0.0, -1000.0).len(), 24);
     }
 }

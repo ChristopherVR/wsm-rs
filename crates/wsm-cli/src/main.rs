@@ -14,6 +14,7 @@ mod helper_bar;
 #[cfg(windows)]
 mod launch_notice;
 mod host_desktop;
+mod input_steps;
 mod ios;
 mod login;
 mod macos27;

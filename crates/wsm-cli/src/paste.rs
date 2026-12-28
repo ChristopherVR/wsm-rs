@@ -8,6 +8,7 @@ use std::io;
 use std::time::Duration;
 
 use crate::agent_client::AgentClient;
+use crate::input_steps::{SHIFT_L, Step};
 
 /// Longer text is not a password, and typing it would take seconds.
 const MAX_TYPED_CHARS: usize = 128;
@@ -16,17 +17,10 @@ const MAX_TYPED_CHARS: usize = 128;
 const SECURE_INPUT_OWNER: &str = r#"p=$(/usr/sbin/ioreg -n Root -d1 -w0 | /usr/bin/sed -n 's/.*"kCGSSessionSecureInputPID"=\([0-9]*\).*/\1/p' | /usr/bin/head -n 1)
 [ -z "$p" ] || /bin/ps -p "$p" -o comm="#;
 
-const SHIFT_L: u32 = 0xFFE1;
 const CONTROL_L: u32 = 0xFFE3;
 const CONTROL_R: u32 = 0xFFE4;
 const SUPER_L: u32 = 0xFFEB;
 const SUPER_R: u32 = 0xFFEC;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
-    Key { down: bool, keysym: u32 },
-    DelayMs(u64),
-}
 
 /// Key presses that type `text`, or `None` when it must be pasted instead. A trailing line
 /// break is dropped, so a paste never submits the prompt.
@@ -157,6 +151,7 @@ mod tests {
         for step in steps.unwrap() {
             match step {
                 Step::Key { down, keysym } => key(down, keysym),
+                Step::Pointer { .. } => {}
                 Step::DelayMs(ms) => std::thread::sleep(Duration::from_millis(ms)),
             }
         }

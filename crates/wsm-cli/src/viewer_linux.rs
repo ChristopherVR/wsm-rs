@@ -54,6 +54,7 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Window, WindowId};
 
 use crate::agent_client::{AgentClient, GuestWindowInfo};
+use crate::input_steps::{Step, TYPED_REPEAT, Wheel, cancel_drag, typed_char};
 use crate::rfb::{self, Framebuffer, Rect, RfbEvent, RfbOptions, RfbWriter};
 use crate::viewer::{
     ChildWindowRole, MenuFocus, PopupWin, ViewerOptions, app_popups, classify_same_app_child, compute_desktop_initial_size,
@@ -150,6 +151,7 @@ struct Shared {
     focused: AtomicBool,
     /// Minimized or fully covered: nobody waits for a new picture.
     hidden: AtomicBool,
+    /// Buttons that macOS sees as held, and those the user pressed since.
     held_buttons: AtomicU8,
     handoff_input: crate::handoff::Activation,
     user_resizing: AtomicBool,
@@ -167,6 +169,37 @@ impl Shared {
     fn closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
+}
+
+/// A step and the pointer's place in macOS when it was sent.
+type InputEv = (Step, (u16, u16));
+
+/// Send input in order: a pause also holds back what comes after it.
+fn play_input(rx: Receiver<InputEv>, send: impl Fn(Step, (u16, u16))) {
+    for (step, at) in rx {
+        match step {
+            Step::DelayMs(ms) => std::thread::sleep(Duration::from_millis(ms)),
+            _ => send(step, at),
+        }
+    }
+}
+
+fn spawn_input_sender(shared: Arc<Shared>) -> (Sender<InputEv>, std::thread::JoinHandle<()>) {
+    let (tx, rx) = unbounded();
+    let thread = std::thread::spawn(move || {
+        play_input(rx, |step, (x, y)| {
+            let _ = match step {
+                Step::Key { down, keysym } => shared.writer().key_event(down, keysym),
+                Step::Pointer { mask } => {
+                    let sent = shared.writer().pointer_event(mask, x, y);
+                    shared.held_buttons.store(mask & 7, Ordering::Relaxed);
+                    sent
+                }
+                Step::DelayMs(_) => Ok(()),
+            };
+        })
+    });
+    (tx, thread)
 }
 
 /// Have QEMU look for changes often while the window can be seen (see [`rfb::Nudger`]).
@@ -282,7 +315,12 @@ struct App {
     buttons: u8,
     modifiers: ModifiersState,
     held: HashMap<PhysicalKey, u32>,
-    wheel: WheelAccumulator,
+    wheel_acc: WheelAccumulator,
+    wheel: Wheel,
+    /// When a character that needed another Shift state was last typed.
+    last_typed: Option<Instant>,
+    /// Queue and thread that send input to macOS. `None` once the viewer closes.
+    input: Option<(Sender<InputEv>, std::thread::JoinHandle<()>)>,
     last_ptr: (u16, u16),
     last_caption_click: Option<Instant>,
     menu_focus: MenuFocus,
@@ -500,7 +538,10 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
         buttons: 0,
         modifiers: ModifiersState::empty(),
         held: HashMap::new(),
-        wheel: WheelAccumulator::default(),
+        wheel_acc: WheelAccumulator::default(),
+        wheel: Wheel::default(),
+        last_typed: None,
+        input: Some(spawn_input_sender(Arc::clone(&shared))),
         last_ptr: (0, 0),
         last_caption_click: None,
         menu_focus: MenuFocus::default(),
@@ -1380,13 +1421,11 @@ impl App {
         if paths.is_empty() || self.buttons & 1 == 0 || !self.can_host_drag() {
             return;
         }
-        // Cleanly cancel the macOS drag ghost (Escape + button up), as on Windows.
-        self.send_key(true, keymap::XK_ESCAPE);
-        self.send_key(false, keymap::XK_ESCAPE);
+        // Cleanly cancel the macOS drag ghost, then release the button, as on Windows.
+        let keys: Vec<u32> = self.held.drain().map(|(_, ks)| ks).collect();
+        self.send_steps(cancel_drag(&keys));
         self.buttons &= !1;
-        self.shared.held_buttons.store(self.buttons, Ordering::Relaxed);
-        let (x, y) = self.last_ptr;
-        let _ = self.writer().pointer_event(self.buttons, x, y);
+        self.send_steps([Step::Pointer { mask: self.buttons }]);
         if let Some(w) = self.wl.as_mut() {
             let started = w.start_file_drag(&paths);
             vdebug!("drag-out of {} file(s) started={started}", paths.len());
@@ -1457,39 +1496,52 @@ impl App {
         };
         if let Some((gx, gy, _)) = self.map_point(p) {
             self.last_ptr = (gx, gy);
-            self.shared.held_buttons.store(self.buttons, Ordering::Relaxed);
-            let _ = self.writer().pointer_event(self.buttons, gx, gy);
+            self.shared.held_buttons.fetch_or(self.buttons, Ordering::Relaxed);
+            self.send_steps([Step::Pointer { mask: self.buttons }]);
         }
     }
 
-    fn send_key(&self, down: bool, ks: u32) {
-        let _ = self.writer().key_event(down, ks);
+    /// Queue `steps` at the pointer's last place in macOS.
+    fn send_steps(&self, steps: impl IntoIterator<Item = Step>) {
+        if let Some((tx, _)) = &self.input {
+            for step in steps {
+                let _ = tx.send((step, self.last_ptr));
+            }
+        }
+    }
+
+    fn send_key(&self, down: bool, keysym: u32) {
+        self.send_steps([Step::Key { down, keysym }]);
     }
 
     /// Press a macOS shortcut as a chord (keys down in order, released in reverse).
     fn send_chord(&self, keysyms: &[u32]) {
-        let w = self.writer();
-        let _ = w.key_event(false, keymap::XK_CONTROL_L);
+        self.send_key(false, keymap::XK_CONTROL_L);
         for &ks in keysyms {
-            let _ = w.key_event(true, ks);
+            self.send_key(true, ks);
         }
         for &ks in keysyms.iter().rev() {
-            let _ = w.key_event(false, ks);
+            self.send_key(false, ks);
         }
     }
 
     fn flush_held_inputs(&mut self) {
-        let w = self.writer();
-        for (_, ks) in self.held.drain() {
-            let _ = w.key_event(false, ks);
+        for (_, ks) in std::mem::take(&mut self.held) {
+            self.send_key(false, ks);
         }
         if self.buttons != 0 {
             self.buttons = 0;
-            self.shared.held_buttons.store(0, Ordering::Relaxed);
-            let (x, y) = self.last_ptr;
-            let _ = w.pointer_event(0, x, y);
+            self.send_steps([Step::Pointer { mask: 0 }]);
         }
-        self.wheel.reset();
+        self.wheel_acc.reset();
+    }
+
+    fn held_shifts(&self) -> Vec<u32> {
+        self.held
+            .values()
+            .copied()
+            .filter(|k| matches!(*k, keymap::XK_SHIFT_L | keymap::XK_SHIFT_R))
+            .collect()
     }
 
     fn guest_cmd_held(&self) -> bool {
@@ -1563,6 +1615,17 @@ impl App {
             return;
         };
         let ks = keymap::remap_keysym(ks, self.swap_active());
+        // Typed at once instead of held, so Shift is right again for the next key. Repeats come
+        // from the host then.
+        if !chord
+            && let Some(steps) = char::from_u32(ks).and_then(|c| typed_char(c, &self.held_shifts()))
+        {
+            if !ev.repeat || self.last_typed.is_none_or(|t| t.elapsed() >= TYPED_REPEAT) {
+                self.last_typed = Some(Instant::now());
+                self.send_steps(steps);
+            }
+            return;
+        }
         let cmd = self.guest_cmd_held();
         if cmd && (ks == b'v' as u32 || ks == b'V' as u32) {
             if !m.shift_key() && self.type_into_password_prompt() {
@@ -1600,17 +1663,7 @@ impl App {
         else {
             return false;
         };
-        let w = self.writer();
-        std::thread::spawn(move || {
-            for step in steps {
-                match step {
-                    crate::paste::Step::Key { down, keysym } => {
-                        let _ = w.key_event(down, keysym);
-                    }
-                    crate::paste::Step::DelayMs(ms) => std::thread::sleep(Duration::from_millis(ms)),
-                }
-            }
-        });
+        self.send_steps(steps);
         true
     }
 
@@ -1779,22 +1832,24 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
-        let clicks = match delta {
-            MouseScrollDelta::LineDelta(x, y) => self.wheel.push(x as f64, y as f64),
+        let notches = match delta {
+            MouseScrollDelta::LineDelta(x, y) => self.wheel_acc.push(x as f64, y as f64),
             MouseScrollDelta::PixelDelta(p) => self
-                .wheel
+                .wheel_acc
                 .push(p.x / PIXELS_PER_WHEEL_CLICK, p.y / PIXELS_PER_WHEEL_CLICK),
         };
-        if clicks.is_empty() {
+        if notches.is_empty() {
             return;
         }
         let Some(p) = self.cursor else {
             return;
         };
         if let Some((gx, gy, _)) = self.map_point(p) {
-            let w = self.writer();
-            for b in clicks {
-                let _ = w.wheel_click(self.buttons, b, gx, gy);
+            self.last_ptr = (gx, gy);
+            let shift = !self.held_shifts().is_empty();
+            for run in notches.chunk_by(|a, b| a == b) {
+                let steps = self.wheel.steps(Instant::now(), run[0], run.len() as u32, self.buttons, shift);
+                self.send_steps(steps);
             }
         }
     }
@@ -1906,6 +1961,10 @@ impl App {
         }
         self.shut_down = true;
         self.flush_held_inputs();
+        if let Some((tx, thread)) = self.input.take() {
+            drop(tx);
+            let _ = thread.join();
+        }
         if !self.is_child
             && let Ok(mut procs) = self.children.lock() {
                 for mut p in procs.drain(..) {
@@ -2753,6 +2812,26 @@ mod tests {
         assert!(!outside_window(p(405.0, 305.0), 400, 300, 6.0));
         assert!(outside_window(p(-7.0, 10.0), 400, 300, 6.0));
         assert!(outside_window(p(100.0, 307.0), 400, 300, 6.0));
+    }
+
+    #[test]
+    fn the_button_is_released_after_the_drag_is_cancelled() {
+        let (tx, rx) = unbounded();
+        let release = Step::Pointer { mask: 0 };
+        for step in cancel_drag(&[keymap::XK_SHIFT_L]).into_iter().chain([release]) {
+            tx.send((step, (5, 5))).unwrap();
+        }
+        // A move right after it must not overtake the release.
+        tx.send((release, (9, 9))).unwrap();
+        drop(tx);
+        let sent = std::cell::RefCell::new(Vec::new());
+        play_input(rx, |step, at| sent.borrow_mut().push((step, at, Instant::now())));
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[2].0, Step::Key { down: false, keysym: keymap::XK_ESCAPE });
+        assert_eq!((sent[3].0, sent[3].1), (release, (5, 5)));
+        assert!(sent[3].2 - sent[2].2 >= Duration::from_millis(100));
+        assert_eq!(sent[4].1, (9, 9));
     }
 
     #[test]

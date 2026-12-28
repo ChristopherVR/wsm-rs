@@ -84,12 +84,13 @@ On **Windows** each macOS window is a top-level Win32 window drawn with Direct3D
 - Corners are rounded to match macOS.
 - The macOS menu bar is hidden until you point at the top edge of the window; a menu bar strip then appears above it. Menus, dropdowns and context menus open as their own popups, so they can extend past the edge of the app window.
 - Keyboard: Ctrl + letter shortcuts are sent to macOS as Cmd + letter (Ctrl+C, Ctrl+V, Ctrl+S, Ctrl+Shift+Z and so on). F5 sends Cmd+R; F12 and Ctrl+Shift+I send Cmd+Option+I (Safari's Web Inspector). Esc leaves a maximized window.
+- Typing: Orchard sends characters for the US keyboard layout, so keep **U.S.** (or ABC) as the input source in macOS. Letters, digits and punctuation then arrive as your own keyboard layout types them, including AltGr characters such as `@` on a German keyboard. Characters outside ASCII, such as umlauts and accented letters, are not typed; copy and paste them instead. This has not been tried in macOS with a non-US keyboard yet.
 
-- Scrolling: the mouse wheel and touchpad scroll the same way as in Windows apps. Orchard turns off macOS "natural" scrolling once; set `natural_scrolling = true` under `[input]` in [`wsm.toml`](config.md#input) to keep it.
+- Scrolling: the mouse wheel and touchpad scroll the same way as in Windows apps. Sideways scrolling reaches macOS as Shift + wheel, because the virtual mouse has no sideways wheel. Orchard turns off macOS "natural" scrolling once; set `natural_scrolling = true` under `[input]` in [`wsm.toml`](config.md#input) to keep it.
 - Windows do not go black or locked when you leave them alone: Orchard turns off the macOS screensaver and keeps the macOS display awake. Screens Setup Assistant shows after a macOS update are skipped. See [macOS settings Orchard applies](config.md#macos-settings-orchard-applies).
 - macOS uses the host's time zone, so times and file dates in macOS apps match the host. See [`[guest]`](config.md#guest).
 
-On **Linux** the windows use winit on both Wayland and X11. They follow moves and resizes in macOS, the menu bar appears as a strip at the top of the window when the pointer rests on the top edge, and Ctrl and Cmd are swapped (configurable as `compositor.keyboard_remap`; Terminal and iTerm2 are exempt by default). See [Linux differences](#linux-differences) for what depends on your compositor.
+On **Linux** the windows use winit on both Wayland and X11. They follow moves and resizes in macOS, the menu bar appears as a strip at the top of the window when the pointer rests on the top edge, and Ctrl and Cmd are swapped (configurable as `compositor.keyboard_remap`; Terminal and iTerm2 are exempt by default). Typing and scrolling work as described above, but a dead key such as `^` is typed at once instead of waiting for the next key. See [Linux differences](#linux-differences) for what depends on your compositor.
 
 ## Several apps side by side
 
@@ -165,7 +166,7 @@ This registers per-user (HKCU) file associations so double-clicking a `.dmg`, `.
 [![Drag and drop between the host and macOS](media/drag-and-drop.gif)](media/drag-and-drop.mp4)
 
 - **Host to macOS:** drop files from Explorer (or your Linux file manager) onto a macOS app window. The files are copied into macOS, into `~/Orchard/Drops`, and opened in that app. Files dropped on Safari open as a new tab. When you drop onto the full desktop viewer, the files go to the folder open in the front Finder window instead.
-- **macOS to host:** drag a file out of Finder (or another app) and drop it in Explorer or on the Windows desktop; it is copied to the host.
+- **macOS to host:** drag a file out of Finder (or another app) and drop it in Explorer or on the Windows desktop; it is copied to the host. On Windows, to give up the drag, move back over the window it came from and release the button, or press Esc.
 
 Dropped files are copies, not links: editing the copy in macOS does not change the original on the host. To work on host files in place, open them from `/Volumes/Host` (see [Working across file systems](filesystems.md)).
 

@@ -6,7 +6,7 @@ use std::cell::Cell;
 
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_NOTIMPL,
-    GlobalFree, HGLOBAL, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
+    GlobalFree, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{
     DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
@@ -18,7 +18,7 @@ use windows::Win32::System::Ole::{
     IDropSource_Impl, OleInitialize,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Shell::SHCreateStdEnumFmtEtc;
+use windows::Win32::UI::Shell::{DragAcceptFiles, SHCreateStdEnumFmtEtc};
 use windows::core::{BOOL, Error, HRESULT, Result, implement};
 
 thread_local! {
@@ -188,6 +188,23 @@ impl IDataObject_Impl for OrchardFileDataObject_Impl {
     }
 }
 
+/// Keeps a window from accepting files until dropped. Without it, files dragged out of macOS and
+/// released over the window they came from are copied back into macOS.
+pub struct RefuseDrops(HWND);
+
+impl RefuseDrops {
+    pub fn new(hwnd: HWND) -> Self {
+        unsafe { DragAcceptFiles(hwnd, false) };
+        Self(hwnd)
+    }
+}
+
+impl Drop for RefuseDrops {
+    fn drop(&mut self) {
+        unsafe { DragAcceptFiles(self.0, true) };
+    }
+}
+
 /// Start a native Windows OLE file drag operation (`DoDragDrop`) under the user's held mouse button.
 /// Returns `true` if the files were dropped onto a Windows target.
 pub fn start_windows_file_drag(win_paths: &[String]) -> bool {
@@ -214,4 +231,32 @@ pub fn start_windows_file_drag(win_paths: &[String]) -> bool {
         )
     };
     hr == DRAGDROP_S_DROP && effect.0 != 0 && hr != S_FALSE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_ACCEPTFILES, WS_POPUP,
+    };
+    use windows::core::w;
+
+    #[test]
+    fn the_source_window_refuses_its_own_drag() {
+        unsafe {
+            // Never shown.
+            let hwnd = CreateWindowExW(
+                Default::default(), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None,
+            )
+            .unwrap();
+            let accepts = || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_ACCEPTFILES.0 != 0;
+            DragAcceptFiles(hwnd, true);
+            assert!(accepts());
+            let refuse = RefuseDrops::new(hwnd);
+            assert!(!accepts());
+            drop(refuse);
+            assert!(accepts());
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 }
