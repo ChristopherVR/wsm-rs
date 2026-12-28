@@ -14,7 +14,7 @@ use wsm_compositor::{CompositorManager, create_platform_compositor};
 use wsm_core::{HostCapabilities, HostOs, WsmConfig, WsmTelemetry, detect_host_capabilities};
 use wsm_gpu::VgpuEngine;
 use wsm_guest_agent::GuestAgentServer;
-use wsm_hypervisor::{VmLifecycleManager, VmState};
+use wsm_hypervisor::{StopOutcome, VmLifecycleManager, VmState};
 use wsm_integration::agent::AgentClient;
 use wsm_integration::{AudioRingBridge, ClipboardBridge, PathTranslator};
 use wsm_proto::{ControlMessage, MacAppInfo, PeerCapabilities, PeerRole, WsmCodec, WsmMessage};
@@ -29,6 +29,24 @@ mod health;
 mod usb;
 
 pub use airdrop::airdrop_inbox;
+
+/// The answer to a stop: `done` when nothing was lost, and why macOS was cut off otherwise. An older
+/// `wsm`, which does not read [`DaemonResponse::CutOff`], gets that as an `Ok`.
+fn stop_response(outcome: StopOutcome, done: &str, reads_cut_off: bool) -> DaemonResponse {
+    let message = match outcome {
+        StopOutcome::Clean => return DaemonResponse::Ok { message: done.into() },
+        StopOutcome::CutOff => {
+            "macOS did not shut down within 90 seconds, so QEMU was closed. Unsaved work may be lost. An unsaved \
+             document, a locked screen, Setup Assistant, the macOS installer or Recovery can hold a shutdown up."
+        }
+        StopOutcome::HypervisorFailed => {
+            "This PC's hypervisor could not go on with macOS, so QEMU was closed without a shutdown. Unsaved work \
+             is lost."
+        }
+    };
+    let message = message.into();
+    if reads_cut_off { DaemonResponse::CutOff { message } } else { DaemonResponse::Ok { message } }
+}
 
 /// Main multi-threaded WSM-RS Host Daemon coordinating all subsystems.
 pub struct WsmDaemon {
@@ -231,18 +249,20 @@ impl WsmDaemon {
     /// disk). It uses passwordless sudo, which `wsm install-os` sets up for `orchard`; without
     /// it the power button is all that is left. A paused macOS is woken first, because it
     /// cannot react to either.
-    async fn stop_vm(&self, force: bool) -> Result<()> {
+    async fn stop_vm(&self, force: bool) -> Result<StopOutcome> {
+        let mut asked = false;
         if !force && !self.simulator_mode {
             if self.vm.status().state == VmState::Paused
                 && let Err(e) = self.vm.resume().await
             {
                 warn!("could not wake macOS to shut it down: {e:#}");
             }
-            if self.vm.status().state == VmState::Running {
-                self.request_guest_shutdown().await;
+            let st = self.vm.status();
+            if st.state == VmState::Running && !st.hypervisor_failed {
+                asked = self.request_guest_shutdown().await;
             }
         }
-        self.vm.stop(force).await
+        self.vm.stop_asked(force, asked).await
     }
 
     async fn request_guest_shutdown(&self) -> bool {
@@ -466,25 +486,22 @@ impl WsmDaemon {
                 },
             },
             DaemonRequest::HostDesktop { enable, all_displays } => self.host_desktop_request(enable, all_displays),
-            DaemonRequest::StopVm { force } => match self.stop_vm(force).await {
-                Ok(()) => DaemonResponse::Ok {
-                    message: "VM stopped".into(),
-                },
+            DaemonRequest::StopVm { force, reads_cut_off } => match self.stop_vm(force).await {
+                Ok(outcome) => stop_response(outcome, "VM stopped", reads_cut_off),
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),
                 },
             },
             DaemonRequest::Shutdown => match self.stop_vm(false).await {
-                Ok(()) => {
+                Ok(outcome) => {
                     // Exit after the reply has been written.
                     tokio::spawn(async {
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                         info!("wsmd shutting down on request");
                         std::process::exit(0);
                     });
-                    DaemonResponse::Ok {
-                        message: "VM stopped; wsmd exiting".into(),
-                    }
+                    // An older `wsm` takes any answer but an error.
+                    stop_response(outcome, "VM stopped; wsmd exiting", true)
                 }
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),
@@ -1050,12 +1067,17 @@ impl WsmDaemon {
                             && let Some(pt) = paused_at
                             && now.saturating_sub(pt) >= idle_shutdown_secs
                         {
-                            let _ = watchdog.stop_vm(false).await;
-                            paused_at = None;
-                            info!(
-                                idle_shutdown_secs,
-                                "auto-stopped long-idle macOS VM to release all host RAM"
-                            );
+                            match watchdog.stop_vm(false).await {
+                                Ok(outcome) => {
+                                    paused_at = None;
+                                    info!(
+                                        idle_shutdown_secs,
+                                        ?outcome,
+                                        "auto-stopped long-idle macOS VM to release all host RAM"
+                                    );
+                                }
+                                Err(e) => warn!("could not stop the long-idle macOS VM: {e:#}"),
+                            }
                         }
                     } else {
                         paused_at = None;
@@ -1066,7 +1088,7 @@ impl WsmDaemon {
 
         if !self.simulator_mode {
             tokio::spawn(Arc::clone(&self).watch_health());
-            tokio::spawn(Arc::clone(&self).watch_disk());
+            tokio::spawn(Arc::clone(&self).watch_held());
         }
 
         if cfg!(windows) && !self.simulator_mode {
@@ -1260,6 +1282,28 @@ impl WsmDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_that_cut_macos_off_is_not_called_stopped() {
+        assert!(matches!(
+            stop_response(StopOutcome::Clean, "VM stopped", true),
+            DaemonResponse::Ok { message } if message == "VM stopped"
+        ));
+        for outcome in [StopOutcome::CutOff, StopOutcome::HypervisorFailed] {
+            let sent = serde_json::to_string(&stop_response(outcome, "VM stopped", true)).unwrap();
+            let read: DaemonResponse = serde_json::from_str(&sent).unwrap();
+            assert!(matches!(read, DaemonResponse::CutOff { message } if message.contains("QEMU was closed")));
+            // The request of an older wsm, which cannot read `CutOff`.
+            let Ok(DaemonRequest::StopVm { reads_cut_off, .. }) = serde_json::from_str(r#"{"StopVm":{"force":false}}"#)
+            else {
+                panic!("not read");
+            };
+            assert!(matches!(
+                stop_response(outcome, "VM stopped", reads_cut_off),
+                DaemonResponse::Ok { message } if message.contains("QEMU was closed")
+            ));
+        }
+    }
 
     #[test]
     fn guest_settings_follow_agent_sessions_and_host_zone() {

@@ -831,6 +831,8 @@
   "macOS settings applied (scroll direction, no screensaver or display sleep, Setup Assistant keys).": "macOS 설정을 적용했습니다 (스크롤 방향, 화면 보호기와 디스플레이 절전 비활성화, 설정 지원 키).",
   "macOS settings applied (scroll direction, no screensaver, Setup Assistant keys). Display sleep and the screen lock need administrator rights: run `wsm trim --password`.": "macOS 설정을 적용했습니다 (스크롤 방향, 화면 보호기 비활성화, 설정 지원 키). 디스플레이 절전 및 화면 잠금 설정을 변경하려면 관리자 권한이 필요합니다. `wsm trim --password`를 실행하세요.",
   "macOS stands still because the drive with {} is full. Free some space there: macOS goes on where it was within a minute or so.": "{}이(가) 있는 드라이브가 가득 차서 macOS가 멈춰 있습니다. 공간을 확보하면 약 1분 안에 macOS가 멈춘 곳부터 계속됩니다.",
+  "macOS stands still because this PC's hypervisor could not go on with it. Run `wsm stop`, then `wsm start`. If it happens again, run `wsm diagnostics`.": "이 PC의 하이퍼바이저가 macOS를 계속 실행할 수 없어 macOS가 멈춰 있습니다. `wsm stop`을 실행한 다음 `wsm start`를 실행하세요. 다시 발생하면 `wsm diagnostics`를 실행하세요.",
+  "The graphics driver of this PC was updated while macOS ran, so heavy GPU work in Mac apps can fail. Run `wsm stop`, then `wsm start`.": "macOS가 실행되는 동안 이 PC의 그래픽 드라이버가 업데이트되어 Mac 앱의 무거운 GPU 작업이 실패할 수 있습니다. `wsm stop`을 실행한 다음 `wsm start`를 실행하세요.",
   "macOS started, but orchard-agent never answered": "macOS가 시작되었지만 orchard-agent가 응답하지 않았습니다",
   "macOS time zone left as chosen in macOS (host: {}; `wsm trim --force` applies it).": "macOS에서 선택한 시간대를 유지했습니다. 호스트 시간대({})를 적용하려면 `wsm trim --force`를 실행하세요.",
   "macOS time zone set to {}.": "macOS 시간대가 {}으로 설정되었습니다.",

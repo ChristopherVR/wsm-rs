@@ -37,6 +37,17 @@ fn held_by_full_disk(status: &str, blocks: &Value) -> bool {
             .is_some_and(|b| b.iter().any(|d| d["io-status"] == "nospace"))
 }
 
+/// Why QEMU does not run macOS's CPUs, if it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    No,
+    /// `stop` was sent, or an older QEMU met an exit from WHPX that it does not know.
+    Paused,
+    DiskFull,
+    /// KVM or WHPX could not go on. Only a new start (or a reset) helps.
+    HypervisorFailed,
+}
+
 /// Read/write timeout for socket transports, and the overall limit for one async call.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -376,14 +387,18 @@ impl QmpClient {
             .to_string())
     }
 
-    /// Whether QEMU holds macOS because the drive its disk image is on is full.
-    pub async fn held_by_full_disk(&mut self) -> Result<bool, QmpError> {
+    /// Whether QEMU holds macOS, and why.
+    pub async fn held(&mut self) -> Result<Held, QmpError> {
         let status = self.query_status().await?;
-        if status != "io-error" {
-            return Ok(false);
-        }
-        let blocks = self.execute("query-block", None).await?;
-        Ok(held_by_full_disk(&status, &blocks))
+        Ok(match status.as_str() {
+            "internal-error" => Held::HypervisorFailed,
+            "paused" => Held::Paused,
+            "io-error" => {
+                let blocks = self.execute("query-block", None).await?;
+                if held_by_full_disk(&status, &blocks) { Held::DiskFull } else { Held::No }
+            }
+            _ => Held::No,
+        })
     }
 
     /// Pause vCPU execution immediately (used for idle auto-pause power saving).

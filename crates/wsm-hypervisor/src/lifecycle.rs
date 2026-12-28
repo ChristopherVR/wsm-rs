@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use crate::qemu::{
     QemuCommandSpec, build_macos_qemu_command, build_macos_qemu_command_with_graphics,
     reims_runtime_installed,
 };
-use crate::qmp::QmpClient;
+use crate::qmp::{Held, QmpClient};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VmState {
@@ -51,6 +52,23 @@ pub struct VmStatusReport {
     /// QEMU holds a `Running` macOS because the drive its disk image is on is full.
     #[serde(default)]
     pub disk_full: bool,
+    /// KVM or WHPX could not go on with macOS, which stands still until QEMU is started again.
+    #[serde(default)]
+    pub hypervisor_failed: bool,
+    /// The host's graphics driver was updated while macOS ran on reims-vgpu.
+    #[serde(default)]
+    pub gpu_driver_updated: bool,
+}
+
+/// How a stop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// macOS shut down, did not run, or its power was to be cut (`force`).
+    Clean,
+    /// macOS was asked to shut down and did not in time, so QEMU was closed.
+    CutOff,
+    /// The hypervisor had given up on macOS, so QEMU was closed without asking.
+    HypervisorFailed,
 }
 
 struct InnerState {
@@ -71,8 +89,12 @@ struct InnerState {
     memory_released_at: Option<Instant>,
     /// QEMU closed the disk image cleanly, and its free space was not given back yet.
     disk_space_due: bool,
-    /// What [`VmLifecycleManager::check_disk_full`] last found.
+    /// What [`VmLifecycleManager::check_held`] last found.
     disk_full: bool,
+    hypervisor_failed: bool,
+    gpu_driver_updated: bool,
+    /// Where QEMU's output goes.
+    log_path: PathBuf,
 }
 
 impl InnerState {
@@ -98,9 +120,10 @@ impl InnerState {
             self.last_exit = Some("QEMU exited (guest shut down)".into());
         } else {
             self.state = VmState::Error;
-            self.last_exit = Some(format!(
-                "QEMU exited unexpectedly ({status}); see the QEMU log in the data dir"
-            ));
+            self.last_exit = Some(match qemu_last_words(&read_log_tail(&self.log_path)) {
+                Some(words) => format!("QEMU exited unexpectedly ({status}): {words}"),
+                None => format!("QEMU exited unexpectedly ({status}); see the QEMU log in the data dir"),
+            });
         }
         warn!(?status, "QEMU process exited");
     }
@@ -160,14 +183,40 @@ fn prepare_unix_socket(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// How long `stop` waits for macOS to power off after an ACPI shutdown request.
-const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long the steps of a stop may take.
+struct StopLimits {
+    /// Reaching QEMU's control socket, which another client can hold.
+    reach: Duration,
+    /// Between two tries to reach it.
+    retry: Duration,
+    /// macOS powers off after an ACPI shutdown request.
+    shutdown: Duration,
+    /// The part of `shutdown` macOS gets to react to the request before the shutdown keys are held.
+    power_button: Duration,
+    /// QEMU exits after QMP `quit`, before it is killed.
+    quit: Duration,
+}
 
-/// How long macOS gets to react to the ACPI request before `stop` holds the shutdown keys.
-const POWER_BUTTON_TIMEOUT: Duration = Duration::from_secs(10);
+const STOP_LIMITS: StopLimits = StopLimits {
+    reach: Duration::from_secs(45),
+    retry: Duration::from_secs(2),
+    shutdown: Duration::from_secs(90),
+    power_button: Duration::from_secs(10),
+    quit: Duration::from_secs(30),
+};
 
-/// How long `stop` waits for QEMU to exit after QMP `quit` before killing it.
-const QUIT_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How asking macOS to shut down ended.
+enum Asked {
+    Exited,
+    TimedOut,
+    HypervisorFailed,
+    /// Nothing reached macOS.
+    NotAsked,
+}
+
+/// The line of a QEMU that only pauses the VM when WHPX cannot go on (before reims-vgpu's QEMU of
+/// December 2026, and stock QEMU).
+const WHPX_FAILED: &str = "WHPX: Unexpected VP exit code";
 
 /// Thread-safe VM lifecycle manager orchestrating QEMU (WHPX/KVM) or the in-process simulator.
 pub struct VmLifecycleManager {
@@ -179,6 +228,7 @@ pub struct VmLifecycleManager {
     transition: tokio::sync::Mutex<()>,
     /// Host GPU check result (set by wsmd from its Vulkan probe).
     gpu_floor: RwLock<GpuFloor>,
+    stop_limits: StopLimits,
 }
 
 impl VmLifecycleManager {
@@ -200,6 +250,7 @@ impl VmLifecycleManager {
             }
         };
 
+        let log_path = config.data_dir().join("logs").join("qemu.log");
         Self {
             config,
             caps,
@@ -216,9 +267,13 @@ impl VmLifecycleManager {
                 memory_released_at: None,
                 disk_space_due: false,
                 disk_full: false,
+                hypervisor_failed: false,
+                gpu_driver_updated: false,
+                log_path,
             })),
             transition: tokio::sync::Mutex::new(()),
             gpu_floor: RwLock::new(GpuFloor::Unknown),
+            stop_limits: STOP_LIMITS,
         }
     }
 
@@ -250,6 +305,15 @@ impl VmLifecycleManager {
         (guard.graphics, guard.launches)
     }
 
+    /// Note that the graphics driver of this PC was updated while QEMU launch `launch` ran.
+    pub fn set_gpu_driver_updated(&self, launch: u64) {
+        let mut guard = self.inner.write();
+        if guard.launches == launch && !guard.gpu_driver_updated {
+            warn!("the graphics driver of this PC was updated while macOS ran; restart macOS");
+            guard.gpu_driver_updated = true;
+        }
+    }
+
     pub fn preview_qemu_command(&self) -> QemuCommandSpec {
         build_macos_qemu_command(&self.config, self.caps.os, self.caps.hypervisor)
     }
@@ -262,6 +326,7 @@ impl VmLifecycleManager {
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(0);
         let pid = guard.child.as_ref().and_then(Child::id);
+        let up = guard.child.is_some() && matches!(guard.state, VmState::Running | VmState::Paused);
         VmStatusReport {
             vm_name: self.config.vm.name.clone(),
             state: guard.state,
@@ -272,6 +337,8 @@ impl VmLifecycleManager {
             pid,
             last_exit: guard.last_exit.clone(),
             disk_full: guard.disk_full && guard.state == VmState::Running,
+            hypervisor_failed: guard.hypervisor_failed && up,
+            gpu_driver_updated: guard.gpu_driver_updated && up,
         }
     }
 
@@ -350,6 +417,7 @@ impl VmLifecycleManager {
             guard.last_exit = Some(format!("cannot create the UEFI variable store: {e}"));
             bail!("cannot create the UEFI variable store {}: {e}", self.config.vm.ovmf_vars.display());
         }
+        let repaired: Option<String> = None;
         // QMP socket: a directory only this user can open, without a stale socket file.
         if let QmpEndpoint::Unix(path) = self.qmp_endpoint()
             && let Err(e) = prepare_unix_socket(&path)
@@ -457,7 +525,7 @@ impl VmLifecycleManager {
             wsl_cmd.args(&wsl_args).kill_on_drop(true);
             // QEMU's errors go to logs/qemu.log, as on the native backend ("see the QEMU log").
             let log_dir = self.config.data_dir().join("logs");
-            if let Ok(file) = new_qemu_log(&log_dir)
+            if let Ok(file) = new_qemu_log(&log_dir, repaired.as_deref())
                 && let Ok(err_file) = file.try_clone()
             {
                 wsl_cmd
@@ -497,7 +565,7 @@ impl VmLifecycleManager {
                 .env("REIMS_VGPU_WINDOW", if gui { "1" } else { "0" })
                 .env("REIMS_VGPU_LOG", "info")
                 .kill_on_drop(true);
-            if let Ok(file) = new_qemu_log(&log_dir)
+            if let Ok(file) = new_qemu_log(&log_dir, repaired.as_deref())
                 && let Ok(err_file) = file.try_clone() {
                     cmd.stdout(std::process::Stdio::from(file));
                     cmd.stderr(std::process::Stdio::from(err_file));
@@ -521,6 +589,8 @@ impl VmLifecycleManager {
         guard.launches += 1;
         guard.memory_released_at = None;
         guard.disk_full = false;
+        guard.hypervisor_failed = false;
+        guard.gpu_driver_updated = false;
         guard.started_at = Some(Instant::now());
         guard.state = VmState::Running;
         drop(guard);
@@ -659,11 +729,11 @@ impl VmLifecycleManager {
         });
     }
 
-    /// Notice when QEMU holds macOS because the drive with its disk image is full, for
-    /// [`Self::status`], and tell it to go on: it tries the failed write again, macOS never sees an
-    /// error, and QEMU holds it again if there is still no space. Nothing else would wake macOS
-    /// after the user freed some.
-    pub async fn check_disk_full(&self) -> Result<()> {
+    /// Notice when QEMU holds macOS, for [`Self::status`]. With a full drive, tell it to go on: it
+    /// tries the failed write again, macOS never sees an error, and QEMU holds it again if there is
+    /// still no space. Nothing else would wake macOS after the user freed some. A hypervisor that
+    /// gave up is only reported: QEMU refuses to go on, or stops at the same place again.
+    pub async fn check_held(&self) -> Result<()> {
         let launch = {
             let guard = self.inner.read();
             if guard.state != VmState::Running || guard.backend == VmBackendKind::InProcessSimulator {
@@ -672,25 +742,33 @@ impl VmLifecycleManager {
             guard.launches
         };
         let mut qmp = QmpClient::connect(&self.qmp_endpoint()).await?;
-        let mut full = qmp.held_by_full_disk().await?;
-        if full {
+        let mut held = qmp.held().await?;
+        if matches!(held, Held::DiskFull | Held::Paused) {
             // Not behind a stop or a pause that is under way.
             let Ok(_transition) = self.transition.try_lock() else {
                 return Ok(());
             };
-            let same = {
+            let (whpx, known, log_path) = {
                 let guard = self.inner.read();
-                guard.state == VmState::Running && guard.launches == launch
+                if guard.state != VmState::Running || guard.launches != launch {
+                    return Ok(());
+                }
+                (guard.backend == VmBackendKind::QemuWhpx, guard.hypervisor_failed, guard.log_path.clone())
             };
-            if !same {
-                return Ok(());
+            if held == Held::DiskFull {
+                qmp.resume_vm().await?;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                held = qmp.held().await?;
+            } else if known || (whpx && read_log_tail(&log_path).contains(WHPX_FAILED)) {
+                held = Held::HypervisorFailed;
             }
-            qmp.resume_vm().await?;
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            full = qmp.held_by_full_disk().await?;
         }
         let mut guard = self.inner.write();
-        if guard.state == VmState::Running && guard.launches == launch && guard.disk_full != full {
+        if guard.state != VmState::Running || guard.launches != launch {
+            return Ok(());
+        }
+        let full = held == Held::DiskFull;
+        if guard.disk_full != full {
             if full {
                 warn!("the drive with the macOS disk image is full; QEMU holds macOS");
             } else {
@@ -698,6 +776,11 @@ impl VmLifecycleManager {
             }
             guard.disk_full = full;
         }
+        let failed = held == Held::HypervisorFailed;
+        if failed && !guard.hypervisor_failed {
+            warn!("the hypervisor could not go on with macOS; it needs a new start");
+        }
+        guard.hypervisor_failed = failed;
         Ok(())
     }
 
@@ -721,6 +804,18 @@ impl VmLifecycleManager {
             let mut qmp = QmpClient::connect(&self.qmp_endpoint())
                 .await
                 .context("QEMU control socket (QMP) is unreachable; VM not resumed")?;
+            // An older QEMU under WHPX only pauses; `check_held` noticed before it was paused again.
+            let failed = match qmp.held().await? {
+                Held::HypervisorFailed => true,
+                Held::Paused => self.inner.read().hypervisor_failed,
+                _ => false,
+            };
+            if failed {
+                bail!(
+                    "this PC's hypervisor could not go on with macOS. Run `wsm stop`, then `wsm start`. \
+                     If it happens again, run `wsm diagnostics`."
+                );
+            }
             qmp.resume_vm().await.context("QMP cont failed")?;
         }
         self.inner.write().state = VmState::Running;
@@ -728,17 +823,24 @@ impl VmLifecycleManager {
         Ok(())
     }
 
-    pub async fn stop(&self, force: bool) -> Result<()> {
+    pub async fn stop(&self, force: bool) -> Result<StopOutcome> {
+        self.stop_asked(force, false).await
+    }
+
+    /// [`Self::stop`] for a macOS that may already have been `asked` to shut down, by
+    /// orchard-agent. A plain stop fails, and leaves macOS running, when nothing could ask it.
+    pub async fn stop_asked(&self, force: bool, asked: bool) -> Result<StopOutcome> {
         let _transition = self.transition.lock().await;
-        let backend = {
+        let (backend, before) = {
             let mut guard = self.inner.write();
             guard.reap_exited_child();
             if guard.state == VmState::Stopped {
-                return Ok(());
+                return Ok(StopOutcome::Clean);
             }
-            guard.state = VmState::Stopping;
-            guard.backend
+            let before = std::mem::replace(&mut guard.state, VmState::Stopping);
+            (guard.backend, before)
         };
+        let mut outcome = StopOutcome::Clean;
 
         if backend != VmBackendKind::InProcessSimulator {
             let endpoint = self.qmp_endpoint();
@@ -746,17 +848,27 @@ impl VmLifecycleManager {
             let own_qemu = child.is_some();
             let mut exited = false;
             // Give macOS time to flush APFS and power off on its own.
-            if !force
-                && let Ok(mut qmp) = QmpClient::connect(&endpoint).await
-                && qmp.system_powerdown().await.is_ok()
-            {
-                exited = exits_within(&mut child, POWER_BUTTON_TIMEOUT).await;
-                if !exited {
-                    let _ = qmp.hold_shutdown_keys().await;
-                    exited = exits_within(&mut child, GRACEFUL_SHUTDOWN_TIMEOUT - POWER_BUTTON_TIMEOUT).await;
-                }
-                if !exited {
-                    warn!(vm = %self.config.vm.name, "macOS did not shut down in time; closing QEMU");
+            if !force {
+                match self.ask_to_shut_down(&mut child, asked).await {
+                    Asked::Exited => exited = true,
+                    Asked::TimedOut => {
+                        warn!(vm = %self.config.vm.name, "macOS did not shut down in time; closing QEMU");
+                        outcome = StopOutcome::CutOff;
+                    }
+                    Asked::HypervisorFailed => {
+                        warn!(vm = %self.config.vm.name, "the hypervisor gave up on macOS; closing QEMU");
+                        outcome = StopOutcome::HypervisorFailed;
+                    }
+                    Asked::NotAsked => {
+                        let mut guard = self.inner.write();
+                        guard.child = child;
+                        guard.state = before;
+                        bail!(
+                            "QEMU's control socket did not answer, so macOS was not asked to shut down and \
+                             keeps running. Shut it down from its Apple menu, or cut its power with \
+                             `wsm stop --force`."
+                        );
+                    }
                 }
             }
             // Stop the vCPUs so the guest writes nothing more, then let QEMU quit on its own: it
@@ -767,7 +879,7 @@ impl VmLifecycleManager {
             {
                 let _ = qmp.pause_vm().await;
                 if qmp.quit().await.is_ok() {
-                    exited = exits_within(&mut child, QUIT_EXIT_TIMEOUT).await;
+                    exited = exits_within(&mut child, self.stop_limits.quit).await;
                 }
             }
             if !exited
@@ -785,27 +897,138 @@ impl VmLifecycleManager {
         guard.started_at = None;
         guard.usb_helper = None;
         info!(vm = %self.config.vm.name, "VM stopped");
-        Ok(())
+        Ok(outcome)
+    }
+
+    /// Ask macOS to shut down over QMP, trying again while another client holds QEMU's control
+    /// socket, and wait for `child` to exit.
+    async fn ask_to_shut_down(&self, child: &mut Option<Child>, asked: bool) -> Asked {
+        let limits = &self.stop_limits;
+        let known_failed = self.inner.read().hypervisor_failed;
+        let mut waited = Duration::ZERO;
+        let button = loop {
+            if exits_within(child, Duration::ZERO).await {
+                return Asked::Exited;
+            }
+            let tried = Instant::now();
+            match self.press_power_button(known_failed).await {
+                Ok(Some(qmp)) => break Some(qmp),
+                Ok(None) => return Asked::HypervisorFailed,
+                Err(e) => info!(error = %e, "could not press macOS's power button"),
+            }
+            // A try counts for 20 s at most: the PC can sleep in it.
+            waited += tried.elapsed().min(Duration::from_secs(20));
+            if waited >= limits.reach {
+                break None;
+            }
+            if exits_within(child, limits.retry).await {
+                return Asked::Exited;
+            }
+            waited += limits.retry;
+        };
+        let exited = match button {
+            Some(mut qmp) => {
+                exits_within(child, limits.power_button).await || {
+                    let _ = qmp.hold_shutdown_keys().await;
+                    exits_within(child, limits.shutdown - limits.power_button).await
+                }
+            }
+            None if asked => exits_within(child, limits.shutdown.saturating_sub(waited)).await,
+            None => return Asked::NotAsked,
+        };
+        if exited { Asked::Exited } else { Asked::TimedOut }
+    }
+
+    /// Press the ACPI power button. `None` when the hypervisor gave up on macOS, which then cannot
+    /// react: QEMU says so, or it is still paused after [`Self::check_held`] found out
+    /// (`known_failed`).
+    async fn press_power_button(&self, known_failed: bool) -> Result<Option<QmpClient>> {
+        let mut qmp = QmpClient::connect(&self.qmp_endpoint()).await?;
+        match qmp.held().await? {
+            Held::HypervisorFailed => return Ok(None),
+            Held::Paused if known_failed => return Ok(None),
+            _ => {}
+        }
+        qmp.system_powerdown().await?;
+        Ok(Some(qmp))
     }
 }
 
 /// Whether QEMU exits within `limit`. Without a process to wait for there is nothing to do.
-async fn exits_within(child: &mut Option<tokio::process::Child>, limit: Duration) -> bool {
-    match child {
-        Some(c) => matches!(tokio::time::timeout(limit, c.wait()).await, Ok(Ok(_))),
-        None => true,
+/// Each part of the wait counts for a second at most, so a PC that sleeps in it (Windows' clock
+/// goes on) does not use up the time macOS has to shut down.
+async fn exits_within(child: &mut Option<Child>, limit: Duration) -> bool {
+    let Some(child) = child else { return true };
+    let mut left = limit;
+    loop {
+        let part = left.min(Duration::from_secs(1));
+        if let Ok(exit) = tokio::time::timeout(part, child.wait()).await {
+            return exit.is_ok();
+        }
+        left -= part;
+        if left.is_zero() {
+            return false;
+        }
     }
+}
+
+/// The end of the QEMU log at `path`; empty without one.
+fn read_log_tail(path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 64 << 10;
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(TAIL)))?;
+        let mut bytes = Vec::new();
+        file.take(TAIL).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    String::from_utf8_lossy(&read().unwrap_or_default()).into_owned()
+}
+
+/// Begins a line of Orchard's own in the QEMU log.
+const ORCHARD_NOTE: &str = "orchard: ";
+
+/// The last lines of a QEMU log that can say why QEMU ended: not reims-vgpu's notes and counts,
+/// which it also writes while QEMU exits.
+fn qemu_last_words(log: &str) -> Option<String> {
+    const NOTES: [&str; 4] =
+        ["reims-vgpu INFO ", "reims-vgpu: rt-diag ", "reims-vgpu: degradation counts:", "reims-vgpu: pacing"];
+    const LINES: usize = 3;
+    const CHARS: usize = 600;
+    let mut lines: Vec<String> = log
+        .lines()
+        .rev()
+        .filter(|l| !l.starts_with(ORCHARD_NOTE) && !NOTES.iter().any(|n| l.contains(n)))
+        // The WSL backend's log can have `wsl.exe`'s own messages, in UTF-16.
+        .map(|l| l.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string())
+        .filter(|l| !l.is_empty())
+        .take(LINES)
+        .collect();
+    lines.reverse();
+    let words = lines.join("\n    ");
+    // The cause is at the end of a long line.
+    let extra = words.chars().count().saturating_sub(CHARS);
+    let words = if extra == 0 { words } else { format!("...{}", words.chars().skip(extra).collect::<String>()) };
+    (!words.is_empty()).then_some(words)
 }
 
 /// Create `qemu.log` in `dir` for a new run, keeping the last run's as `qemu-previous.log`: the
 /// reason a VM stopped is usually wanted after it was started again.
-fn new_qemu_log(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+/// It begins with `note`: a wsmd that `wsm` started has no log of its own.
+fn new_qemu_log(dir: &std::path::Path, note: Option<&str>) -> std::io::Result<std::fs::File> {
     let _ = std::fs::create_dir_all(dir);
     let log = dir.join("qemu.log");
     if std::fs::metadata(&log).is_ok_and(|m| m.len() > 0) {
         let _ = std::fs::copy(&log, dir.join("qemu-previous.log"));
     }
-    std::fs::File::create(log)
+    let mut file = std::fs::File::create(log)?;
+    if let Some(note) = note {
+        use std::io::Write;
+        let _ = writeln!(file, "{ORCHARD_NOTE}{note}");
+    }
+    Ok(file)
 }
 
 /// What to do about Windows refusing to run a program, which it reports only as a number.
@@ -849,13 +1072,16 @@ mod tests {
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!("wsm-qemu-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        new_qemu_log(&dir).unwrap().write_all(b"first").unwrap();
+        new_qemu_log(&dir, None).unwrap().write_all(b"first").unwrap();
         assert!(!dir.join("qemu-previous.log").exists());
-        drop(new_qemu_log(&dir).unwrap());
+        drop(new_qemu_log(&dir, None).unwrap());
         assert_eq!(std::fs::read(dir.join("qemu-previous.log")).unwrap(), b"first");
         // An empty log (QEMU never ran) does not replace a useful one.
-        drop(new_qemu_log(&dir).unwrap());
+        new_qemu_log(&dir, Some("repaired")).unwrap().write_all(b"qemu: no").unwrap();
         assert_eq!(std::fs::read(dir.join("qemu-previous.log")).unwrap(), b"first");
+        let log = std::fs::read_to_string(dir.join("qemu.log")).unwrap();
+        assert_eq!(log, "orchard: repaired\nqemu: no");
+        assert_eq!(qemu_last_words(&log).as_deref(), Some("qemu: no"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -871,8 +1097,12 @@ mod tests {
         assert!(exits_within(&mut None, Duration::ZERO).await);
         let mut quick = Some(spawn(&["exit 0"], "exit 0"));
         assert!(exits_within(&mut quick, Duration::from_secs(20)).await);
+        // Longer than one part of the wait.
+        let mut later = Some(spawn(&["ping -n 3 127.0.0.1 >nul"], "sleep 1.5"));
+        assert!(exits_within(&mut later, Duration::from_secs(20)).await);
         let mut slow = Some(spawn(&["ping -n 30 127.0.0.1 >nul"], "sleep 30"));
         assert!(!exits_within(&mut slow, Duration::from_millis(100)).await);
+        assert!(!exits_within(&mut slow, Duration::from_millis(1200)).await);
         slow.unwrap().kill().await.unwrap();
     }
 
@@ -915,73 +1145,284 @@ mod tests {
         assert_eq!(vm.status().state, VmState::Stopped);
     }
 
-    /// A QEMU whose drive is full until `goes_on` times `cont`, on a socket of its own. Returns the
-    /// manager of its VM and the commands it was sent.
+    /// A VM whose QEMU is a test program with a QMP socket of its own.
     #[cfg(unix)]
-    fn vm_held_by_a_full_drive(name: &str, goes_on: usize) -> (VmLifecycleManager, Arc<parking_lot::Mutex<Vec<String>>>) {
-        use std::io::{BufRead, BufReader, Write};
-        let dir = std::env::temp_dir().join(format!("wsm-full-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("q.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let sent = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
-        let log = Arc::clone(&sent);
-        std::thread::spawn(move || {
-            for client in listener.incoming() {
-                let mut w = client.unwrap();
-                let mut r = BufReader::new(w.try_clone().unwrap());
-                w.write_all(b"{\"QMP\":{}}\n").unwrap();
-                let mut line = String::new();
-                while r.read_line(&mut line).unwrap_or(0) > 0 {
-                    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
-                    let command = v["execute"].as_str().unwrap().to_string();
-                    line.clear();
-                    log.lock().push(command.clone());
-                    let held = log.lock().iter().filter(|c| *c == "cont").count() < goes_on;
-                    let answer = match command.as_str() {
-                        "query-status" => serde_json::json!({ "status": if held { "io-error" } else { "running" } }),
-                        "query-block" => serde_json::json!([{ "io-status": if held { "nospace" } else { "ok" } }]),
-                        _ => serde_json::json!({}),
-                    };
-                    let _ = writeln!(w, "{}", serde_json::json!({ "return": answer }));
+    struct FakeQemu {
+        vm: VmLifecycleManager,
+        /// The commands it was sent.
+        sent: Arc<parking_lot::Mutex<Vec<String>>>,
+        dir: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeQemu {
+        /// It hangs up on the first `refuses` clients, answers `query-status` with what `status`
+        /// makes of the commands so far, and exits on the command `exits_on`.
+        fn new(
+            name: &str,
+            refuses: usize,
+            exits_on: &'static str,
+            status: impl Fn(&[String]) -> &'static str + Send + 'static,
+        ) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            let dir = std::env::temp_dir().join(format!("wsm-qemu-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let socket = dir.join("q.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let sent = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+            let log = Arc::clone(&sent);
+            let exit = dir.join("exit");
+            std::thread::spawn(move || {
+                for client in listener.incoming().skip(refuses) {
+                    let mut w = client.unwrap();
+                    let mut r = BufReader::new(w.try_clone().unwrap());
+                    let _ = w.write_all(b"{\"QMP\":{}}\n");
+                    let mut line = String::new();
+                    while r.read_line(&mut line).unwrap_or(0) > 0 {
+                        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let command = v["execute"].as_str().unwrap().to_string();
+                        line.clear();
+                        log.lock().push(command.clone());
+                        let status = status(&log.lock());
+                        let answer = match command.as_str() {
+                            "query-status" => serde_json::json!({ "status": status }),
+                            "query-block" => serde_json::json!([{ "io-status": if status == "io-error" { "nospace" } else { "ok" } }]),
+                            _ => serde_json::json!({}),
+                        };
+                        let _ = writeln!(w, "{}", serde_json::json!({ "return": answer }));
+                        if command == exits_on {
+                            std::fs::write(&exit, "").unwrap();
+                        }
+                    }
                 }
+            });
+            let mut cfg = WsmConfig::default();
+            cfg.daemon.qmp_addr = format!("unix:{}", socket.display());
+            let mut vm = VmLifecycleManager::new(cfg, detect_host_capabilities(), false);
+            vm.stop_limits = StopLimits {
+                reach: Duration::from_millis(500),
+                retry: Duration::from_millis(100),
+                shutdown: Duration::from_secs(2),
+                power_button: Duration::from_secs(1),
+                quit: Duration::from_secs(10),
+            };
+            let process = Command::new("sh")
+                .args(["-c", "while [ ! -e \"$0\" ]; do sleep 0.05; done"])
+                .arg(dir.join("exit"))
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            {
+                let mut g = vm.inner.write();
+                g.backend = VmBackendKind::QemuKvm;
+                g.child = Some(process);
+                g.state = VmState::Running;
+                g.log_path = dir.join("qemu.log");
             }
-        });
-        let mut cfg = WsmConfig::default();
-        cfg.daemon.qmp_addr = format!("unix:{}", socket.display());
-        let vm = VmLifecycleManager::new(cfg, detect_host_capabilities(), false);
-        {
-            let mut g = vm.inner.write();
-            g.backend = VmBackendKind::QemuKvm;
-            g.child = Some(Command::new("sleep").arg("60").kill_on_drop(true).spawn().unwrap());
-            g.state = VmState::Running;
+            Self { vm, sent, dir }
         }
-        (vm, sent)
+
+        fn was_sent(&self, command: &str) -> bool {
+            self.sent.lock().iter().any(|c| c == command)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeQemu {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A QEMU whose drive is full until `goes_on` times `cont`.
+    #[cfg(unix)]
+    fn vm_held_by_a_full_drive(name: &str, goes_on: usize) -> FakeQemu {
+        FakeQemu::new(name, 0, "quit", move |sent| {
+            if sent.iter().filter(|c| *c == "cont").count() < goes_on { "io-error" } else { "running" }
+        })
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn macos_goes_on_once_a_full_drive_has_space() {
-        let (vm, _) = vm_held_by_a_full_drive("full", 2);
+        let qemu = vm_held_by_a_full_drive("full", 2);
+        let vm = &qemu.vm;
         assert!(!vm.status().disk_full);
-        vm.check_disk_full().await.unwrap();
+        vm.check_held().await.unwrap();
         assert!(vm.status().disk_full);
-        vm.check_disk_full().await.unwrap();
+        vm.check_held().await.unwrap();
         assert!(!vm.status().disk_full);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn a_paused_or_stopping_vm_is_not_told_to_go_on() {
-        let (vm, sent) = vm_held_by_a_full_drive("busy", 1);
+        let qemu = vm_held_by_a_full_drive("busy", 1);
+        let vm = &qemu.vm;
         {
             let _stopping = vm.transition.lock().await;
-            vm.check_disk_full().await.unwrap();
+            vm.check_held().await.unwrap();
         }
         vm.inner.write().state = VmState::Paused;
-        vm.check_disk_full().await.unwrap();
-        assert!(!sent.lock().iter().any(|c| c == "cont"), "{:?}", sent.lock());
+        vm.check_held().await.unwrap();
+        assert!(!qemu.was_sent("cont"), "{:?}", qemu.sent.lock());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hypervisor_that_gave_up_is_reported_and_macos_not_told_to_go_on() {
+        let qemu = FakeQemu::new("failed", 0, "quit", |_| "internal-error");
+        let vm = &qemu.vm;
+        assert!(!vm.status().hypervisor_failed);
+        vm.check_held().await.unwrap();
+        let st = vm.status();
+        assert!(st.hypervisor_failed && !st.disk_full);
+        assert_eq!(st.state, VmState::Running);
+        vm.inner.write().state = VmState::Paused;
+        assert!(vm.status().hypervisor_failed);
+        assert!(vm.resume().await.unwrap_err().to_string().contains("wsm stop"));
+        assert_eq!(vm.status().state, VmState::Paused);
+        assert!(!qemu.was_sent("cont"));
+        // Closed at once, without asking macOS.
+        assert_eq!(vm.stop(false).await.unwrap(), StopOutcome::HypervisorFailed);
+        assert!(qemu.was_sent("quit") && !qemu.was_sent("system_powerdown"));
+        assert!(!vm.status().hypervisor_failed);
+    }
+
+    /// An older QEMU only pauses, as it also does when someone asks for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_paused_whpx_vm_failed_only_if_its_log_says_so() {
+        let qemu = FakeQemu::new("whpx", 0, "quit", |_| "paused");
+        let vm = &qemu.vm;
+        std::fs::write(qemu.dir.join("qemu.log"), "qemu: WHPX: Unexpected VP exit code 4\n").unwrap();
+        vm.check_held().await.unwrap();
+        assert!(!vm.status().hypervisor_failed, "not WHPX");
+        vm.inner.write().backend = VmBackendKind::QemuWhpx;
+        vm.check_held().await.unwrap();
+        assert!(vm.status().hypervisor_failed);
+        // Noted once: the line can leave the end of the log.
+        std::fs::write(qemu.dir.join("qemu.log"), "").unwrap();
+        vm.check_held().await.unwrap();
+        assert!(vm.status().hypervisor_failed);
+        vm.pause().await.unwrap();
+        assert!(vm.resume().await.unwrap_err().to_string().contains("wsm stop"));
+        assert!(!qemu.was_sent("cont"));
+        {
+            let mut g = vm.inner.write();
+            g.state = VmState::Running;
+            g.hypervisor_failed = false;
+        }
+        vm.check_held().await.unwrap();
+        assert!(!vm.status().hypervisor_failed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_says_whether_macos_shut_down() {
+        let qemu = FakeQemu::new("clean", 0, "system_powerdown", |_| "running");
+        assert_eq!(qemu.vm.stop(false).await.unwrap(), StopOutcome::Clean);
+        assert!(!qemu.was_sent("quit"));
+
+        // Only the keys work, as with macOS 15 and later.
+        let qemu = FakeQemu::new("keys", 0, "send-key", |_| "running");
+        assert_eq!(qemu.vm.stop(false).await.unwrap(), StopOutcome::Clean);
+
+        let qemu = FakeQemu::new("ignored", 0, "quit", |_| "running");
+        assert_eq!(qemu.vm.stop(false).await.unwrap(), StopOutcome::CutOff);
+        assert!(qemu.was_sent("system_powerdown"));
+        assert_eq!(qemu.vm.status().state, VmState::Stopped);
+        assert_eq!(qemu.vm.stop(false).await.unwrap(), StopOutcome::Clean, "already stopped");
+
+        let qemu = FakeQemu::new("force", 0, "quit", |_| "running");
+        assert_eq!(qemu.vm.stop(true).await.unwrap(), StopOutcome::Clean);
+        assert!(!qemu.was_sent("system_powerdown"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_tries_again_while_the_control_socket_is_busy() {
+        let qemu = FakeQemu::new("held", 2, "system_powerdown", |_| "running");
+        assert_eq!(qemu.vm.stop(false).await.unwrap(), StopOutcome::Clean);
+        assert!(qemu.was_sent("system_powerdown"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_that_reaches_nothing_leaves_macos_running() {
+        let qemu = FakeQemu::new("gone", 0, "quit", |_| "running");
+        std::fs::remove_file(qemu.dir.join("q.sock")).unwrap();
+        let e = qemu.vm.stop(false).await.unwrap_err();
+        assert!(e.to_string().contains("wsm stop --force"), "{e}");
+        let st = qemu.vm.status();
+        assert_eq!(st.state, VmState::Running);
+        assert!(st.pid.is_some());
+
+        // orchard-agent asked macOS: only wait for it.
+        let exit = qemu.dir.join("exit");
+        let shuts_down = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            std::fs::write(exit, "").unwrap();
+        });
+        assert_eq!(qemu.vm.stop_asked(false, true).await.unwrap(), StopOutcome::Clean);
+        shuts_down.await.unwrap();
+
+        let qemu = FakeQemu::new("gone-force", 0, "quit", |_| "running");
+        std::fs::remove_file(qemu.dir.join("q.sock")).unwrap();
+        assert_eq!(qemu.vm.stop(true).await.unwrap(), StopOutcome::Clean);
+        assert_eq!(qemu.vm.status().state, VmState::Stopped);
+    }
+
+    #[test]
+    fn a_status_of_an_older_wsmd_is_read() {
+        let mut v = serde_json::to_value(simulator().status()).unwrap();
+        for field in ["hypervisor_failed", "gpu_driver_updated"] {
+            assert_eq!(v.as_object_mut().unwrap().remove(field), Some(false.into()));
+        }
+        let st: VmStatusReport = serde_json::from_value(v).unwrap();
+        assert!(!st.hypervisor_failed && !st.gpu_driver_updated);
+    }
+
+    #[test]
+    fn last_words_are_qemus_error_not_the_notes_after_it() {
+        let error = "qemu-system-x86_64: -device reims-graphics-pci: failed to find romfile";
+        let notes = "2026-12-22T14:04:34Z reims-vgpu: rt-diag memory: 0 blocks\n".repeat(30);
+        let end = "2026-12-22T14:04:34Z reims-vgpu: degradation counts: a 1\n";
+        assert_eq!(qemu_last_words(&format!("{error}\n\n{notes}{end}")).as_deref(), Some(error));
+        let fatal = "2026-12-22T14:04:35Z reims-vgpu: fatal: the GPU was lost";
+        assert_eq!(
+            qemu_last_words(&format!("a\nb\n{error}\n{notes}{fatal}\n{end}")),
+            Some(format!("b\n    {error}\n    {fatal}"))
+        );
+        assert_eq!(qemu_last_words(&format!("{notes}{end}")), None);
+        assert_eq!(qemu_last_words(""), None);
+        let long = qemu_last_words(&format!("{}\u{1b}\0 cause\n", "\u{e9}".repeat(5000))).unwrap();
+        assert!(long.starts_with("...\u{e9}") && long.ends_with("\u{e9} cause"), "{long}");
+        assert_eq!(long.chars().count(), 603);
+    }
+
+    #[test]
+    fn a_log_tail_starts_anywhere_and_takes_any_bytes() {
+        let path = std::env::temp_dir().join(format!("wsm-log-tail-{}", std::process::id()));
+        assert_eq!(read_log_tail(&path), "");
+        let mut bytes = "\u{e9}".repeat(40_000).into_bytes();
+        bytes.extend(b"\xff\xfe the end");
+        std::fs::write(&path, &bytes).unwrap();
+        let tail = read_log_tail(&path);
+        assert!(tail.ends_with(" the end") && tail.chars().count() < 40_000);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_driver_update_belongs_to_one_launch() {
+        let vm = simulator();
+        vm.inner.write().launches = 2;
+        vm.set_gpu_driver_updated(1);
+        assert!(!vm.inner.read().gpu_driver_updated);
+        vm.set_gpu_driver_updated(2);
+        assert!(vm.inner.read().gpu_driver_updated);
+        assert!(!vm.status().gpu_driver_updated, "nothing runs");
     }
 
     #[tokio::test]
@@ -997,13 +1438,17 @@ mod tests {
             g.child = Some(child);
             g.state = VmState::Running;
             g.started_at = Some(Instant::now());
+            g.log_path = std::env::temp_dir().join(format!("wsm-crash-log-{}", std::process::id()));
+            std::fs::write(&g.log_path, "qemu: no such disk\nreims-vgpu: pacing 1\n").unwrap();
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let st = vm.status();
             if st.state != VmState::Running {
                 assert_eq!(st.state, VmState::Error);
-                assert!(st.last_exit.unwrap().contains("unexpectedly"));
+                let why = st.last_exit.unwrap();
+                assert!(why.contains("unexpectedly") && why.ends_with(": qemu: no such disk"), "{why}");
+                let _ = std::fs::remove_file(&vm.inner.read().log_path);
                 assert!(st.pid.is_none());
                 break;
             }

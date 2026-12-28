@@ -128,6 +128,10 @@ On AMD integrated graphics, more GPU memory usually stops the device losses: in 
 
 The log markers and the "restart once, then switch" rule come from [WSM](https://github.com/mxhm11cr/WSM) (Apache-2.0).
 
+## After a graphics driver update
+
+QEMU keeps the graphics driver it started with. If you update the driver of your PC while macOS runs or is paused, heavy GPU work in Mac apps can fail until macOS starts again. `reims-vgpu` releases of 2026-12-28 and later notice this when it first fails. `wsm status` and `wsm gpu info` then say so. Run `wsm stop`, then `wsm start`.
+
 ## Without reims-vgpu (the default)
 
 Without `reims-vgpu` (or with basic graphics chosen), QEMU gives macOS a `vmware-svga` display adapter with 256 MB of video memory. macOS has no Metal acceleration on it, so apps that need Metal may run slowly or refuse to start, and heavy UI animation costs CPU time. `wsm doctor` reports this as:

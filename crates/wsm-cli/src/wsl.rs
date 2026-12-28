@@ -463,6 +463,7 @@ pub async fn cmd_list(verbose: bool, running: bool, quiet: bool, online: bool) -
 /// read `wsm.toml` again (like `wsl --shutdown`, which is how WSL applies `.wslconfig`).
 pub async fn cmd_shutdown() -> Result<()> {
     let mut stopped = 0;
+    let mut failures = Vec::new();
     for name in list_instances() {
         let Ok(cfg) = WsmConfig::load_or_default(&instance_config_path(&name)) else {
             continue;
@@ -474,11 +475,16 @@ pub async fn cmd_shutdown() -> Result<()> {
         }
         // Every reachable daemon exits, also with the VM already stopped, so config edits
         // apply on the next start. An unreachable daemon is simply not running.
-        if let Ok(DaemonResponse::Error { message }) =
-            send_daemon_request(&cfg.daemon.control_addr, &DaemonRequest::Shutdown).await
-        {
-            bail!("{}", tr!("could not shut down {}: {}", name, message));
+        match send_daemon_request(&cfg.daemon.control_addr, &DaemonRequest::Shutdown).await {
+            Ok(DaemonResponse::Error { message }) => {
+                failures.push(tr!("could not shut down {}: {}", name, message));
+            }
+            Ok(DaemonResponse::CutOff { message }) => eprintln!("{name}: {message}"),
+            _ => {}
         }
+    }
+    if !failures.is_empty() {
+        bail!("{}", failures.join("\n"));
     }
     if stopped == 0 {
         println!("{}", tr!("No macOS instance is running."));

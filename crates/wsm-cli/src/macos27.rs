@@ -924,7 +924,11 @@ async fn shutdown_daemon(config: &WsmConfig) -> Result<()> {
     if vm_state(config).await.is_none() {
         return Ok(());
     }
-    let _ = send_daemon_request(&config.daemon.control_addr, &DaemonRequest::Shutdown).await;
+    if let Ok(DaemonResponse::Error { message }) =
+        send_daemon_request(&config.daemon.control_addr, &DaemonRequest::Shutdown).await
+    {
+        bail!("{}", tr!("could not stop the VM: {}", message));
+    }
     let deadline = Instant::now() + Duration::from_secs(300);
     while vm_state(config).await.is_some() {
         if Instant::now() > deadline {
@@ -938,7 +942,13 @@ async fn shutdown_daemon(config: &WsmConfig) -> Result<()> {
 /// Restart macOS (graceful stop, then start).
 async fn restart_vm(config: &WsmConfig) -> Result<()> {
     println!("{}", tr!("  Restarting macOS..."));
-    let _ = send_daemon_request(&config.daemon.control_addr, &DaemonRequest::StopVm { force: false }).await;
+    let stop = |force| DaemonRequest::StopVm { force, reads_cut_off: true };
+    // It fails when nothing could ask macOS to shut down: do not cut its power later instead.
+    if let Ok(DaemonResponse::Error { message }) =
+        send_daemon_request(&config.daemon.control_addr, &stop(false)).await
+    {
+        bail!("{}", tr!("could not stop the VM: {}", message));
+    }
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut forced = false;
     loop {
@@ -946,7 +956,7 @@ async fn restart_vm(config: &WsmConfig) -> Result<()> {
             Some(VmState::Stopped | VmState::Error) | None => break,
             _ if Instant::now() > deadline && !forced => {
                 forced = true;
-                let _ = send_daemon_request(&config.daemon.control_addr, &DaemonRequest::StopVm { force: true }).await;
+                let _ = send_daemon_request(&config.daemon.control_addr, &stop(true)).await;
             }
             _ if Instant::now() > deadline + Duration::from_secs(60) => {
                 bail!("{}", tr!("macOS did not stop for the restart"));

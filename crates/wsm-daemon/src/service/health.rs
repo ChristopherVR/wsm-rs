@@ -6,17 +6,19 @@ use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tracing::{debug, warn};
 use wsm_core::gpu_fallback::{
-    GpuAction, GpuFallbackState, GpuFault, GraphicsChoice, gpu_fault_in_log, recovery_action,
+    GpuAction, GpuFallbackState, GpuFault, GraphicsChoice, driver_updated_in_log, gpu_fault_in_log,
+    recovery_action,
 };
 use wsm_hypervisor::{QmpClient, VmBackendKind, VmState};
 
 /// Snapshot the end so even a continuously writing driver cannot keep us here.
 /// Re-read enough bytes to match markers split across polls or buffers.
-fn scan(mut file: impl Read + Seek, offset: u64) -> std::io::Result<(u64, GpuFault)> {
+/// Returns where it ended, the newest fault, and whether the graphics driver was updated.
+fn scan(mut file: impl Read + Seek, offset: u64) -> std::io::Result<(u64, GpuFault, bool)> {
     const OVERLAP: usize = 64;
     let end = file.seek(SeekFrom::End(0))?;
     if offset == end {
-        return Ok((end, GpuFault::None));
+        return Ok((end, GpuFault::None, false));
     }
     let start = if offset > end {
         0
@@ -28,20 +30,23 @@ fn scan(mut file: impl Read + Seek, offset: u64) -> std::io::Result<(u64, GpuFau
     let mut buf = vec![0; 65536 + OVERLAP];
     let mut carry = 0;
     let mut latest = GpuFault::None;
+    let mut driver_updated = false;
     loop {
         let n = input.read(&mut buf[carry..])?;
         if n == 0 {
             break;
         }
         let size = carry + n;
-        let found = gpu_fault_in_log(&String::from_utf8_lossy(&buf[..size]));
+        let text = String::from_utf8_lossy(&buf[..size]);
+        driver_updated |= driver_updated_in_log(&text);
+        let found = gpu_fault_in_log(&text);
         if found != GpuFault::None {
             latest = found;
         }
         carry = size.min(OVERLAP);
         buf.copy_within(size - carry..size, 0);
     }
-    Ok((end - input.limit(), latest))
+    Ok((end - input.limit(), latest, driver_updated))
 }
 
 #[derive(Default)]
@@ -117,9 +122,10 @@ async fn wsl_memory(pid_file: &str) -> Option<(u64, u64)> {
 }
 
 impl WsmDaemon {
-    /// Notice when QEMU holds macOS because its disk image has no space. QEMU is asked only while orchard-agent does not answer: it serves one client at a time, and in WSL each
-    /// question starts a `wsl.exe`.
-    pub(super) async fn watch_disk(self: Arc<Self>) {
+    /// Notice when QEMU holds macOS: its disk image has no space, or the hypervisor gave up. QEMU is
+    /// asked only while orchard-agent does not answer: it serves one client at a time, and in WSL
+    /// each question starts a `wsl.exe`.
+    pub(super) async fn watch_held(self: Arc<Self>) {
         loop {
             let st = self.vm.status();
             let wsl = st.backend == VmBackendKind::QemuWslKvm;
@@ -128,12 +134,13 @@ impl WsmDaemon {
             if self.vm.status().state != VmState::Running
                 || wsm_core::setup_state::setup_in_progress(&self.config.data_dir())
                 || (!st.disk_full
+                    && !st.hypervisor_failed
                     && self.agent_call(|a| Ok(a.ping())).await.unwrap_or(false))
             {
                 continue;
             }
-            if let Err(e) = self.vm.check_disk_full().await {
-                debug!(error = %e, "could not ask QEMU about the disk");
+            if let Err(e) = self.vm.check_held().await {
+                debug!(error = %e, "could not ask QEMU whether it holds macOS");
             }
         }
     }
@@ -208,12 +215,15 @@ impl WsmDaemon {
                 continue;
             }
             let path = self.config.data_dir().join("logs/qemu.log");
-            let Ok(Ok((next, fault))) =
+            let Ok(Ok((next, fault, driver_updated))) =
                 tokio::task::spawn_blocking(move || scan(std::fs::File::open(path)?, offset)).await
             else {
                 continue;
             };
             offset = next;
+            if driver_updated {
+                self.vm.set_gpu_driver_updated(launch);
+            }
             if fault == GpuFault::None || self.vm.launched_graphics().1 != launch {
                 continue;
             }
@@ -339,7 +349,7 @@ mod tests {
         let mut data = vec![0xff; 65530];
         data.extend_from_slice(b"(rt-device-lost)");
         data.resize(500_000, 0);
-        let (offset, fault) = scan(Cursor::new(&data), 0).unwrap();
+        let (offset, fault, _) = scan(Cursor::new(&data), 0).unwrap();
         assert_eq!(fault, GpuFault::DeviceLost);
         assert_eq!(scan(Cursor::new(&data), offset).unwrap().1, GpuFault::None);
         data.extend_from_slice(b"vkCreateInstance failed");
@@ -353,6 +363,21 @@ mod tests {
                 .1,
             GpuFault::BelowFloor
         );
+    }
+
+    #[test]
+    fn scan_finds_a_driver_update_between_two_polls_and_a_later_fault() {
+        let mut data = b"booting\nreims-vgpu WARN the graphics driver on this comp".to_vec();
+        let (offset, _, updated) = scan(Cursor::new(&data), 0).unwrap();
+        assert!(!updated);
+        data.extend_from_slice(b"uter seems to have been updated while the VM ran\n");
+        let (offset, fault, updated) = scan(Cursor::new(&data), offset).unwrap();
+        assert!(updated);
+        assert_eq!(fault, GpuFault::None);
+        data.extend_from_slice(&[b'x'; 100]);
+        data.extend_from_slice(b"(rt-device-lost)");
+        let (_, fault, updated) = scan(Cursor::new(&data), offset).unwrap();
+        assert_eq!((fault, updated), (GpuFault::DeviceLost, false));
     }
 
     #[test]

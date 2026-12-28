@@ -980,7 +980,7 @@ impl GuestIo for LiveGuest {
     }
     fn stop_vm(&mut self, quit: bool) -> Result<()> {
         self.qmp = None;
-        match self.daemon(wsm_daemon::DaemonRequest::StopVm { force: quit })? {
+        match self.daemon(wsm_daemon::DaemonRequest::StopVm { force: quit, reads_cut_off: true })? {
             wsm_daemon::DaemonResponse::Error { message } => {
                 bail!("{}", tr!("could not stop the VM: {}", message))
             }

@@ -828,6 +828,17 @@ fn disk_full_text(disk_image: &Path) -> String {
     tr!("macOS stands still because the drive with {} is full. Free some space there: macOS goes on where it was within a minute or so.", disk_image.display())
 }
 
+fn hypervisor_failed_text() -> &'static str {
+    tr!("macOS stands still because this PC's hypervisor could not go on with it. Run `wsm stop`, then `wsm start`. If it happens again, run `wsm diagnostics`.")
+}
+
+fn gpu_driver_updated_text() -> &'static str {
+    tr!("The graphics driver of this PC was updated while macOS ran, so heavy GPU work in Mac apps can fail. Run `wsm stop`, then `wsm start`.")
+}
+
+/// Exit code of a `wsm stop` that had to cut macOS's power.
+const EXIT_CUT_OFF: i32 = 3;
+
 /// Returns None only for the in-process simulator, which launches apps via wsmd.
 /// A failed real boot must never fall through to a second launch via the daemon.
 async fn wait_for_guest_reply(
@@ -889,6 +900,9 @@ async fn wait_for_guest_reply(
                         check_boot_state(st.state, st.last_exit.as_deref())?;
                         if st.disk_full {
                             anyhow::bail!("{}", disk_full_text(&config.vm.disk_image));
+                        }
+                        if st.hypervisor_failed {
+                            anyhow::bail!("{}", hypervisor_failed_text());
                         }
                     }
                     DaemonResponse::Error { message } => anyhow::bail!("{message}"),
@@ -1367,8 +1381,15 @@ async fn run(cli: Cli) -> Result<()> {
             result
         }
         Commands::Stop { force } => {
-            let resp = send_daemon_request(&config.daemon.control_addr, &DaemonRequest::StopVm { force }).await?;
-            print_response(resp);
+            let request = DaemonRequest::StopVm { force, reads_cut_off: true };
+            match send_daemon_request(&config.daemon.control_addr, &request).await? {
+                DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                DaemonResponse::CutOff { message } => {
+                    eprintln!("{}", tr!("wsm: {}", message));
+                    std::process::exit(EXIT_CUT_OFF);
+                }
+                resp => print_response(resp),
+            }
             Ok(())
         }
         Commands::Pause => {
@@ -1422,6 +1443,12 @@ async fn run(cli: Cli) -> Result<()> {
             }
             if field("disk_full") == true {
                 println!("  {}", disk_full_text(&config.vm.disk_image));
+            }
+            if field("hypervisor_failed") == true {
+                println!("  {}", hypervisor_failed_text());
+            }
+            if field("gpu_driver_updated") == true {
+                println!("  {}", gpu_driver_updated_text());
             }
             let on_off = |b: bool| if b { tr!("on") } else { tr!("off") };
             println!(
@@ -1928,6 +1955,9 @@ async fn run(cli: Cli) -> Result<()> {
                         Some(p) => tr!("FAIL: {}", p),
                     }));
                 print_graphics_choice(&config, &caps, &info);
+                if current_vm_status(&config).await.is_some_and(|s| s.gpu_driver_updated) {
+                    println!("  {}", gpu_driver_updated_text());
+                }
                 if let Some((_, status)) = gpu_install::low_latency_status(&config, info.selected().map(|d| d.vendor_id)) {
                     println!("{}", tr!("  Low-latency video:  {}", status));
                 }
@@ -3138,7 +3168,7 @@ async fn cmd_bench_apps(config: WsmConfig, dir: &std::path::Path, frames: u32) -
     println!(
         "{}", tr!("  Wire Bandwidth Efficiency: {} MiB raw -> {} MiB LZ4+dirty-tile ({}x reduction)", format_args!("{:.2}", total_raw_bytes as f64 / (1024.0 * 1024.0)), format_args!("{:.2}", total_wire_bytes as f64 / (1024.0 * 1024.0)), format_args!("{:.1}", compression_ratio)));
 
-    let _ = daemon.handle_request(DaemonRequest::StopVm { force: false }).await;
+    let _ = daemon.handle_request(DaemonRequest::StopVm { force: false, reads_cut_off: true }).await;
     Ok(())
 }
 

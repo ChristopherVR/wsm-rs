@@ -144,6 +144,13 @@ pub fn gpu_fault_in_log(log: &str) -> GpuFault {
     }
 }
 
+/// Whether reims-vgpu warns in `log` that the host's graphics driver was updated under it. The
+/// programs it starts to compile large shaders then load another driver than QEMU did, and fail
+/// until QEMU is started again. Not a [`GpuFault`]: macOS goes on.
+pub fn driver_updated_in_log(log: &str) -> bool {
+    log.contains("the graphics driver on this computer seems ")
+}
+
 /// What to do after a fault. `losses` counts device losses within the last day, this one
 /// included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +302,17 @@ mod tests {
             gpu_fault_in_log("vkCreateInstance failed\n... rt's device is lost"),
             GpuFault::DeviceLost
         );
+    }
+
+    #[test]
+    fn finds_the_warning_about_an_updated_driver() {
+        assert!(driver_updated_in_log(
+            "2026-12-28T10:00:00Z reims-vgpu WARN stage: the graphics driver on this computer seems to have been \
+             updated while the VM ran\n"
+        ));
+        assert!(!driver_updated_in_log("reims-vgpu INFO: graphics driver 591.44\n(rt-device-lost)\n"));
+        let log = "the graphics driver on this computer seems to have been updated";
+        assert_eq!(gpu_fault_in_log(log), GpuFault::None);
     }
 
     #[test]

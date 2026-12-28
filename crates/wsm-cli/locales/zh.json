@@ -831,6 +831,8 @@
   "macOS settings applied (scroll direction, no screensaver or display sleep, Setup Assistant keys).": "已应用 macOS 设置 (滚动方向、停用屏幕保护程序和显示器睡眠、设置助理相关配置)。",
   "macOS settings applied (scroll direction, no screensaver, Setup Assistant keys). Display sleep and the screen lock need administrator rights: run `wsm trim --password`.": "已应用 macOS 设置 (滚动方向、停用屏幕保护程序、设置助理相关配置)。更改显示器睡眠和锁屏设置需要管理员权限。请运行 `wsm trim --password`。",
   "macOS stands still because the drive with {} is full. Free some space there: macOS goes on where it was within a minute or so.": "{} 所在的驱动器已满，macOS 已暂停运行。请在该驱动器上释放空间：macOS 会在大约一分钟内从原处继续。",
+  "macOS stands still because this PC's hypervisor could not go on with it. Run `wsm stop`, then `wsm start`. If it happens again, run `wsm diagnostics`.": "macOS 已停止运行，因为此电脑的虚拟机监控程序无法继续运行它。请先运行 `wsm stop`，再运行 `wsm start`。如果再次发生，请运行 `wsm diagnostics`。",
+  "The graphics driver of this PC was updated while macOS ran, so heavy GPU work in Mac apps can fail. Run `wsm stop`, then `wsm start`.": "此电脑的显卡驱动程序在 macOS 运行期间已更新，因此 Mac 应用中繁重的 GPU 任务可能会失败。请先运行 `wsm stop`，再运行 `wsm start`。",
   "macOS started, but orchard-agent never answered": "macOS 已启动，但 orchard-agent 始终未响应",
   "macOS time zone left as chosen in macOS (host: {}; `wsm trim --force` applies it).": "保留了在 macOS 中选择的时区。若要应用主机时区 ({})，请运行 `wsm trim --force`。",
   "macOS time zone set to {}.": "macOS 时区设置为 {} 。",

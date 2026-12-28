@@ -77,7 +77,7 @@ async fn end_to_end_subsystem_lifecycle_gpu_and_compositor() {
     ));
     assert!(matches!(
         daemon
-            .handle_request(DaemonRequest::StopVm { force: false })
+            .handle_request(DaemonRequest::StopVm { force: false, reads_cut_off: true })
             .await,
         DaemonResponse::Ok { .. }
     ));

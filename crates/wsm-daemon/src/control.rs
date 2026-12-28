@@ -26,6 +26,9 @@ pub enum DaemonRequest {
     },
     StopVm {
         force: bool,
+        /// The client knows [`DaemonResponse::CutOff`]. An older one gets that text as an `Ok`.
+        #[serde(default)]
+        reads_cut_off: bool,
     },
     /// Stop the VM gracefully, then exit the daemon (WSL's `--shutdown`). The next `wsm`
     /// command starts a fresh daemon, which reads `wsm.toml` again.
@@ -121,6 +124,10 @@ pub enum DaemonResponse {
     HostDesktop {
         port: u16,
         password: String,
+    },
+    /// The VM is stopped, but macOS did not shut down: its power was cut.
+    CutOff {
+        message: String,
     },
 }
 
@@ -423,9 +430,9 @@ mod tests {
     #[test]
     fn signed_requests_are_accepted_once() {
         let auth = ControlAuth::new(TOKEN);
-        let line = signed_request_line(TOKEN, &DaemonRequest::StopVm { force: true }).unwrap();
+        let line = signed_request_line(TOKEN, &DaemonRequest::StopVm { force: true, reads_cut_off: true }).unwrap();
         match auth.check_line(&line) {
-            Ok(DaemonRequest::StopVm { force: true }) => {}
+            Ok(DaemonRequest::StopVm { force: true, .. }) => {}
             other => panic!("unexpected {other:?}"),
         }
         assert!(matches!(auth.check_line(&line), Err(Rejection::Reply(_))));

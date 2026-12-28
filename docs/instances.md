@@ -57,7 +57,7 @@ The choice is stored in a `default-instance` file in the config folder.
 | Command | Effect |
 |---|---|
 | `wsm start` / `wsm -d <name> start` | Boot the instance (or resume it if paused) |
-| `wsm stop` / `wsm -d <name> stop` | Ask macOS to shut down, wait for it, and stop QEMU |
+| `wsm stop` / `wsm -d <name> stop` | Ask macOS to shut down, wait for it, and stop QEMU. Exit code 3 means that macOS did not shut down in time and its power was cut. |
 | `wsm --shutdown` | Gracefully stop every running or paused instance |
 | `wsm -t <name>` (`--terminate`) | Stop that instance immediately (`stop --force`), without letting macOS shut down. Use it only when macOS does not respond. |
 

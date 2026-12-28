@@ -169,7 +169,7 @@ It keeps a private, writable copy of the variable store. If your distribution in
 
 ### Something else
 
-Check `Last exit:` in `wsm status` and the end of `qemu.log` (see [Where things are](#where-things-are)). Then run `wsm vm-cmd` to print the exact QEMU command line Orchard uses.
+Check `Last exit:` in `wsm status`, which shows QEMU's own last lines when it failed, and the end of `qemu.log` (see [Where things are](#where-things-are)). Then run `wsm vm-cmd` to print the exact QEMU command line Orchard uses.
 
 ## macOS is paused or slow to respond
 
@@ -186,6 +186,20 @@ You can also pause and resume by hand with `wsm pause` and `wsm resume`.
 ### macOS stands still because the drive is full
 
 On Linux, and with QEMU in WSL 2, QEMU stops macOS when the drive that holds the macOS disk image has no space left. `wsm status` says so. Free some space on that drive: Orchard lets macOS go on where it was within about a minute, and macOS does not notice the failed write. If you stop macOS instead, unsaved work is lost.
+
+### macOS stands still because the hypervisor could not go on
+
+KVM (Linux, WSL 2) or the Windows Hypervisor Platform can fail to run macOS any further. macOS then stands still for good, and `wsm status` says so. Run `wsm stop`, which closes QEMU at once because macOS can no longer shut down, then `wsm start`. Unsaved work is lost. If it happens again, run `wsm diagnostics`: the end of `qemu.log` in it says what the hypervisor reported.
+
+### `wsm stop` says that macOS did not shut down
+
+`wsm stop` asks macOS to shut down and waits up to 90 seconds. These are its exit codes:
+
+| Exit code | Meaning |
+|---|---|
+| 0 | macOS shut down, was already stopped, or you used `--force`. |
+| 3 | macOS did not shut down, so QEMU was closed. Unsaved work may be lost. An unsaved document, a locked screen, Setup Assistant, the macOS installer or Recovery can hold a shutdown up. |
+| 1 | The stop failed. If it says that QEMU's control socket did not answer, nothing could ask macOS to shut down, and it keeps running. Shut it down from its Apple menu, or cut its power with `wsm stop --force`. |
 
 ## orchard-agent is not responding
 

@@ -831,6 +831,8 @@
   "macOS settings applied (scroll direction, no screensaver or display sleep, Setup Assistant keys).": "macOS の設定を適用しました (スクロール方向、スクリーンセーバーとディスプレイスリープの無効化、設定アシスタントの設定)。",
   "macOS settings applied (scroll direction, no screensaver, Setup Assistant keys). Display sleep and the screen lock need administrator rights: run `wsm trim --password`.": "macOS の設定を適用しました (スクロール方向、スクリーンセーバーの無効化、設定アシスタントの設定)。ディスプレイスリープと画面ロックの変更には管理者権限が必要です。`wsm trim --password` を実行してください。",
   "macOS stands still because the drive with {} is full. Free some space there: macOS goes on where it was within a minute or so.": "{} があるドライブがいっぱいのため、macOS は停止しています。空き容量を増やすと、macOS は約 1 分以内に続きから再開します。",
+  "macOS stands still because this PC's hypervisor could not go on with it. Run `wsm stop`, then `wsm start`. If it happens again, run `wsm diagnostics`.": "この PC のハイパーバイザーが macOS の実行を続けられなかったため、macOS は停止しています。`wsm stop` を実行してから `wsm start` を実行してください。再び起きる場合は `wsm diagnostics` を実行してください。",
+  "The graphics driver of this PC was updated while macOS ran, so heavy GPU work in Mac apps can fail. Run `wsm stop`, then `wsm start`.": "macOS の実行中にこの PC のグラフィックスドライバーが更新されたため、Mac アプリの負荷の高い GPU 処理が失敗することがあります。`wsm stop` を実行してから `wsm start` を実行してください。",
   "macOS started, but orchard-agent never answered": "macOS は起動しましたが、orchard-agent から応答がありませんでした",
   "macOS time zone left as chosen in macOS (host: {}; `wsm trim --force` applies it).": "macOS のタイムゾーンは変更していません。ホストのタイムゾーン ({}) を適用するには `wsm trim --force` を実行してください。",
   "macOS time zone set to {}.": "macOS タイムゾーンを {} に設定しました。",

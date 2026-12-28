@@ -105,7 +105,7 @@ Opens the inline macOS zsh shell (the same as plain `wsm`). `--gui` opens the ma
 | Command | What it does |
 |---|---|
 | `wsm start [--gui] [--win-frame]` | Starts `wsmd` if needed and boots macOS in the background. `--gui` also opens the full macOS desktop window. |
-| `wsm stop [--force]` | Stops the VM of the current instance. |
+| `wsm stop [--force]` | Asks macOS to shut down, waits for it, and stops the VM of the current instance. If macOS does not shut down within 90 seconds, its power is cut and the exit code is 3 (see [Stopping macOS](troubleshooting.md#wsm-stop-says-that-macos-did-not-shut-down)). `--force` cuts the power at once. |
 | `wsm shutdown` | Gracefully stops every instance's VM and its `wsmd` daemon. The next command starts a fresh daemon that reads `wsm.toml` again, so this is how configuration changes take effect. WSL form: `wsm --shutdown`. |
 | `wsm -t <NAME>` | Stops one instance (`wsm --instance <NAME> stop --force`). WSL form: `--terminate`. |
 | `wsm pause` / `wsm resume` | Pauses the VM's vCPUs so it uses no host CPU, and resumes it. Orchard also does this automatically when macOS is idle. |
