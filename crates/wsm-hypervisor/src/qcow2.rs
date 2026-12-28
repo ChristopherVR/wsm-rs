@@ -73,6 +73,16 @@ pub fn version(path: &Path) -> Option<u32> {
     (magic == MAGIC).then_some(version)
 }
 
+/// The size of the disk that the image at `path` holds, in bytes.
+pub fn virtual_size(path: &Path) -> io::Result<u64> {
+    let mut head = [0; 32];
+    File::open(path)?.read_exact(&mut head)?;
+    if head[..4] != MAGIC.to_be_bytes() {
+        return Err(refuse("not a qcow2 image"));
+    }
+    Ok(u64::from_be_bytes(head[24..].try_into().unwrap()))
+}
+
 /// Parts of the image file that hold no data, in order and joined where they touch.
 pub fn free_ranges(f: &mut File) -> io::Result<Vec<Range<u64>>> {
     let file_len = f.metadata()?.len();

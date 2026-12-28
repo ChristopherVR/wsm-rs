@@ -161,6 +161,7 @@ Export and unregister need the instance to be stopped (`wsm -t <NAME>`). See [Ma
 |---|---|
 | `wsm resources` | Shows vCPUs, memory, display resolution, UI scale and idle settings. WSL-style alias: `wsm --manage`. |
 | `wsm resources --cpus <N> --memory <MiB> --resolution <WxH> --ui-scale <S>` | Changes them (vCPUs 2 to 16, memory from 4096 MiB, UI scale `auto` or 100 to 300 in steps of 25). Run `wsm --shutdown` to apply; the next command starts macOS with the new settings. |
+| `wsm resources --disk-gb <GiB>` | Makes the macOS disk larger. macOS must be shut down. See [Make the disk larger](disk-space.md#make-the-disk-larger). |
 | `wsm compact` | Compacts the macOS disk image with zstd compression to reclaim host disk space. The VM must be stopped. |
 | `wsm compact --free-space` | Frees the space of files deleted in macOS, in seconds and while macOS runs. See [Manage disk space](disk-space.md). |
 | `wsm compact --installers` | Deletes Apple's full macOS installers (about 15 GB each) kept for later installs. |

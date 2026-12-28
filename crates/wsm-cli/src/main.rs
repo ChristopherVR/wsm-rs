@@ -357,6 +357,9 @@ enum Commands {
         /// UI scale ("auto" or 100..300 in steps of 25).
         #[arg(long)]
         ui_scale: Option<String>,
+        /// Make the macOS disk larger: its new size in GiB. macOS must be shut down.
+        #[arg(long)]
+        disk_gb: Option<u64>,
     },
     /// Apply the Orchard guest performance profile inside macOS (trims PerfPowerServices, Spotlight, Siri, tips, widgets).
     Trim {
@@ -1703,7 +1706,17 @@ async fn run(cli: Cli) -> Result<()> {
             memory,
             resolution,
             ui_scale,
-        } => parity::cmd_resources(config, &cfg_path, cpus, memory, resolution, ui_scale),
+            disk_gb,
+        } => {
+            let others = cpus.is_some() || memory.is_some() || resolution.is_some() || ui_scale.is_some();
+            if let Some(gb) = disk_gb {
+                parity::cmd_grow_disk(&config, gb).await?;
+                if !others {
+                    return Ok(());
+                }
+            }
+            parity::cmd_resources(config, &cfg_path, cpus, memory, resolution, ui_scale)
+        }
         Commands::Trim { password, force } => parity::cmd_trim(&config, password, force),
         Commands::SimTune => parity::cmd_sim_tune(&config),
         Commands::Ios { action } => {

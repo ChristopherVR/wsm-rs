@@ -1077,5 +1077,9 @@
   "Instead free the space of files you deleted in macOS. This takes seconds while macOS runs, and the image gets smaller by the next time macOS stops": "改为释放在 macOS 中已删除文件的空间。macOS 运行时只需几秒钟,映像最迟会在 macOS 下次停止时变小",
   "macOS could not free its unused space: {}": "macOS 无法释放未使用的空间: {}",
   "Freed the {} GiB that macOS does not use. The disk image gets smaller by the next time macOS stops (`wsm stop`).": "已释放 macOS 未使用的 {} GiB。磁盘映像最迟会在 macOS 下次停止时 (`wsm stop`) 变小。",
-  "warning: Linux keeps time by {} instead of the CPU's own clock (TSC), usually because it found that clock unreliable. macOS can then restart over and over with a kernel panic. A BIOS/UEFI update of the PC often helps.": "警告：Linux 使用 {} 计时，而不是 CPU 自身的时钟 (TSC)，通常是因为它认为该时钟不可靠。macOS 可能因此反复发生内核崩溃并重启。更新电脑的 BIOS/UEFI 通常有帮助。"
+  "warning: Linux keeps time by {} instead of the CPU's own clock (TSC), usually because it found that clock unreliable. macOS can then restart over and over with a kernel panic. A BIOS/UEFI update of the PC often helps.": "警告：Linux 使用 {} 计时，而不是 CPU 自身的时钟 (TSC)，通常是因为它认为该时钟不可靠。macOS 可能因此反复发生内核崩溃并重启。更新电脑的 BIOS/UEFI 通常有帮助。",
+  "Make the macOS disk larger: its new size in GiB. macOS must be shut down": "增大 macOS 磁盘：以 GiB 为单位的新大小。macOS 必须已关机",
+  "The macOS disk grew from {} to {} GiB. To let macOS use the space, run these commands in its Terminal, with the numbers the first one shows:": "macOS 磁盘已从 {} GiB 增大到 {} GiB。要让 macOS 使用这些空间，请在其“终端”中运行以下命令，并使用第一条命令显示的编号：",
+  "the macOS disk has {} GiB and can only grow, up to {} GiB": "macOS 磁盘为 {} GiB，只能增大，最大 {} GiB",
+  "could not make the macOS disk larger": "无法增大 macOS 磁盘"
 }

@@ -674,6 +674,7 @@ pub async fn cmd_unregister(name: &str, yes: bool) -> Result<()> {
         std::fs::remove_file(&cfg.vm.disk_image)
             .with_context(|| tr!("could not delete {}", cfg.vm.disk_image.display()))?;
     }
+    let _ = std::fs::remove_file(wsm_hypervisor::qemu::starts_list(&cfg.vm.disk_image));
     if name.eq_ignore_ascii_case(DEFAULT_INSTANCE) {
         println!("{}", tr!("Deleted the {} disk. Reinstall with `wsm --install`.", DEFAULT_INSTANCE));
     } else {

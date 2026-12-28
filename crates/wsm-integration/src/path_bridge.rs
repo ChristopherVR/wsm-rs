@@ -92,14 +92,20 @@ pub fn bridge_roots_with_drives(
             read_only: false,
         }),
     }
-    for (name, share) in valid_shares(host_os, shares) {
-        roots.push(BridgeRoot {
-            name,
-            host_path: share.host_path.clone(),
-            read_only: share.read_only,
-        });
-    }
+    roots.extend(share_roots(host_os, shares));
     roots
+}
+
+/// The roots of the shared folders alone, for `[automount] drives = false`. Their names follow
+/// the same rules as next to the drives, so turning the drives off renames nothing.
+pub fn share_roots(host_os: HostOs, shares: &[SharedFolderConfig]) -> Vec<BridgeRoot> {
+    let shares = valid_shares(host_os, shares).into_iter();
+    let root = |(name, share): (String, &SharedFolderConfig)| BridgeRoot {
+        name,
+        host_path: share.host_path.clone(),
+        read_only: share.read_only,
+    };
+    shares.map(root).collect()
 }
 
 /// Root name a shared folder is exposed under: the last component of its `guest_mount`.
@@ -457,6 +463,22 @@ mod tests {
             assert!(!w(r"C:\Users\Alicia", r"C:\Users\Alice", true));
             assert!(w(r"\\?\C:\Users\Alice\a", r"\\?\c:\USERS\alice", true));
         }
+    }
+
+    #[test]
+    fn share_roots_hold_no_drive() {
+        let shares = [
+            share(r"C:\Users\Alice", "/Volumes/Host/Home", false),
+            share(r"D:\x", "/Volumes/Host/D", false), // a drive's name stays reserved
+            share("/srv/data", "/Volumes/Host/Data", true),
+        ];
+        for os in [HostOs::Windows, HostOs::Linux] {
+            let all = bridge_roots_with_drives(os, &shares, &['C', 'D']);
+            let only = share_roots(os, &shares);
+            assert!(all.ends_with(&only) && all.len() > only.len());
+        }
+        let names: Vec<_> = share_roots(HostOs::Windows, &shares).into_iter().map(|r| (r.name, r.read_only)).collect();
+        assert_eq!(names, [("Home".to_string(), false), ("Data".to_string(), true)]);
     }
 
     #[test]

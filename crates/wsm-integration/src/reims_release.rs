@@ -26,9 +26,11 @@ const DOWNLOADS: &str = "https://github.com/steelbrain/reims-vgpu/releases/downl
 /// offers the encoder on every macOS 26 build instead of one.
 const LOW_LATENCY_COMMIT: &str = "135f26cb25d2f04766c8acfeb14244d011f53751";
 /// Text only builds with the low-latency encoder hold: a log line of the macOS video driver
-/// (inside `RgfxGate.kext`), and an error of the host's encoder (inside QEMU).
+/// (inside `RgfxGate.kext`), and an error of the host's encoder (inside QEMU). Both have been there
+/// since [`LOW_LATENCY_COMMIT`] and still are in the release of 2026-12-28, which dropped the
+/// host's text Orchard looked for before.
 const GUEST_MARKER: &[u8] = b"names no bitstream buffer";
-const HOST_MARKER: &[u8] = b"invalid interactive H.264 settings";
+const HOST_MARKER: &[u8] = b"interactive H.264 requires display order";
 
 const MAX_JSON_BYTES: usize = 8 << 20;
 const MAX_ARCHIVE_BYTES: u64 = 2 << 30;

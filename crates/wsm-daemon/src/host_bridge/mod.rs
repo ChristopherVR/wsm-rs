@@ -55,7 +55,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use wsm_core::{DaemonConfig, HostOs, SharedFolderConfig};
-use wsm_integration::path_bridge::{BridgeRoot, bridge_roots};
+use wsm_integration::path_bridge::{BridgeRoot, bridge_roots, share_roots};
 
 pub use wsm_integration::agent::webdav_secret;
 
@@ -149,20 +149,23 @@ impl HostBridgeConfig {
 
     /// Defaults for this machine: roots from [`bridge_roots`] for the running host OS plus
     /// `shares` (re-enumerated while running, so new drive letters appear), drops under
-    /// `wsm_core::default_data_dir()/drops`.
-    pub fn for_this_host(token: impl Into<String>, shares: &[SharedFolderConfig]) -> Self {
+    /// `wsm_core::default_data_dir()/drops`. Without `drives` only `shares` are served.
+    pub fn for_this_host(token: impl Into<String>, shares: &[SharedFolderConfig], drives: bool) -> Self {
         let host_os = if cfg!(windows) {
             HostOs::Windows
         } else {
             HostOs::Linux
         };
+        let roots = move |shares: &[SharedFolderConfig]| {
+            if drives { bridge_roots(host_os, shares) } else { share_roots(host_os, shares) }
+        };
         let mut cfg = Self::new(
             token,
-            bridge_roots(host_os, shares),
+            roots(shares),
             wsm_core::default_data_dir().join("drops"),
         );
         let shares = shares.to_vec();
-        cfg.roots_provider = Some(RootsProvider::new(move || bridge_roots(host_os, &shares)));
+        cfg.roots_provider = Some(RootsProvider::new(move || roots(&shares)));
         cfg
     }
 }

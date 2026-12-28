@@ -123,7 +123,7 @@ macOS reads the CPU's own clock (TSC). When Linux finds that clock unreliable, i
 cat /sys/devices/system/clocksource/clocksource0/current_clocksource
 ```
 
-`tsc` is right; `hpet` or `acpi_pm` is not. Update the PC's BIOS/UEFI, and remove `clocksource=` or `tsc=unstable` if you added one to the kernel command line. The developers of `reims-vgpu` found this problem and added a workaround to its macOS drivers on 2026-12-26. Its nightly builds from 2026-12-27 on have it (`wsm gpu install --download --nightly`), its weekly release of 2026-12-22 does not. Orchard has not been tested on such a PC.
+`tsc` is right; `hpet` or `acpi_pm` is not. Update the PC's BIOS/UEFI, and remove `clocksource=` or `tsc=unstable` if you added one to the kernel command line. The developers of `reims-vgpu` found this problem and added a workaround to its macOS drivers on 2026-12-26. Its releases from 2026-12-28 on have it: run `wsm gpu install --download` again if yours is older. Orchard has not been tested on such a PC.
 
 ### The Apple SMC key is missing or wrong
 

@@ -510,6 +510,50 @@ pub fn cmd_compact(config: &WsmConfig) -> Result<()> {
     Ok(())
 }
 
+/// What to run in macOS for it to use the space its disk grew by (after reims-ctl's `resize`).
+const USE_GROWN_DISK: &str = "  diskutil list                             # note the names of the macOS disk and its APFS container's partition
+  sudo diskutil repairDisk disk0            # the disk: updates its partition table to the new size
+  diskutil apfs resizeContainer disk0s2 0   # the partition: 0 means all free space";
+
+/// `wsm resources --disk-gb`: make the disk image larger. It never gets smaller, as that would cut
+/// off the end of macOS's volume.
+pub async fn cmd_grow_disk(config: &WsmConfig, disk_gb: u64) -> Result<()> {
+    use wsm_hypervisor::VmState;
+    let disk = &config.vm.disk_image;
+    if !disk.is_file() {
+        bail!("{}", tr!("macOS disk image not found at {}", disk.display()));
+    }
+    if !matches!(crate::wsl::instance_state(config).await, VmState::Stopped | VmState::Error)
+        || AgentClient::new(&config.daemon.guest_agent_addr).ping()
+    {
+        bail!("{}", tr!("shut macOS down first (`wsm --shutdown`)"));
+    }
+    let (from, to) = grow_disk(&find_qemu_img(config)?, disk, disk_gb)?;
+    println!("{}", tr!("The macOS disk grew from {} to {} GiB. To let macOS use the space, run these commands in its Terminal, with the numbers the first one shows:", from, to));
+    println!("{USE_GROWN_DISK}");
+    Ok(())
+}
+
+/// Grow the image to `disk_gb` GiB. Returns the old and the new size in GiB.
+fn grow_disk(qemu_img: &Path, disk: &Path, disk_gb: u64) -> Result<(u64, u64)> {
+    const LARGEST_GB: u64 = 8192;
+    let now = wsm_hypervisor::qcow2::virtual_size(disk)
+        .with_context(|| tr!("failed to read {}", disk.display()))?;
+    if disk_gb > LARGEST_GB || disk_gb << 30 <= now {
+        bail!("{}", tr!("the macOS disk has {} GiB and can only grow, up to {} GiB", now >> 30, LARGEST_GB));
+    }
+    let out = std::process::Command::new(wsm_core::qemu_path(qemu_img))
+        .args(["resize", "-q", "-f", "qcow2"])
+        .arg(wsm_core::qemu_path(disk))
+        .arg((disk_gb << 30).to_string())
+        .output()
+        .with_context(|| tr!("could not make the macOS disk larger"))?;
+    if !out.status.success() {
+        bail!("{}: {}", tr!("could not make the macOS disk larger"), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok((now >> 30, disk_gb))
+}
+
 /// `wsm compact --free-space`: have macOS name every block it does not use, so that the disk image
 /// can give them up. macOS does this by itself for files deleted now, but not for those deleted
 /// before the disk supported it.
@@ -1623,6 +1667,34 @@ fn daemon_vm_state(control_addr: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Runs qemu-img where there is one (`QEMU_IMG`, else on PATH).
+    #[test]
+    fn a_disk_grows_and_never_shrinks() {
+        let img = std::path::PathBuf::from(std::env::var_os("QEMU_IMG").unwrap_or("qemu-img".into()));
+        let dir = std::env::temp_dir().join(format!("wsm-grow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk = dir.join("macos.qcow2");
+        let made = std::process::Command::new(&img)
+            .args(["create", "-q", "-f", "qcow2"])
+            .arg(&disk)
+            .arg("64G")
+            .status();
+        if made.is_ok_and(|s| s.success()) {
+            let size = || wsm_hypervisor::qcow2::virtual_size(&disk).unwrap() >> 30;
+            assert_eq!(size(), 64);
+            assert_eq!(super::grow_disk(&img, &disk, 100).unwrap(), (64, 100));
+            for refused in [0, 64, 100, 8193, u64::MAX] {
+                assert!(super::grow_disk(&img, &disk, refused).is_err(), "{refused}");
+            }
+            assert_eq!(size(), 100);
+        } else {
+            eprintln!("skipped: no qemu-img");
+        }
+        std::fs::write(&disk, b"no qcow2 image, but longer than its header would be").unwrap();
+        assert!(super::grow_disk(&img, &disk, 100).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn only_installer_files_are_deleted() {
         let dir = std::env::temp_dir().join(format!("wsm-installer-files-{}", std::process::id()));

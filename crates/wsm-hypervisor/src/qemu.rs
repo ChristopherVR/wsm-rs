@@ -420,6 +420,10 @@ pub fn build_macos_qemu_command_with_graphics(
             args.extend(["-object".into(), "iothread,id=iothread-disk0".into()]);
             device.push_str(",iothread=iothread-disk0");
         }
+        if use_reims_vgpu && reads_ahead(&binary) {
+            let list = fmt_path(&starts_list(&config.vm.disk_image)).replace(',', ",,");
+            device.push_str(&format!(",read-ahead={list}"));
+        }
         args.extend(["-device".into(), device]);
     } else {
         args.extend([
@@ -660,31 +664,71 @@ fn trim_options(keeps_trimmed: bool, image: Option<u32>) -> &'static str {
 /// Whether the installed QEMU knows `discard-no-unref`. Asked once per process.
 fn stock_qemu_keeps_trimmed(binary: &std::path::Path) -> bool {
     static KEEPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEEPS.get_or_init(|| {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
-        let child = Command::new(binary)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        let Ok(mut child) = child else {
-            return false;
-        };
-        // A QEMU that hangs must not hold up macOS.
-        for _ in 0..100 {
-            if !matches!(child.try_wait(), Ok(None)) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(30));
-        }
-        let _ = child.kill();
-        let mut text = String::new();
-        let _ = child.stdout.take().map(|mut out| out.read_to_string(&mut text));
-        let _ = child.wait();
-        version_keeps_trimmed(&text)
-    })
+    *KEEPS.get_or_init(|| ask_qemu(binary, &["--version"]).is_some_and(|said| version_keeps_trimmed(&said)))
+}
+
+/// What QEMU prints for a question such as `--version`, or `None` if it does not start or takes
+/// longer than 3 seconds: a QEMU that hangs must not hold up macOS.
+fn ask_qemu(binary: &std::path::Path, args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(binary);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().ok()?;
+    // Read while it runs: a long answer fills the pipe, and QEMU would wait for a reader.
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut said = Vec::new();
+        let _ = out.read_to_end(&mut said);
+        let _ = tx.send(said);
+    });
+    let said = rx.recv_timeout(std::time::Duration::from_secs(3)).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    said.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Where QEMU keeps the list of what macOS read from `disk` while it started (`read-ahead`). It is
+/// a hint of about 100 KB that QEMU makes, checks and replaces by itself, and can be deleted.
+pub fn starts_list(disk: &std::path::Path) -> PathBuf {
+    disk.with_extension("starts")
+}
+
+/// Whether this QEMU can read what macOS's last start read into the host's memory ahead of the
+/// next one (`read-ahead` of its VirtIO disk). reims-vgpu's can from 2026-12-28 on; another QEMU
+/// ends at once on the option. Asked again when the program changes, as `wsm gpu install` can
+/// replace it while wsmd runs.
+fn reads_ahead(binary: &std::path::Path) -> bool {
+    type Asked = (PathBuf, std::time::SystemTime, bool);
+    static ASKED: std::sync::Mutex<Option<Asked>> = std::sync::Mutex::new(None);
+    let Ok(changed) = std::fs::metadata(binary).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, at, answer)) = asked.as_ref()
+        && path == binary
+        && *at == changed
+    {
+        return *answer;
+    }
+    // Without an answer (a virus scanner can hold up a new QEMU's first run) ask again next time.
+    let Some(said) = ask_qemu(binary, &["-device", "virtio-blk-pci,help"]) else {
+        return false;
+    };
+    let answer = lists_property(&said, "read-ahead");
+    *asked = Some((binary.to_path_buf(), changed, answer));
+    answer
+}
+
+/// Whether the answer to `-device TYPE,help` has the property `name`.
+fn lists_property(help: &str, name: &str) -> bool {
+    help.lines().any(|l| l.trim_start().strip_prefix(name).is_some_and(|rest| rest.starts_with('=')))
 }
 
 /// `discard-no-unref` came with QEMU 8.1.
@@ -782,6 +826,34 @@ fn pipewire_answers() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_a_property_in_qemus_answer() {
+        let help = "virtio-blk-pci options:\n  iothread=<link<iothread>>\n  read-ahead=<str>\n  x-read-ahead-seconds=<uint32> -  (default: 60)\n";
+        assert!(lists_property(help, "read-ahead"));
+        assert!(!lists_property("  x-read-ahead-seconds=<uint32>\n  read-ahead-x=<str>\n", "read-ahead"));
+        assert!(!lists_property("", "read-ahead"));
+    }
+
+    #[test]
+    fn the_list_of_starts_is_beside_the_disk() {
+        assert_eq!(starts_list(std::path::Path::new("/a.b/macos.qcow2")), PathBuf::from("/a.b/macos.starts"));
+        assert!(!reads_ahead(std::path::Path::new("/no/such/qemu")));
+    }
+
+    /// `REIMS_QEMU=<qemu-system-x86_64> cargo test -p wsm-hypervisor reads_ahead -- --ignored`,
+    /// with `REIMS_EXPECT=no` for one from before 2026-12-28.
+    #[test]
+    #[ignore = "needs reims-vgpu's QEMU"]
+    fn reims_qemu_reads_ahead() {
+        let qemu = PathBuf::from(std::env::var_os("REIMS_QEMU").expect("REIMS_QEMU"));
+        let want = std::env::var("REIMS_EXPECT").as_deref() != Ok("no");
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            assert_eq!(reads_ahead(&qemu), want);
+            println!("{:?}", start.elapsed());
+        }
+    }
 
     #[test]
     fn generates_windows_whpx_command() {

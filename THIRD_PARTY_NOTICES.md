@@ -73,8 +73,9 @@ modified for Orchard, carry an attribution comment and remain under Apache-2.0 t
   `host_timezone.hpp`).
 - `crates/wsm-integration/src/provision/screen.rs`: recognising Recovery's main window, and with
   it starting a broken-off installation again (WSM PR #302, rewritten in Rust).
-- `crates/wsm-cli/src/parity.rs` and `scripts/provision/orchard-setup.sh`: keeping the login
-  window's preferences readable (WSM PR #344).
+- `crates/wsm-cli/src/parity.rs`, `scripts/provision/orchard-setup.sh` and
+  `scripts/macos27/orchard27-build.sh`: keeping the login window's preferences readable (WSM PR
+  #344).
 - `scripts/orchard-agent.swift`: the iOS Simulator tuning steps (WSM `wsm-sim-tune.sh`).
 
 `crates/wsm-hypervisor/src/usb.rs` adapts the iPhone / iPad auto-attach behavior of WSM's
