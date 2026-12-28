@@ -417,7 +417,14 @@ impl VmLifecycleManager {
             guard.last_exit = Some(format!("cannot create the UEFI variable store: {e}"));
             bail!("cannot create the UEFI variable store {}: {e}", self.config.vm.ovmf_vars.display());
         }
-        let repaired: Option<String> = None;
+        // No QEMU of this VM runs here, so nothing else has the file open.
+        let repaired = wsm_core::firmware_vars::repair_store(&self.config.vm.ovmf_vars).unwrap_or_else(|e| {
+            warn!("could not check the UEFI variable store: {e:#}");
+            None
+        });
+        if let Some(done) = &repaired {
+            warn!("{done}");
+        }
         // QMP socket: a directory only this user can open, without a stale socket file.
         if let QmpEndpoint::Unix(path) = self.qmp_endpoint()
             && let Err(e) = prepare_unix_socket(&path)

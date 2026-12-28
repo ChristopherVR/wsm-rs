@@ -167,6 +167,10 @@ Orchard looks for a matching firmware code and variable store pair in these loca
 
 It keeps a private, writable copy of the variable store. If your distribution installs OVMF somewhere else, set `ovmf_code` and `ovmf_vars` in the `[vm]` section of `wsm.toml` to the firmware files (the variable store path must be writable). An error starting with `cannot create the UEFI variable store` means that path could not be created.
 
+### The UEFI variable store was incomplete
+
+The UEFI firmware rewrites its variable store from time to time. If QEMU is killed or the PC loses power in that moment, the store is left incomplete, and macOS may not start again. Orchard checks the store before each start and finishes what the firmware began. If the variables are lost, it creates an empty store: the macOS disk is not changed, but the startup disk chosen in macOS and its boot arguments have to be set again. The old file stays beside the new one as `OVMF_VARS.fd.broken`. The first line of `qemu.log` (see [Where things are](#where-things-are)) says what was done.
+
 ### Something else
 
 Check `Last exit:` in `wsm status`, which shows QEMU's own last lines when it failed, and the end of `qemu.log` (see [Where things are](#where-things-are)). Then run `wsm vm-cmd` to print the exact QEMU command line Orchard uses.
