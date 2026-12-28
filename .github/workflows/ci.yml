@@ -54,10 +54,11 @@ jobs:
           exit $bad
 
   # The prebuilt orchard-agent that `wsm install-os` puts on a fresh macOS (no compiler there):
-  # make sure the Swift source still builds for x86_64.
+  # make sure the Swift source still builds for x86_64. An Intel runner: GitHub often has no free
+  # arm64 one (`macos-latest`).
   orchard-agent:
     name: orchard-agent (macOS x86_64)
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
