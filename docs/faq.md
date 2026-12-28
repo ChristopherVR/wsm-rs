@@ -34,7 +34,7 @@ The command line follows WSL closely, but the guest is a full macOS VM rather th
 
 ### Can I use ChatGPT Skydive on Windows with it?
 
-Yes, on a Windows host with an NVIDIA GPU, `reims-vgpu` and macOS 26. Skydive can use your Windows apps as well as Mac ones, and Orchard shares your main display with it only while it runs. Other Mac apps that operate the screen can be added. See [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md).
+Yes, on a Windows host with `reims-vgpu` and macOS 26. It is tested with an NVIDIA GPU; AMD and Intel GPUs may work with reims-vgpu of 2026-12-28 or later, but are untested. Skydive can use your Windows apps as well as Mac ones, and Orchard shares your main display with it only while it runs. Other Mac apps that operate the screen can be added. See [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md).
 
 ## Performance and resources
 

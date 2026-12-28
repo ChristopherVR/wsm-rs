@@ -34,7 +34,7 @@ The conversion runs inside your macOS 26, through orchard-agent, using [Liberato
 | laydown | macOS 26 | Downloads the IPSW and creates the `macOS 27` volumes |
 | install | macOS 26 | Installs Liberator's system part into macOS 27 |
 | fixconfig | macOS 26 | Adapts the staged config to reims-vgpu (see below) |
-| data | macOS 26 | Carries automatic login and orchard-agent over to macOS 27, skips Setup Assistant |
+| data | macOS 26 | Carries automatic login and orchard-agent over to macOS 27, skips Setup Assistant. Your apps, documents and settings are **not** copied: they stay in macOS 26 |
 | activate | macOS 26 | Makes macOS 27's OpenCore config the active one |
 | firstboot | host | Restarts and waits up to 90 minutes for macOS 27 |
 | finish | host | Applies a performance profile in macOS 27, then removes the work disk |
@@ -60,14 +60,14 @@ wsm macos27 build --kdk C:\Users\you\Downloads\Kernel_Debug_Kit_27.2_build_26B12
 
 `wsm` shows the warning on this page and asks you to type `accept`. In scripts, pass `--accept-liberator-license` instead (and `--password` for sudo in macOS). Keep the terminal open: the build takes several hours, and `wsm` keeps macOS from pausing while it runs.
 
-After the build, macOS 26 is still on the disk. Once macOS 27 works for you, reclaim about 60 GB:
+After the build, macOS 26 is still on the disk, with your apps and files. The build does not copy them, and `remove-26` deletes them for good, so copy what you want to keep first. macOS 27 does not mount macOS 26's Data volume by itself; use Disk Utility for that. Once macOS 27 works for you, reclaim about 60 GB:
 
 ```text
 wsm macos27 remove-26
 wsm compact
 ```
 
-`remove-26` must run from a booted macOS 27. It shows what it would delete and asks you to type `yes` (or pass `--yes`). It deletes macOS 26's System and Data volumes by volume group, never by name or number, and keeps macOS 26's Recovery folder under macOS 27's group.
+`remove-26` must run from a booted macOS 27. It shows what it would delete and asks you to type `yes` (or pass `--yes`). It deletes macOS 26's System and Data volumes, with the apps, documents and settings on them, by volume group, never by name or number, and keeps macOS 26's Recovery folder under macOS 27's group.
 
 ## Measure startup and control app restoration
 
@@ -102,6 +102,8 @@ Changes take effect at the **next sign-in**. These commands leave login items an
 
 macOS 27 built this way runs with **SIP lowered** (`csr-active-config` `0x00000A03`) and **code-signing enforcement turned off**. Liberator modifies the system volume. Treat the VM as a test system: do not keep secrets in it, and do not rely on it for security testing. Safari and WebKit behavior may differ from a real Mac, so confirm important results on Apple hardware.
 
+Leave FileVault off (see [Known limitations](#known-limitations)), so the disk is not encrypted inside macOS. To protect it, encrypt the host drive that holds the disk image, for example with BitLocker.
+
 ## Recovery
 
 The build saves the original macOS 26 OpenCore image for Recovery. To select that image, shut down Orchard and run the following commands.
@@ -122,6 +124,7 @@ Orchard requires reims-vgpu on WHPX for the macOS 27 system image. After a devic
 
 - Spotlight, Books, Journal, Maps, Reminders and Voice Memos do not work (from Liberator's own documentation). Liberator is a beta.
 - With Liberator beta 12, opening **System Settings > Users & Groups** restarts macOS 27, and a click on the Weather widget did too for one user. This is a known problem without a fix yet ([Liberator #102](https://github.com/nullmoth/liberator/issues/102)).
+- **Leave FileVault off in macOS 27.** Liberator's start-up path cannot read a Data volume that was encrypted during setup, and macOS 27 then does not start ([Liberator #3](https://github.com/nullmoth/liberator/issues/3)). Liberator advises against FileVault during setup and allows it only once the machine is known to start; Orchard has not tested it at all. If macOS 27 does start with FileVault on, one user's way back was to leave it running until the encryption has finished, then turn FileVault off in **System Settings > Privacy & Security**.
 - Upstream WSM fully tested this on one NVIDIA-equipped PC. Orchard's port is unverified: in particular, whether orchard-agent (built in macOS 26) starts under macOS 27's translator, and whether Liberator's kernel collection script accepts the KDK you supply without downloading one. If macOS 27 boots but orchard-agent does not answer, open the desktop with `wsm view`, install the agent with `wsm agent bootstrap`, and run `wsm macos27 build` again to finish.
 - A newer Liberator release needs testing before the pinned version can change.
 

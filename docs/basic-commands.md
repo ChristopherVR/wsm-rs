@@ -204,7 +204,7 @@ The iOS Simulator needs full Xcode and has not been verified end to end yet. See
 | Command | What it does |
 |---|---|
 | `wsm doctor` | Host readiness check (see above). |
-| `wsm diagnostics` | Writes a redacted report (host capabilities, `wsm.toml`, QEMU and serial logs) to your Desktop for bug reports. |
+| `wsm diagnostics` | Writes a redacted report (host capabilities, `wsm.toml`, QEMU and serial logs, a GPU check with `reims-vgpu`) to your Desktop for bug reports. |
 | `wsm gpu info` | Probes the Vulkan loader and host GPU. |
 | `wsm gpu bench [--shaders <N>] [--width <W>] [--height <H>]` | Benchmarks Orchard's shader translation and dirty-tile compositor on the host (defaults: 256 shaders, 1920x1080). |
 | `wsm bench-apps [DIR] [--frames <N>]` | Inspects real `.dmg`, `.pkg` and `.app` files in `DIR` (default `bench-apps`) and benchmarks the frame pipeline on a built-in simulator, not real macOS. |

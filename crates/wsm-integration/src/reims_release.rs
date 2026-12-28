@@ -214,8 +214,8 @@ fn unpack(archive: &Path, out: &Path) -> Result<PathBuf> {
 }
 
 /// Whether the reims-vgpu made of the QEMU in `qemu` (the folder holding `bin`) and the kexts
-/// in `kexts` offers macOS a low-latency H.264 encoder. Both halves must have it. The host's
-/// GPU must also be an NVIDIA one, which this does not check.
+/// in `kexts` offers macOS a low-latency H.264 encoder. Both halves must have it. It came
+/// for NVIDIA GPUs first, and for AMD and Intel later, which this does not tell apart.
 pub fn has_low_latency_encoder(qemu: &Path, kexts: &Path) -> bool {
     let guest = kexts.join("RgfxGate.kext").join("Contents").join("MacOS").join("RgfxGate");
     if !file_contains(&guest, GUEST_MARKER).unwrap_or(false) {

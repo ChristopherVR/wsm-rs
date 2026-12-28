@@ -65,7 +65,7 @@ Working on both hosts today: the background VM with start, stop, pause and resum
 
 Not yet verified or limited:
 
-- **ChatGPT Skydive:** needs a Windows host with an NVIDIA GPU, `reims-vgpu` and macOS 26. See [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md).
+- **ChatGPT Skydive:** needs a Windows host with `reims-vgpu`, and is tested with an NVIDIA GPU on macOS 26. Other GPUs may work with reims-vgpu of 2026-12-28 or later, but are untested. See [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md).
 - **Full Xcode:** `wsm install Xcode_<version>.xip` installs it and leaves license review and setup to Xcode by default. However, Xcode itself has not been verified end to end, because it needs an Apple ID to download.
 - **iOS Simulator:** built in, but not verified end to end for the same reason.
 - **Memory reclaim:** on Windows hosts, Windows compresses the memory macOS does not use. On Linux hosts, the VM keeps its memory until it stops.

@@ -7,6 +7,7 @@
 //! and WSM contributors, Apache-2.0 (`src/wsm-core/src/host_probe.cpp`); modified for Orchard.
 
 use std::ffi::{c_char, c_void};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use wsm_core::locale::{FormatMessage, render};
@@ -161,6 +162,79 @@ fn floor_problem_with(devices: &[VulkanDeviceInfo], msg: FormatMessage) -> Optio
         why.push(msg("below reims-vgpu's floor", &[]));
     }
     Some(format!("{} ({}): {}", best.name, best.vendor, why.join(", ")))
+}
+
+/// A GPU's device file that this user may not open, and the group that may.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClosedNode {
+    path: PathBuf,
+    group: Option<String>,
+}
+
+/// The first render node, when this user can open none. Opening one, unlike reading its mode,
+/// respects the access logind gives to who sits at the PC.
+#[cfg(target_os = "linux")]
+fn closed_render_node() -> Option<ClosedNode> {
+    use std::os::unix::fs::MetadataExt;
+    let mut nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+        .map(|e| e.path())
+        .collect();
+    nodes.sort();
+    let mut closed = None;
+    for path in nodes {
+        match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => closed = closed.or(Some(path)),
+            Err(_) => {}
+        }
+    }
+    let path = closed?;
+    // Joining a group helps only where the group may read and write.
+    let group = std::fs::metadata(&path)
+        .ok()
+        .filter(|m| m.mode() & 0o060 == 0o060)
+        .and_then(|m| group_name(&std::fs::read_to_string("/etc/group").ok()?, m.gid()));
+    Some(ClosedNode { path, group })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn closed_render_node() -> Option<ClosedNode> {
+    None
+}
+
+/// The name of group `gid` in the text of `/etc/group`. Never root's, which nobody should join.
+#[cfg(any(target_os = "linux", test))]
+fn group_name(etc_group: &str, gid: u32) -> Option<String> {
+    etc_group.lines().filter(|_| gid != 0).find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next().filter(|n| !n.is_empty())?;
+        (fields.nth(1)?.parse() == Ok(gid)).then(|| name.to_owned())
+    })
+}
+
+/// `problem`, and what to do where the driver found no GPU because this user may not open one.
+fn with_closed_node(
+    devices: &[VulkanDeviceInfo],
+    problem: String,
+    closed: impl FnOnce() -> Option<ClosedNode>,
+    msg: FormatMessage,
+) -> String {
+    if devices.iter().any(|d| d.device_type != "cpu") {
+        return problem;
+    }
+    let Some(ClosedNode { path, group }) = closed() else { return problem };
+    let node = path.display();
+    let closed = match group {
+        Some(group) => msg(
+            "this user cannot open {}. Add yourself to the {} group (`sudo usermod -aG {} $USER`), then sign out and in again",
+            &[&node, &group, &group],
+        ),
+        None => msg("this user cannot open {}", &[&node]),
+    };
+    format!("{problem}; {closed}")
 }
 
 // --- Minimal Vulkan FFI (only what the probe needs) ---
@@ -384,6 +458,7 @@ pub fn probe_vulkan_with(msg: FormatMessage) -> VulkanProbeInfo {
         }
         Err(e) => (Vec::new(), Some(e)),
     };
+    let problem = problem.map(|p| with_closed_node(&devices, p, closed_render_node, msg));
     let selected_device = select_device(&devices);
 
     VulkanProbeInfo {
@@ -462,6 +537,37 @@ mod tests {
         ];
         assert!(floor_problem(&hybrid).is_none());
         assert_eq!(select_device(&hybrid), Some(1), "the discrete GPU is preferred");
+    }
+
+    #[test]
+    fn finds_the_group_of_a_render_node() {
+        let file = "root:x:0:\nbroken\nvideo:x:44:me\n:x:7:\nodd:x:many:\nrender:x:993:\n";
+        assert_eq!(group_name(file, 993).as_deref(), Some("render"));
+        assert_eq!(group_name(file, 44).as_deref(), Some("video"));
+        for gid in [0, 7, 100] {
+            assert_eq!(group_name(file, gid), None, "{gid}");
+        }
+    }
+
+    #[test]
+    fn names_the_group_only_where_no_gpu_was_found() {
+        let told = |devices: &[VulkanDeviceInfo], group: Option<&str>| {
+            let closed = || Some(ClosedNode { path: "/dev/dri/renderD128".into(), group: group.map(Into::into) });
+            floor_problem(devices).map(|p| with_closed_node(devices, p, closed, render))
+        };
+        let cpu = dev("llvmpipe", "cpu", "1.3.255", true);
+        let old = dev("GeForce GT 730", "discrete", "1.2.175", true);
+        let none = told(&[], Some("render")).unwrap();
+        assert!(none.starts_with("the Vulkan driver reports no GPU; this user cannot open /dev/dri/renderD128. "), "{none}");
+        assert!(none.contains("`sudo usermod -aG render $USER`"), "{none}");
+        assert_eq!(told(&[], None).unwrap(), "the Vulkan driver reports no GPU; this user cannot open /dev/dri/renderD128");
+        let software = told(std::slice::from_ref(&cpu), Some("render")).unwrap();
+        assert!(software.contains("CPU renderer") && software.contains("the render group"), "{software}");
+        for found in [vec![old.clone()], vec![cpu, old]] {
+            assert_eq!(told(&found, Some("render")), floor_problem(&found));
+        }
+        assert_eq!(told(&[dev("Radeon 780M", "integrated", "1.3.270", true)], Some("render")), None);
+        assert_eq!(with_closed_node(&[], "x".into(), || None, render), "x");
     }
 
     #[test]

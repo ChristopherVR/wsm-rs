@@ -64,17 +64,17 @@ Apps that stream the screen live, such as ChatGPT Skydive and video calls, open 
 
 | Needed | Why |
 |---|---|
-| An NVIDIA GPU on the host | reims-vgpu implements this encoder with NVENC only. On AMD and Intel hosts, ordinary H.264 works but low latency does not. |
+| A host GPU that can encode it | **NVIDIA:** through NVENC. **AMD and Intel on Windows:** through the GPU driver's own encoder, if it passes a trial that reims-vgpu runs when macOS starts. reims-vgpu measured this on an Intel UHD 630; no AMD GPU was tried on Windows. **AMD and Intel on Linux:** through VA-API, unless the driver was built without H.264. AMD and Intel need reims-vgpu from 2026-12-28 or later. |
 | reims-vgpu from 2026-12-17 or later | [reims-vgpu #285](https://github.com/steelbrain/reims-vgpu/pull/285) added the encoder, and a follow-up opened it to every macOS 26 build. The 2026-12-14 weekly release does not have it. `wsm gpu install --download` picks a release that does. |
-| macOS 26 Tahoe in the VM | The driver offers it from macOS 26 on. |
+| macOS 12 or later in the VM | reims-vgpu from 2026-12-28 offers it from macOS 12 on, older ones only to macOS 26. macOS 11 refuses such a session. |
 
-`wsm gpu info` shows a `Low-latency video` line that says whether the first two are met. To test the encoder itself, start macOS and run:
+`wsm gpu info` shows a `Low-latency video` line that says what is known about the first two. To test the encoder itself, start macOS and run:
 
 ```sh
 wsm gpu encoder
 ```
 
-orchard-agent asks VideoToolbox to encode one generated black frame as low-latency hardware H.264, and checks for a nonempty sample. It does not capture the screen or call Skydive.
+orchard-agent asks VideoToolbox to encode one generated black frame as low-latency hardware H.264, and checks for a nonempty sample. It does not capture the screen or call Skydive. On Windows with an AMD or Intel GPU, the trial can finish after macOS has read the list of encoders: if the test fails after the first start, restart macOS once and test again.
 
 **What has been tested.** The reims-vgpu contributor measured 1,800 of 1,800 frames encoded at 1024x576 (the size Skydive uses) on macOS 26.7.3 with a Windows NVIDIA driver. In Orchard, on macOS 26.7.5 with a GeForce RTX 5080 on Windows, a test program opened the session Skydive opens (1024x576, hardware, low latency). It encoded 300 of 300 generated frames, and 279 frames of a 20-second live screen capture, and every frame decoded again without errors. A signed-in Skydive session also ran on that setup. Orchard shares the Windows desktop with it as described in [ChatGPT Skydive on Windows](tutorials/chatgpt-skydive.md).
 
@@ -108,7 +108,19 @@ Supply a dedicated lab root, an explicit lab configuration, and **each** active 
 
 **The GPU check.** `reims-vgpu` needs a GPU with Vulkan 1.3 and the `shaderInt64` feature (Intel Iris Xe, for example, lacks it; a GeForce GT 730 only has Vulkan 1.2). `wsmd` creates a Vulkan instance, lists every physical GPU (also on hybrid laptops whose driver answers with `VK_INCOMPLETE`), and passes when at least one real GPU meets both; a CPU renderer such as llvmpipe never does.
 
+On Linux, your user must also be able to open the GPU's render node (`/dev/dri/renderD128`). Sitting at the PC, most distributions allow it. Over SSH, or on others, the driver finds no GPU, or only the CPU renderer, and `wsm doctor` and `wsm gpu info` name the group to join, usually `render`:
+
+```sh
+sudo usermod -aG render $USER
+```
+
+Then sign out and in again.
+
 With `reims-vgpu` installed and basic graphics chosen, QEMU still runs `reims-vgpu`'s build and machine layout (it is the one that boots macOS on WHPX), only with a `vmware-svga` display adapter in place of `reims-graphics-pci`.
+
+### Check that the GPU works correctly
+
+A GPU driver that computes or decodes wrongly shows no error, only a wrong picture. `wsm diagnostics` therefore runs the check in reims-vgpu's QEMU (from 2026-12-28 on), some thirty small tests with known answers, including H.264 and HEVC decoding, and puts the result in its report. It needs no VM, can run beside one, and takes some seconds, 30 at most.
 
 ## Automatic fallback to basic graphics
 

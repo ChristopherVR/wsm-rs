@@ -46,32 +46,33 @@ fn hide_addresses(text: &str) -> String {
 
 fn hide_in_line(line: &str, macs: &mut Vec<[u8; 6]>, ips: &mut Vec<String>, out: &mut String) {
     let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-');
-    let mut rest = line;
-    while let Some(c) = rest.chars().next() {
-        let len = rest.find(|c| !word(c)).unwrap_or(rest.len());
+    let mut at = 0;
+    while let Some(c) = line[at..].chars().next() {
+        let len = line[at..].find(|c| !word(c)).unwrap_or(line.len() - at);
         if len == 0 {
             out.push(c);
-            rest = &rest[c.len_utf8()..];
+            at += c.len_utf8();
             continue;
         }
-        hide_in_word(&rest[..len], line, macs, ips, out);
-        rest = &rest[len..];
+        hide_in_word(&line[..at], &line[at..at + len], macs, ips, out);
+        at += len;
     }
 }
 
 /// `word` holds only letters, digits, `.`, `:` and `-`, as an address with a port or a full stop
-/// after it does.
-fn hide_in_word(word: &str, line: &str, macs: &mut Vec<[u8; 6]>, ips: &mut Vec<String>, out: &mut String) {
+/// after it does. `line` is what comes before it.
+fn hide_in_word(line: &str, word: &str, macs: &mut Vec<[u8; 6]>, ips: &mut Vec<String>, out: &mut String) {
     let mut at = 0;
     while at < word.len() {
         let starts = at == 0 || !word.as_bytes()[at - 1].is_ascii_alphanumeric();
         let found = starts
-            .then(|| address_at(&word[at..], line))
+            .then(|| address_at(&word[at..], if at == 0 { line } else { &word[..at] }))
             .flatten()
             .filter(|(_, a)| !(matches!(a, Address::Hardware(_)) && continues_an_id(&word[..at])));
         let (len, name) = match found {
             Some((len, Address::Hardware(mac))) => (len, format!("<address {}>", number(macs, mac))),
             Some((len, Address::Ip(ip))) => (len, format!("<ip {}>", number(ips, ip))),
+            Some((len, Address::Nobodys)) => (len, word[at..at + len].to_string()),
             None => {
                 out.push(word.as_bytes()[at] as char);
                 at += 1;
@@ -102,23 +103,31 @@ fn number<T: PartialEq>(seen: &mut Vec<T>, one: T) -> usize {
 enum Address {
     Hardware([u8; 6]),
     Ip(String),
+    /// Looks like an address, and may stay.
+    Nobodys,
 }
 
-/// The address `text` starts with, and its length.
-fn address_at(text: &str, line: &str) -> Option<(usize, Address)> {
+/// The address `text` starts with, and its length. `before` is the text up to it.
+fn address_at(text: &str, before: &str) -> Option<(usize, Address)> {
     if let Some((len, mac)) = hardware(text) {
         return Some((len, Address::Hardware(mac)));
     }
-    let v4 = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
-    let said = text[..v4].trim_end_matches('.');
-    if let Ok(ip) = said.parse::<Ipv4Addr>() {
-        let after = &text[said.len()..];
-        return (!after.starts_with(|c: char| c.is_ascii_alphabetic()) && is_private_v4(ip, after, line))
-            .then(|| (said.len(), Address::Ip(ip.to_string())));
+    if let Some((len, ip)) = ipv4(text) {
+        let private = is_private_v4(ip, &text[len..], before);
+        return Some((len, if private { Address::Ip(ip.to_string()) } else { Address::Nobodys }));
     }
     let v6 = text.find(|c: char| !c.is_ascii_hexdigit() && c != ':').unwrap_or(text.len());
     if text[v6..].starts_with(|c: char| c.is_ascii_alphanumeric()) {
         return None;
+    }
+    // An IPv4 address at the end of an IPv6 one: `::ffff:192.0.2.1`.
+    let last = text[..v6].rfind(':').map_or(0, |colon| colon + 1);
+    if let Some((len, _)) = ipv4(&text[last..])
+        && let Ok(ip) = text[..last + len].parse::<Ipv6Addr>()
+    {
+        // The rest of an address that is more than a written-out IPv4 one can still name a network.
+        let address = if ip.to_ipv4().is_some_and(is_nobodys_v4) { Address::Nobodys } else { Address::Ip(ip.to_canonical().to_string()) };
+        return Some((last + len, address));
     }
     // One colon at the end is the sentence's, two are the address's.
     let run = &text[..v6];
@@ -130,19 +139,39 @@ fn address_at(text: &str, line: &str) -> Option<(usize, Address)> {
     (!name && !nobodys).then(|| (said.len(), Address::Ip(ip.to_string())))
 }
 
+/// The IPv4 address `text` starts with, and its length. tcpdump writes a port as a fifth number.
+fn ipv4(text: &str) -> Option<(usize, Ipv4Addr)> {
+    let run = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
+    if text[run..].starts_with(|c: char| c.is_ascii_alphabetic()) && !text[..run].ends_with('.') {
+        return None;
+    }
+    let said = text[..run].trim_end_matches('.');
+    let ip = match said.match_indices('.').nth(3) {
+        Some((dot, _)) if said[dot + 1..].parse::<u16>().is_ok() => &said[..dot],
+        _ => said,
+    };
+    Some((ip.len(), ip.parse().ok()?))
+}
+
+fn is_nobodys_v4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_unspecified() || ip.is_broadcast() || ip.octets()[..3] == [10, 0, 2]
+}
+
 /// Whether `ip` may tell where someone is. A public address can also be a version number with four
-/// parts: a driver's, or a kernel's such as `6.6.87.2-microsoft-standard-WSL2`.
-fn is_private_v4(ip: Ipv4Addr, after: &str, line: &str) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_broadcast() || ip.octets()[..3] == [10, 0, 2] {
+/// parts: a kernel's such as `6.6.87.2-microsoft-standard-WSL2`, or one that follows a word such
+/// as `driverVersion`.
+fn is_private_v4(ip: Ipv4Addr, after: &str, before: &str) -> bool {
+    if is_nobodys_v4(ip) {
         return false;
     }
     if ip.is_private() || ip.is_link_local() {
         return true;
     }
+    let before = before.to_ascii_lowercase();
+    let word = before.trim_end_matches([' ', '\t', '"', '\'', '(', '=', ':']);
     // `driver=` is an option of QEMU, whose command line can hold an address.
-    let line = line.to_ascii_lowercase().replace("driver=", "");
-    !after.to_ascii_lowercase().starts_with("-microsoft")
-        && !["version", "driver", "vulkan"].iter().any(|w| line.contains(w))
+    let version = !before.ends_with("driver=") && ["version", "driver", "vulkan"].iter().any(|w| word.ends_with(w));
+    !version && !after.to_ascii_lowercase().starts_with("-microsoft")
 }
 
 /// A hardware address: six groups of hexadecimal digits between `:` or `-`. macOS leaves out a
@@ -217,6 +246,16 @@ mod tests {
             ("tcp:192.168.7.1:80-:81 é 192.168.7.1", "tcp:<ip 1>:80-:81 é <ip 1>"),
             ("driver 192.168.7.1", "driver <ip 1>"),
             ("-blockdev driver=nbd,server.host=203.0.113.9", "-blockdev driver=nbd,server.host=<ip 1>"),
+            ("driver=203.0.113.9", "driver=<ip 1>"),
+            ("QEMU version 10.1 connected to 203.0.113.9", "QEMU version 10.1 connected to <ip 1>"),
+            ("version:203.0.113.9, driver at 203.0.113.9", "version:203.0.113.9, driver at <ip 1>"),
+            ("203.0.113.9.443 > 10.0.2.15.5000: Flags", "<ip 1>.443 > 10.0.2.15.5000: Flags"),
+            ("203.0.113.9.static.example", "<ip 1>.static.example"),
+            ("::ffff:203.0.113.9 is 203.0.113.9.", "<ip 1> is <ip 1>."),
+            ("[::ffff:203.0.113.9]:443 ::ffff:192.168.7.1:80", "[<ip 1>]:443 <ip 2>:80"),
+            ("64:ff9b::203.0.113.9.443", "<ip 1>.443"),
+            ("2001:db8:1:2:3:4:10.0.2.15", "<ip 1>"),
+            ("tcp:203.0.113.9:80 add:203.0.113.9", "tcp:<ip 1>:80 add:<ip 1>"),
         ] {
             assert_eq!(hide_addresses(raw), want);
         }
@@ -226,9 +265,11 @@ mod tests {
     fn keeps_what_only_looks_like_an_address() {
         for raw in [
             "127.0.0.1:47900 0.0.0.0 10.0.2.15 10.0.2.2:47906 255.255.255.255 ::1 fec0::2",
+            "127.0.0.1.4444 10.0.2.15.80 ::ffff:127.0.0.1 ::ffff:10.0.2.15.80",
             "00:00:00:00:00:00 ff:ff:ff:ff:ff:ff",
             "12:34:56.789 2026-12-24T10:11:12Z 0000:02:00.0 10de:2204 046d:085e",
             "driverVersion = 31.0.15.4, Vulkan 1.4.32.0",
+            r#""driver_version": "31.0.15.4" (Driver Version: 31.0.15.4) version 1.2.3.4.5"#,
             "Linux 6.6.87.2-microsoft-standard-WSL2",
             "Windows 11 (10.0.26100.4000) v1.2.3.4x",
             "std::add::dead IONScanManager::startScan()",

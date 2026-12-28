@@ -23,8 +23,8 @@ You double-click ChatGPT and start Skydive. There is no Mac desktop to look at a
 | Needed | Details |
 |---|---|
 | Windows host | Linux hosts run ChatGPT in its own window, but cannot share their desktop with it yet. |
-| NVIDIA GPU | Skydive needs a low-latency H.264 encoder, which macOS gets from `reims-vgpu` through NVENC. AMD and Intel GPUs do not work for Skydive. See [Low-latency video encoding](../gpu.md#low-latency-video-encoding). |
-| macOS 26 Tahoe in Orchard | Earlier versions do not get that encoder. |
+| NVIDIA GPU (tested) | Skydive needs a low-latency H.264 encoder, which macOS gets from `reims-vgpu` through NVENC. AMD and Intel GPUs may work with reims-vgpu of 2026-12-28 or later, depending on their driver, but Skydive is untested on them. See [Low-latency video encoding](../gpu.md#low-latency-video-encoding). |
+| macOS 26 Tahoe in Orchard | Skydive is tested only on this version. |
 | A ChatGPT account with Skydive | You sign in yourself. OpenAI [ends support for ChatGPT on Intel Macs](https://help.openai.com/en/articles/9275200-chatgpt-desktop-app), the version Orchard runs, on January 15, 2027. |
 
 ## Set it up once

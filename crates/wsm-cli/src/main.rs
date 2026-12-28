@@ -7,6 +7,7 @@ mod apple_id;
 mod awake;
 mod browser;
 mod wsl_store;
+mod gpu_check;
 #[cfg(any(windows, target_os = "linux"))]
 mod gpu_install;
 mod handoff;

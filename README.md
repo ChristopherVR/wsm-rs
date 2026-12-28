@@ -118,7 +118,7 @@ Mac apps that see the screen and use the mouse and keyboard for you can work in 
 
 Double-click ChatGPT and start Skydive. Orchard starts macOS in the background, opens ChatGPT in its own Windows window and shows Skydive your main display while it runs. Skydive's control bar floats on your Windows desktop, and its clicks and typing go to your real Windows apps. No Mac desktop appears. Sharing stops when you close Skydive or ChatGPT.
 
-- **Needs** a Windows host with an NVIDIA GPU, `wsm gpu install --download` and macOS 26. AMD and Intel GPUs do not work for Skydive.
+- **Needs** a Windows host, `wsm gpu install --download` and macOS 26. Tested with an NVIDIA GPU. AMD and Intel GPUs may work with reims-vgpu of 2026-12-28 or later, but are untested.
 - **While it runs, Skydive has the same control of Windows as you.** An icon near the clock shows when sharing is on.
 - **Works for other apps too.** Add an app and its helper to [`share_desktop_with`](docs/config.md), or empty the list to turn sharing off.
 - OpenAI ends support for ChatGPT on Intel Macs, the version Orchard runs, on January 15, 2027.
@@ -430,7 +430,7 @@ Orchard gives macOS a microphone and speakers, and can show your Windows desktop
 
 Notes:
 
-- ChatGPT Skydive shares your desktop by itself, so it needs no `wsm host-desktop`. See [ChatGPT Skydive and other Mac apps that use your PC](#chatgpt-skydive-and-other-mac-apps-that-use-your-pc). Its video needs a low-latency hardware H.264 encoder, which macOS 26 gets from reims-vgpu on a host with an NVIDIA GPU. Check it with `wsm gpu encoder`. Tested on macOS 26.7.5 with a GeForce RTX 5080. See [Low-latency video encoding](https://christophervr.github.io/wsm-rs/gpu/#low-latency-video-encoding).
+- ChatGPT Skydive shares your desktop by itself, so it needs no `wsm host-desktop`. See [ChatGPT Skydive and other Mac apps that use your PC](#chatgpt-skydive-and-other-mac-apps-that-use-your-pc). Its video needs a low-latency hardware H.264 encoder, which macOS gets from reims-vgpu through NVENC on an NVIDIA GPU. On AMD and Intel it depends on the GPU's driver, and Skydive is untested there. Check it with `wsm gpu encoder`. Tested on macOS 26.7.5 with a GeForce RTX 5080. See [Low-latency video encoding](https://christophervr.github.io/wsm-rs/gpu/#low-latency-video-encoding).
 - Without reims-vgpu, macOS in Orchard draws without a GPU, so apps that sample the screen under the pointer (Digital Color Meter, Magnifier) crash macOS's window server, which signs you out. orchard-agent quits them as soon as they start on a Mac without a GPU. With an older agent, hold Shift while you sign in if you are signed out repeatedly: macOS then skips reopening the apps from your last session.
 
 ## CLI reference

@@ -592,7 +592,10 @@ binary translator. Read this before you continue:
   for a cold start of macOS 27.
 - Known gaps (from Liberator): Spotlight, Books, Journal, Maps, Reminders and Voice Memos do not
   work. It is a beta, tested upstream on one NVIDIA PC only.
-- macOS 26 stays installed next to 27 until you run `wsm macos27 remove-26`.
+- FileVault: leave it off in macOS 27. With it on, macOS 27 may not start again, because
+  Liberator's start-up path cannot read an encrypted data volume.
+- macOS 26 stays installed next to 27 until you run `wsm macos27 remove-26`. Your apps and files
+  stay in macOS 26: they are not copied to 27, and remove-26 deletes them.
 ";
 
 /// Whether an answer to the license prompt accepts it.
@@ -1236,7 +1239,8 @@ async fn build(
     state.step = STEPS[STEPS.len() - 1].id.to_string();
     state.save(&paths.state)?;
     println!(
-        "{}", tr!("macOS 27 is built ({}). macOS 26 is still on the disk; once 27 works for you, reclaim about 60 GB with\n  wsm macos27 remove-26", state.macos27_version.as_deref().unwrap_or("27")));
+        "{}", tr!("macOS 27 is built ({}). Your apps and files were not copied: they are still in macOS 26. Copy what you want to keep, and once macOS 27 works for you, reclaim about 60 GB with\n  wsm macos27 remove-26", state.macos27_version.as_deref().unwrap_or("27")));
+    println!("{}", tr!("Leave FileVault off in macOS 27: with it on, macOS 27 may not start again."));
     Ok(())
 }
 
@@ -1509,6 +1513,15 @@ async fn guest_step(s: &Step, config: &WsmConfig, state: &BuildState, guest: &Gu
     }
 }
 
+/// What `remove-26` shows before it deletes anything.
+fn removal_notice(dry: &Remove26Report) -> String {
+    let mut lines = vec![tr!("These macOS 26 volumes would be deleted (about {} GB):", dry.frees_mb / 1000)];
+    lines.extend(dry.volumes.iter().map(|v| format!("  {v}")));
+    lines.push(tr!("macOS 26's Recovery is kept (re-homed under macOS 27).").into());
+    lines.push(tr!("Your apps, documents and settings in macOS 26 are on these volumes and are deleted with them. The build did not copy them to macOS 27. Copy what you want to keep first.").into());
+    lines.join("\n")
+}
+
 async fn remove_26(config: &WsmConfig, yes: bool, password: Option<String>) -> Result<()> {
     require_supported_host(config)?;
     let paths = build_paths(config);
@@ -1536,11 +1549,7 @@ async fn remove_26(config: &WsmConfig, yes: bool, password: Option<String>) -> R
         println!("{}", tr!("macOS 26 is already gone."));
         return Ok(());
     }
-    println!("{}", tr!("These macOS 26 volumes would be deleted (about {} GB):", dry.frees_mb / 1000));
-    for v in &dry.volumes {
-        println!("  {v}");
-    }
-    println!("{}", tr!("macOS 26's Recovery is kept (re-homed under macOS 27)."));
+    println!("{}", removal_notice(&dry));
     if !yes {
         if !std::io::stdin().is_terminal() {
             bail!("{}", tr!("pass --yes to delete macOS 26 without a prompt"));
@@ -1822,6 +1831,10 @@ mod tests {
              ORCHARD27-REMOVE26: DRYRUN pass --apply to delete\n",
         );
         assert!(dry.ok && dry.dry_run && !dry.nothing && dry.frees_mb == 61081 && dry.volumes.len() == 2);
+        // Before it deletes them, the user sees which volumes go, and what is on them.
+        let notice = removal_notice(&dry);
+        assert!(notice.contains("disk3s1") && notice.contains("disk3s4") && notice.contains("about 61 GB"), "{notice}");
+        assert!(notice.contains("apps, documents and settings") && notice.contains("are deleted with them"), "{notice}");
         let done = parse_remove26_output(
             "ORCHARD27-REMOVE26: GROUP 94C4 frees 61081 MB\r\n\
              ORCHARD27-REMOVE26: RECOVERY kept 1409 MB\r\n\
@@ -1933,6 +1946,7 @@ mod tests {
         assert!(LIBERATOR_NOTICE.contains("PolyForm Noncommercial 1.0.0"));
         assert!(LIBERATOR_NOTICE.contains(LIBERATOR_LICENSE_URL));
         assert!(LIBERATOR_NOTICE.contains("0x00000A03") && LIBERATOR_NOTICE.contains("code-signing"));
+        assert!(LIBERATOR_NOTICE.contains("FileVault") && LIBERATOR_NOTICE.contains("remove-26 deletes them"));
     }
 
     #[test]

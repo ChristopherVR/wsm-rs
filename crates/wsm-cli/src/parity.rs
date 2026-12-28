@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use wsm_core::config::rename_held;
-use wsm_core::{WsmConfig, default_data_dir, detect_host_capabilities};
+use wsm_core::{HypervisorKind, WsmConfig, default_data_dir, detect_host_capabilities};
 use wsm_gpu::probe_vulkan;
 use wsm_hypervisor::build_macos_qemu_command;
 
@@ -759,6 +759,13 @@ pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
             report.push_str(&format!("\n== {log_name} (tail) ==\n"));
             report.push_str(&read_tail(&p, 32 * 1024));
         }
+    }
+
+    // On WSL's KVM, macOS does not run on reims-vgpu.
+    if let Some(check) = crate::gpu_check::command(config, caps.hypervisor == HypervisorKind::WslKvm) {
+        println!("{}", tr!("Checking that the GPU computes and decodes correctly. This takes some seconds, 30 at most..."));
+        report.push_str("\n== GPU check ==\n");
+        report.push_str(&crate::gpu_check::report(check));
     }
 
     // The file does not say when the panic was.

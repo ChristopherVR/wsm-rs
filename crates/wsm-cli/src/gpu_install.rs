@@ -210,20 +210,26 @@ async fn download_release(dir: &Path, nightly: bool) -> Result<PathBuf> {
     .await
 }
 
-/// Whether macOS gets the low-latency H.264 encoder that ChatGPT Skydive and video calls open.
-/// `None` when macOS does not run on reims-vgpu.
+/// Whether macOS surely gets the low-latency H.264 encoder that ChatGPT Skydive and video calls
+/// open, and what it depends on. `None` when macOS does not run on reims-vgpu.
 pub fn low_latency_status(config: &WsmConfig, gpu_vendor: Option<u32>) -> Option<(bool, &'static str)> {
-    const NVIDIA: u32 = 0x10de;
     let kexts = config.reims_guest_kexts()?;
     // <qemu folder>/bin/qemu-system-x86_64
     let qemu = config.vm.qemu_binary.as_deref()?.parent()?.parent()?;
-    Some(if gpu_vendor != Some(NVIDIA) {
-        (false, tr!("not available: it needs an NVIDIA GPU"))
-    } else if !wsm_integration::reims_release::has_low_latency_encoder(qemu, &kexts) {
+    Some(low_latency_with(gpu_vendor, wsm_integration::reims_release::has_low_latency_encoder(qemu, &kexts)))
+}
+
+/// `has_encoder`: this reims-vgpu has the encoder for NVIDIA GPUs. For the others it came later,
+/// and only where the GPU's driver encodes H.264 (Linux) or passes reims-vgpu's trial (Windows).
+fn low_latency_with(gpu_vendor: Option<u32>, has_encoder: bool) -> (bool, &'static str) {
+    const NVIDIA: u32 = 0x10de;
+    if !has_encoder {
         (false, tr!("not available: this reims-vgpu is too old. Run `wsm gpu install --download`"))
+    } else if gpu_vendor == Some(NVIDIA) {
+        (true, tr!("offered to macOS 26 through NVENC, and to macOS 12 to 15 by reims-vgpu of 2026-12-28 or later (test it with `wsm gpu encoder`)"))
     } else {
-        (true, tr!("offered to macOS 26 through NVENC (test it with `wsm gpu encoder`)"))
-    })
+        (false, tr!("depends on your GPU's driver, and needs reims-vgpu of 2026-12-28 or later (test it with `wsm gpu encoder`)"))
+    }
 }
 
 /// reims-vgpu's QEMU refuses Linux before 7.2, where huge guest pages reach the GPU malformed.
@@ -370,6 +376,21 @@ mod tests {
         assert!(!kernel_too_old("7.2.0"));
         assert!(!kernel_too_old("8.0-rc1"));
         assert!(!kernel_too_old("unknown"));
+    }
+
+    #[test]
+    fn promises_the_low_latency_encoder_only_on_nvidia() {
+        let (nvidia, amd, intel) = (Some(0x10de), Some(0x1002), Some(0x8086));
+        for vendor in [nvidia, amd, intel, None] {
+            let (sure, why) = low_latency_with(vendor, false);
+            assert!(!sure && why.contains("too old"), "{why}");
+        }
+        let (sure, why) = low_latency_with(nvidia, true);
+        assert!(sure && why.contains("NVENC"), "{why}");
+        for vendor in [amd, intel, None] {
+            let (sure, why) = low_latency_with(vendor, true);
+            assert!(!sure && why.contains("driver") && !why.contains("not available"), "{why}");
+        }
     }
 
     #[test]
