@@ -96,11 +96,12 @@ jobs:
             dist/install.sh
 
   # A fresh macOS has no compiler, so `wsm install-os` places this prebuilt orchard-agent on
-  # it. GitHub's macOS runners are arm64: cross-compile for x86_64 (QEMU's macOS is Intel).
+  # it. Built for x86_64 (QEMU's macOS is Intel), on an Intel runner:
+  # GitHub often has no free arm64 one (`macos-latest`).
   # Ad-hoc signed with a fixed identifier; `wsm install-os` checks it against SHA256SUMS.txt.
   build-macos-agent:
     name: Build orchard-agent (macOS x86_64)
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
