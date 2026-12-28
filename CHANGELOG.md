@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.29] - 2026-12-28
 
 ### Added
 - With reims-vgpu's release of 2026-12-28 or later, macOS starts sooner when your PC has not read its disk lately, such as after the PC itself started. QEMU notes what macOS reads while it starts and reads that ahead of it the next time. reims-vgpu measured 1.5 to 2 seconds on Linux with a fast SSD. We checked the option with that QEMU, but not yet with macOS in Orchard. Run `wsm gpu install --download` to get that release: on Windows, it also shows the desktop 4 to 5 seconds sooner by reims-vgpu's own measurement, and it fixes a macOS panic during heavy writes on slow drives.
