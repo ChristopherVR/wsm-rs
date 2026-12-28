@@ -130,11 +130,15 @@ pub struct AutomountConfig {
     /// Mount the host drives at /Volumes/Host whenever macOS starts (on by default).
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Give macOS every host drive (`/` on Linux). With `false`, /Volumes/Host holds only the
+    /// `[[shared_folders]]`.
+    #[serde(default = "default_true")]
+    pub drives: bool,
 }
 
 impl Default for AutomountConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, drives: true }
     }
 }
 

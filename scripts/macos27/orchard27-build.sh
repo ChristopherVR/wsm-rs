@@ -356,6 +356,8 @@ data)
     chown root:wheel "$DATA27/private/etc/kcpassword"; chmod 600 "$DATA27/private/etc/kcpassword"
     defaults write "$DATA27/Library/Preferences/com.apple.loginwindow" autoLoginUser -string "$U"
     defaults write "$DATA27/Library/Preferences/com.apple.loginwindow" DisableScreenLock -bool true
+    # The login window cannot use preferences only root can read (after WSM PR #344).
+    chmod 644 "$DATA27/Library/Preferences/com.apple.loginwindow.plist" 2>/dev/null
     # No Setup Assistant on the first sign-in.
     touch "$DATA27/private/var/db/.AppleSetupDone"
     SA="$H/Library/Preferences/com.apple.SetupAssistant.plist"

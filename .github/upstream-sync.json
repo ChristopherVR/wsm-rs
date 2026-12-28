@@ -1,13 +1,13 @@
 {
   "about": "What the daily upstream review has already looked at. Commits, releases and issues newer than these are new.",
   "upstreams": {
-    "mxhm11cr/WSM": {"commit": "869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8", "release": "v0.2.9", "issues_updated": "2026-12-24T00:00:00Z"},
-    "steelbrain/reims-vgpu": {"commit": "492057102aaeb957fa82e0e0d3ed0306dc9c4745", "release": "nightly-2026-12-27.3fb32b0", "issues_updated": "2026-12-24T00:00:00Z"},
-    "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-24T00:00:00Z"},
-    "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-24T00:00:00Z"},
-    "acidanthera/OpenCorePkg": {"commit": "e1340b5896d29744b5693e4a92a1ed8c8b47b848", "release": "1.0.8", "issues_updated": "2026-12-24T00:00:00Z"},
-    "quickemu-project/quickemu": {"commit": "fd8dec106edf0db0e2a2e3bd4a7b3f5bd79e5b68", "release": "4.9.10", "issues_updated": "2026-12-24T00:00:00Z"},
-    "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2026-12-24T00:00:00Z"}
+    "mxhm11cr/WSM": {"commit": "869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8", "release": "v0.2.9", "issues_updated": "2026-12-28T10:00:00Z"},
+    "steelbrain/reims-vgpu": {"commit": "edc165b3cf10e198ac8b516acf005f4a9f54cd88", "release": "2026-12-28.5b25cbd", "issues_updated": "2026-12-28T10:00:00Z"},
+    "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-28T10:00:00Z"},
+    "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-28T10:00:00Z"},
+    "acidanthera/OpenCorePkg": {"commit": "e1340b5896d29744b5693e4a92a1ed8c8b47b848", "release": "1.0.8", "issues_updated": "2026-12-28T10:00:00Z"},
+    "quickemu-project/quickemu": {"commit": "cb5dc5571c544771ef19f7a434f0a994d03291cb", "release": "4.9.10", "issues_updated": "2026-12-28T10:00:00Z"},
+    "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2026-12-28T10:00:00Z"}
   },
   "deferred": [
     {
@@ -16,24 +16,9 @@
       "unblocked_by": "A public fix in WSM, reims-vgpu's QEMU or UsbDk. Then remove the note and the paragraph in docs/devices.md."
     },
     {
-      "link": "https://github.com/steelbrain/reims-vgpu/commit/737a4f9c",
-      "reason": "macOS starts 4 to 5 seconds faster on Windows. The change is inside reims-vgpu's QEMU, so it reaches users with a newer build (`wsm gpu install --download`, or `--nightly`).",
-      "unblocked_by": "A weekly release that contains the commit. Check that its new QEMU options, if any, are used by Orchard."
-    },
-    {
-      "link": "https://github.com/mxhm11cr/WSM/issues/322",
-      "reason": "Endless login restarts. WSM PR #344 (merged 2026-12-26) writes missing automatic login settings back over SSH at the login window. Orchard has no way in there: orchard-agent runs only in the user's session, and SignInWatch already limits its own restarts. The part that fits, keeping com.apple.loginwindow.plist readable in `wsm autologin`, is in a pull request from upstream/autologin-readable-prefs.",
-      "unblocked_by": "The owner tests and merges that pull request. Then remove this entry."
-    },
-    {
-      "link": "https://github.com/steelbrain/reims-vgpu/commit/d557cef73",
-      "reason": "On a slow drive, macOS could panic while it wrote much (an upgrade, an installation). The fix is inside reims-vgpu's QEMU, like gapless recording (a13040bfb) and keeping another USB device of the same model on the host (07a20d2ba).",
-      "unblocked_by": "A weekly release that contains these commits (2026-12-22.6f5b0c8 does not). Then check that an iPhone that changes its mode still comes back to macOS with that QEMU."
-    },
-    {
-      "link": "https://github.com/steelbrain/reims-vgpu/commit/50bd59310",
-      "reason": "macOS panics (Non-monotonic time) on a Linux that does not trust the CPU's clock. The fix is in reims-vgpu's guest kexts. Orchard only warns about it (`wsm doctor`, docs/troubleshooting.md).",
-      "unblocked_by": "A weekly release that contains the commit. Then name that release in docs/troubleshooting.md."
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/07a20d2ba",
+      "reason": "reims-vgpu's QEMU keeps another USB device of the same model on the host. It is in the weekly release 2026-12-28.5b25cbd.",
+      "unblocked_by": "A check that an iPhone that changes its mode still comes back to macOS with that QEMU."
     },
     {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/9c18e4473",
@@ -43,12 +28,7 @@
     {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/df5df479c",
       "reason": "macOS opens the Keyboard Setup Assistant for QEMU's keyboard at login. reims-vgpu's QEMU has `usb-kbd,layout=ansi|iso|jis` for it, and its RgfxGate kext saves the type. It changes QEMU's machine arguments, which cannot be tested without macOS.",
-      "unblocked_by": "A weekly release that contains it (nightly 2026-12-27 does), and the owner's test of the option with macOS."
-    },
-    {
-      "link": "https://github.com/steelbrain/reims-vgpu/commit/fd6cbb079",
-      "reason": "`reims-ctl resize` makes a VM's disk larger. Orchard has no command for it (docs/disk-space.md says so). It changes the disk image, so it needs a pull request and a test with macOS.",
-      "unblocked_by": "The owner's decision whether Orchard should have it."
+      "unblocked_by": "The owner's test of the option with macOS. The weekly release 2026-12-28.5b25cbd has it."
     },
     {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/d1fc2ab0f",
@@ -61,9 +41,24 @@
       "unblocked_by": "The owner's decision whether Orchard wants a second Metal driver for Linux hosts older than reims-vgpu's Linux 7.2."
     },
     {
-      "link": "https://github.com/mxhm11cr/WSM/issues",
-      "reason": "Issues, PR discussions and release notes of all upstreams were not readable on 2026-12-25 to 2026-12-27 (the session's GitHub access covers only Orchard), so issues_updated stays at 2026-12-24. Commits, tags and the code of WSM's PRs up to #344 and reims-vgpu's up to #389 were reviewed through git.",
-      "unblocked_by": "A run that can read the GitHub API of the upstreams. Then review issues since issues_updated and remove this entry."
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/a279ea35c",
+      "reason": "QEMU reads ahead what macOS's last start read (`read-ahead`). Orchard uses it since this review, checked with reims-vgpu's QEMU but without macOS. The gain on Windows and with a VirtIO disk is not measured.",
+      "unblocked_by": "Someone times cold starts of macOS with and without it, and enters the numbers in CHANGELOG.md."
+    },
+    {
+      "link": "https://github.com/mxhm11cr/WSM/issues/338",
+      "reason": "Ctrl+V sometimes does nothing in Windows apps, perhaps because WSM opens the clipboard right after each copy. Orchard's windows look every 350 ms and could get in the way less often. The cause is not confirmed.",
+      "unblocked_by": "A confirmed cause or a fix in WSM. Then compare read_windows_clipboard_text in viewer.rs."
+    },
+    {
+      "link": "https://github.com/mxhm11cr/WSM/pull/356",
+      "reason": "Setup tries a socket on the runtime's drive before it downloads macOS, as an NTFS drive refused one. Orchard's control socket is in the user's local app data, not on the disk's drive, so it is less exposed.",
+      "unblocked_by": "WSM merges it, or an Orchard user reports such a drive."
+    },
+    {
+      "link": "https://github.com/nullmoth/liberator/issues/102",
+      "reason": "macOS 27 restarts when Users & Groups opens. Orchard only documents it (docs/install/macos-27.md).",
+      "unblocked_by": "A Liberator release with a fix. Then remove the line."
     }
   ]
 }

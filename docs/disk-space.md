@@ -39,7 +39,26 @@ wsm --install --disk-gb 120
 
 The size is the most the disk can hold, not what it uses on the host. The file starts small and grows as macOS writes data. Full Xcode alone needs tens of GiB, and `wsm upgrade-macos` copies a full macOS installer of about 17.5 GB into macOS (and keeps a copy in Orchard's installer cache on the host), so plan for growth.
 
-Orchard has no command to make an existing disk larger. If you expect to need more space, choose a larger `--disk-gb` when you create the instance. `wsm setup --disk-image <path>` points an instance at a different, existing disk instead.
+### Make the disk larger
+
+Shut macOS down and name the new size:
+
+```bash
+wsm --shutdown
+wsm resources --disk-gb 160
+```
+
+This changes only the size of the disk, not what the image takes on the host. macOS uses the new space after you run these commands in its Terminal, with the numbers the first one shows (Orchard prints them too):
+
+```bash
+diskutil list                             # note the names of the macOS disk and its APFS container's partition
+sudo diskutil repairDisk disk0            # the disk: updates its partition table to the new size
+diskutil apfs resizeContainer disk0s2 0   # the partition: 0 means all free space
+```
+
+A disk can only grow. Make a backup first if macOS holds anything you cannot replace (`wsm --export`): growing the image is tested, the commands in macOS come from reims-vgpu and have not been tried in Orchard yet.
+
+`wsm setup --disk-image <path>` points an instance at a different, existing disk instead.
 
 To see how full the disk is from inside macOS:
 

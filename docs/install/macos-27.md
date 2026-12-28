@@ -121,6 +121,7 @@ Orchard requires reims-vgpu on WHPX for the macOS 27 system image. After a devic
 ## Known limitations
 
 - Spotlight, Books, Journal, Maps, Reminders and Voice Memos do not work (from Liberator's own documentation). Liberator is a beta.
+- With Liberator beta 12, opening **System Settings > Users & Groups** restarts macOS 27, and a click on the Weather widget did too for one user. This is a known problem without a fix yet ([Liberator #102](https://github.com/nullmoth/liberator/issues/102)).
 - Upstream WSM fully tested this on one NVIDIA-equipped PC. Orchard's port is unverified: in particular, whether orchard-agent (built in macOS 26) starts under macOS 27's translator, and whether Liberator's kernel collection script accepts the KDK you supply without downloading one. If macOS 27 boots but orchard-agent does not answer, open the desktop with `wsm view`, install the agent with `wsm agent bootstrap`, and run `wsm macos27 build` again to finish.
 - A newer Liberator release needs testing before the pinned version can change.
 

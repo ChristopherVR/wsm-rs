@@ -37,7 +37,7 @@ Orchard is modeled on WSL: `wsm` accepts the same command shapes as `wsl`, an Or
 | `wsl --status` | `wsm --status` | `wsm status` | `--json` prints the raw daemon status. |
 | `wsl --update` | `wsm --update` | `wsm update` | **Different meaning:** updates `orchard-agent` inside macOS to match this `wsm`, not Orchard itself. To update Orchard, re-run the installer. |
 | `wsl --mount` | `wsm --mount` | `wsm mount-host` | **Different meaning:** mounts the host drives at `/Volumes/Host` inside macOS now (normally automatic). It does not attach a physical disk. |
-| `wsl --manage <distro> ...` | `wsm --manage` | `wsm resources` | **Different options:** shows or sets vCPUs, memory, display resolution and UI scale (`--cpus`, `--memory`, `--resolution`, `--ui-scale`). |
+| `wsl --manage <distro> ...` | `wsm --manage` | `wsm resources` | **Different options:** shows or sets vCPUs, memory, display resolution and UI scale (`--cpus`, `--memory`, `--resolution`, `--ui-scale`). `--disk-gb` is WSL's `--resize`, but only makes the disk larger. |
 | `wsl --version` | `wsm --version` | | |
 | `wsl --help` | `wsm --help` | | |
 | `wslpath <path>` | `wsm path <path>` | `wsm path` | Host to macOS by default; `--to-host` goes the other way. |

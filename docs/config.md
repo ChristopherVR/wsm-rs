@@ -76,6 +76,7 @@ wsm resources                                 # show current values
 wsm resources --cpus 8 --memory 16384
 wsm resources --resolution 2560x1440
 wsm resources --ui-scale 150
+wsm resources --disk-gb 160                   # make the macOS disk larger
 ```
 
 | Option | Key | Accepted values |
@@ -84,6 +85,7 @@ wsm resources --ui-scale 150
 | `--memory <MiB>` | `[vm] memory_mb` | 4096 up to the host's RAM minus a reserve (a third of host RAM, at least 4096 MiB), at most 65536. Rounded down to a multiple of 256. |
 | `--resolution <WxH>` | `[vm] display_resolution` | At least `800x600`, or `native` for the size of the PC's main screen |
 | `--ui-scale <S>` | `[compositor] ui_scale` | `auto`, or 100 to 300 in steps of 25 |
+| `--disk-gb <GiB>` | none: it changes the disk image | More than the disk has now, at most 8192. macOS must be shut down. See [Make the disk larger](disk-space.md#make-the-disk-larger). |
 
 Without options it also prints the idle auto-pause and idle shutdown times. Changes are written to `wsm.toml` and take effect after `wsm --shutdown` (see [Applying changes](#applying-changes)). `wsm --manage` is accepted as a WSL-style alias for `wsm resources`.
 
@@ -244,6 +246,7 @@ Optional section.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `enabled` | boolean | `true` | Mount the host drives at `/Volumes/Host` whenever macOS starts. With `false`, mount on demand with `wsm mount-host`. |
+| `drives` | boolean | `true` | Give macOS every host drive (`/` on Linux). With `false`, `/Volumes/Host` holds only your `[[shared_folders]]`. See [Share only some folders](filesystems.md#share-only-some-folders). |
 
 ### `[input]`
 

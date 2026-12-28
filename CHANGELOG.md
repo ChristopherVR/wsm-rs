@@ -5,8 +5,14 @@ into its GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+- With reims-vgpu's release of 2026-12-28 or later, macOS starts sooner when your PC has not read its disk lately, such as after the PC itself started. QEMU notes what macOS reads while it starts and reads that ahead of it the next time. reims-vgpu measured 1.5 to 2 seconds on Linux with a fast SSD. We checked the option with that QEMU, but not yet with macOS in Orchard. Run `wsm gpu install --download` to get that release: on Windows, it also shows the desktop 4 to 5 seconds sooner by reims-vgpu's own measurement, and it fixes a macOS panic during heavy writes on slow drives.
+- `wsm resources --disk-gb <GiB>` makes the macOS disk larger, and prints the commands with which macOS then takes the space (after reims-vgpu's `resize`). Growing the image is tested; the commands in macOS are not yet.
+- `[automount] drives = false` shares only your `[[shared_folders]]` with macOS instead of every drive (asked for in WSM #337).
+
 ### Fixed
-- `wsm autologin` and `wsm install-os` keep macOS's login preferences readable for the login window. If only root could read them, macOS would stop at the login window at every start (WSM PR #344).
+- `wsm gpu info` and `wsm gpu encoder` recognise the low-latency video encoder in reims-vgpu's release of 2026-12-28. They called that release too old, although it has the encoder.
+- `wsm macos27 build`, `wsm autologin` and `wsm install-os` keep macOS's login preferences readable for the login window. If only root could read them, macOS would stop at the login window at every start (WSM PR #344).
 
 ## [0.1.28] - 2026-12-27
 

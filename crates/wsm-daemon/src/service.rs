@@ -1095,6 +1095,7 @@ impl WsmDaemon {
                     let mut cfg = crate::host_bridge::HostBridgeConfig::for_this_host(
                         token,
                         &self.config.shared_folders,
+                        self.config.automount.drives,
                     );
                     cfg.drops_port = self.config.daemon.bridge_drops_port;
                     cfg.webdav_port = self.config.daemon.bridge_webdav_port;

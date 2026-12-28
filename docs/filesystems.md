@@ -76,6 +76,20 @@ Rules the bridge applies:
 - The top level of `/Volumes/Host` and the share roots themselves cannot be deleted, moved or replaced.
 - Symbolic links and junctions that point outside a share are not followed, listed or served.
 
+### Share only some folders
+
+By default macOS can read and write every drive of your PC, as WSL can. To keep a slip in a Mac app away from the rest of your files, turn the drives off and share only what you need:
+
+```toml
+[automount]
+drives = false
+```
+
+`/Volumes/Host` then holds only the `[[shared_folders]]`. Remove the `host-home` entry too if macOS should not see your home folder.
+
+- Opening or dropping a file, `wsm install <file>` and `--cd` work only for files inside a shared folder.
+- This guards against mistakes, not against hostile software: while [interop](interop.md) is on, a program in macOS can run programs on your PC, which reach every file. Set `[interop] enabled = false` as well for that.
+
 Shared folders are read when `wsmd` starts. See [Applying changes](config.md#applying-changes) for how to restart it.
 
 ## Performance and freshness
