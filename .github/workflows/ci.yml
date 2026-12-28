@@ -14,7 +14,7 @@ jobs:
     name: Style & Policy Checks (AGENTS.md)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Test WinGet release scripts with mocked GitHub calls
         shell: pwsh
         run: |
@@ -60,7 +60,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build for x86_64
         run: |
           xcrun swiftc -O -target x86_64-apple-macos12 -o orchard-agent scripts/orchard-agent.swift
@@ -83,7 +83,7 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
