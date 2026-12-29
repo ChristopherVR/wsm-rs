@@ -3,6 +3,19 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+None of these changes was tried with a running macOS. Each is covered by unit tests with made-up values.
+
+### Added
+- `wsm resources --memory` prints a note when macOS gets more than half of your PC's memory, or more than 16 GB, and less than 16 GB is left for everything else. A reims-vgpu user's PC with 32 GB swapped, and macOS stuttered, with 16 GB for macOS. Orchard's default of 8 GB never gets the note, and nothing is refused.
+
+### Changed
+- `wsm diagnostics` gives reims-vgpu's GPU check 90 seconds instead of 30, and names the tests that had no time left. A graphics driver that has not cached its shaders yet is slow, not broken (after reims-vgpu, whose releases after 2026-12-28 also go on longer).
+
+### Fixed
+- Linux: `wsm doctor` and `wsm gpu info` tell you to join the group of `/dev/dri/renderD*` only if it is `render`, `video` or `kvm`. In a container it could be another one, such as `kmem` or `disk`, which opens far more than the GPU (after reims-vgpu).
+
 ## [0.1.31] - 2026-12-28
 
 ### Fixed

@@ -16,8 +16,12 @@ use std::time::{Duration, Instant};
 use wsm_core::config::WsmConfig;
 
 const OBJECT: &str = "reims-gpu-check";
-/// A test in which the driver hangs would never end.
-const LIMIT: Duration = Duration::from_secs(30);
+/// A test in which the driver hangs would never end. reims-vgpu starts no test after 60 s (20 s in
+/// its release of 2026-12-28), and the rest is for QEMU's start and the last test: a driver without
+/// cached shaders is slow, not hung.
+const LIMIT: Duration = Duration::from_secs(90);
+/// How reims-vgpu's line of a test goes on that it did not start in time.
+const LATE: &str = "not run: the checks before it took ";
 /// How much of each output the report keeps.
 const KEPT: usize = 16 * 1024;
 
@@ -122,8 +126,18 @@ fn last_line(text: &str) -> Option<&str> {
     text.lines().rfind(|l| !l.trim().is_empty())
 }
 
-/// How the check went, in a line.
+/// How the check went, in a line, with the tests that had no time left.
 fn conclusion(end: &End, stdout: &str, stderr: &str) -> String {
+    let said = verdict(end, stdout, stderr);
+    let late: Vec<&str> =
+        stdout.lines().filter_map(|l| l.split_once(": ")).filter(|(_, said)| said.starts_with(LATE)).map(|(name, _)| name).collect();
+    if late.is_empty() {
+        return said;
+    }
+    format!("{said}; not run, because the checks before them took too long: {}", late.join(", "))
+}
+
+fn verdict(end: &End, stdout: &str, stderr: &str) -> String {
     let status = match end {
         End::NotStarted(e) => return format!("not checked: QEMU could not start ({e})"),
         End::Exited(status) => Some(status),
@@ -186,10 +200,10 @@ mod tests {
             (End::TimedOut, &wrong, "", "a check is wrong: h264: wrong: 3 of 4 words (9 ms)"),
             (exit(1), &driver_done, "", "the driver has a fault that reims-vgpu avoids: driver-loop: wrong: 1 of 2"),
             // A fault reims-vgpu avoids does not hide a later check that hangs.
-            (End::TimedOut, &format!("{driver}h264: "), "", "stopped after 30 s, during: h264"),
+            (End::TimedOut, &format!("{driver}h264: "), "", "stopped after 90 s, during: h264"),
             (exit(1), "GPU: Some GPU\nadd: not run: refused (0 ms)\nevery check is done, after 5 ms\n", "", "no check could run on this GPU"),
-            (End::TimedOut, "add: right (2 ms)\nh264: ", "a log line", "stopped after 30 s, during: h264"),
-            (End::TimedOut, "", "", "stopped after 30 s, during: its start"),
+            (End::TimedOut, "add: right (2 ms)\nh264: ", "a log line", "stopped after 90 s, during: h264"),
+            (End::TimedOut, "", "", "stopped after 90 s, during: its start"),
             (exit(1), "add: right (2 ms)\nGPU lost in: h264\n", "", "the GPU was lost in h264"),
             (exit(1), "no check ran: no GPU\n", "", "not checked: reims-vgpu found no GPU it can use"),
         ] {
@@ -205,6 +219,21 @@ mod tests {
         assert!(odd.starts_with("QEMU ended early") && odd.ends_with("a library is missing"), "{odd}");
         let gone = run(Command::new("orchard-no-such-program"), LIMIT);
         assert!(conclusion(&gone.0, &gone.1, &gone.2).starts_with("not checked: QEMU could not start"));
+    }
+
+    #[test]
+    fn names_the_checks_that_had_no_time() {
+        let late = "h264: not run: the checks before it took 60 s (0 ms)\nhevc: not run: the checks before it took 60 s (0 ms)\n";
+        let done = "every check is done, after 61000 ms\n";
+        let named = "; not run, because the checks before them took too long: h264, hevc";
+        assert_eq!(
+            conclusion(&exit(0), &format!("add: right (2 ms)\ndraw: not run: refused (0 ms)\n{late}{done}"), ""),
+            format!("every check that ran is right{named}")
+        );
+        assert_eq!(
+            conclusion(&exit(1), &format!("add: wrong: 1 of 2\n{late}{done}"), ""),
+            format!("a check is wrong: add: wrong: 1 of 2{named}")
+        );
     }
 
     /// Lines reims-vgpu 2026-12-28.5b25cbd wrote on an RTX 5080 with driver 617.14 (shortened).

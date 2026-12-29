@@ -84,7 +84,7 @@ wsm resources --disk-gb 160                   # make the macOS disk larger
 | Option | Key | Accepted values |
 |---|---|---|
 | `--cpus <N>` | `[vm] vcpus` | 2 up to the host's logical CPU count, at most 16 |
-| `--memory <MiB>` | `[vm] memory_mb` | 4096 up to the host's RAM minus a reserve (a third of host RAM, at least 4096 MiB), at most 65536. Rounded down to a multiple of 256. |
+| `--memory <MiB>` | `[vm] memory_mb` | 4096 up to the host's RAM minus a reserve (a third of host RAM, at least 4096 MiB), at most 65536. Rounded down to a multiple of 256. Prints a note when that is more than both 8192 MiB and half of the PC's RAM (counted up to 16 GiB), and leaves the PC less than 16 GiB. |
 | `--resolution <WxH>` | `[vm] display_resolution` | At least `800x600`, or `native` for the size of the PC's main screen |
 | `--ui-scale <S>` | `[compositor] ui_scale` | `auto`, or 100 to 300 in steps of 25 |
 | `--disk-gb <GiB>` | none: it changes the disk image | More than the disk has now, at most 8192. macOS must be shut down. See [Make the disk larger](disk-space.md#make-the-disk-larger). |

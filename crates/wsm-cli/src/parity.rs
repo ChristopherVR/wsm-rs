@@ -43,6 +43,18 @@ pub fn validate_resource_limits(
     Ok((cpus, aligned_mb.max(4096)))
 }
 
+/// What a PC should keep beside macOS's memory, for its other programs and for QEMU and its graphics.
+const LEAVE_MB: u64 = 16 * 1024;
+
+/// What `memory_mb` for macOS leaves of the PC's memory, where that is little: a PC with 32 GB
+/// swapped with a VM of 16 (reims-vgpu's report). Never for half of the PC's memory up to 16 GB, or
+/// for Orchard's default.
+fn memory_left_if_short(memory_mb: u64, host_memory_mb: u64) -> Option<u64> {
+    let usual = (host_memory_mb / 2 / 1024 * 1024).clamp(WsmConfig::default().vm.memory_mb, 16 * 1024);
+    let left = host_memory_mb.saturating_sub(memory_mb);
+    (memory_mb > usual && left < LEAVE_MB).then_some(left)
+}
+
 /// Print the exact configured QEMU command line (matching `wsm vm-cmd`).
 pub fn cmd_vm_cmd(config: &WsmConfig) -> Result<()> {
     let caps = detect_host_capabilities();
@@ -119,6 +131,10 @@ pub fn cmd_resources(
     println!("{}", tr!("  Memory:             {} MB", config.vm.memory_mb));
     println!("{}", tr!("  Display Resolution: {}", config.vm.display_resolution));
     println!("{}", tr!("  UI Scale:           {}", config.compositor.ui_scale));
+    if let Some(left) = memory_mb.and_then(|_| memory_left_if_short(config.vm.memory_mb, caps.total_memory_mb)) {
+        println!(
+            "{}", tr!("Note: {} MB for macOS leaves {} MB for everything else on this PC. If your PC or macOS gets slow, give macOS less with `wsm resources --memory`.", config.vm.memory_mb, left));
+    }
     println!("{}", tr!("Run `wsm --shutdown` to apply the changes; the next command starts macOS with them."));
     Ok(())
 }
@@ -763,7 +779,7 @@ pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
 
     // On WSL's KVM, macOS does not run on reims-vgpu.
     if let Some(check) = crate::gpu_check::command(config, caps.hypervisor == HypervisorKind::WslKvm) {
-        println!("{}", tr!("Checking that the GPU computes and decodes correctly. This takes some seconds, 30 at most..."));
+        println!("{}", tr!("Checking that the GPU computes and decodes correctly. This takes some seconds, 90 at most..."));
         report.push_str("\n== GPU check ==\n");
         report.push_str(&crate::gpu_check::report(check));
     }
@@ -1930,7 +1946,7 @@ mod tests {
 
     use super::{
         encode_kcpassword, installer_app_name, is_xcode_target, newest_full_installer, stage_installer_script,
-        validate_resource_limits,
+        memory_left_if_short, validate_resource_limits,
     };
 
     #[test]
@@ -2010,6 +2026,22 @@ Software Update found the following full installers:\n\
         assert_eq!(enc[7], 0xEA);
         // 12-char password pads to 24 bytes so null terminator is always included
         assert_eq!(encode_kcpassword("123456789012").len(), 24);
+    }
+
+    #[test]
+    fn notes_memory_that_leaves_the_pc_little() {
+        for (host_mb, memory_mb, left_mb) in [
+            // Orchard's default on a PC with 16 GB, some of which the firmware keeps.
+            (15_900, 8192, None),
+            (15_900, 10_240, Some(5660)),
+            // The report: 16 GB of 32 made the PC swap.
+            (31_950, 15_360, None),
+            (31_950, 16_384, Some(15_566)),
+            (32_768, 16_384, None),
+            (65_536, 40_960, None),
+        ] {
+            assert_eq!(memory_left_if_short(memory_mb, host_mb), left_mb, "{memory_mb} of {host_mb}");
+        }
     }
 
     #[test]

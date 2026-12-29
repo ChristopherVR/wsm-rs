@@ -1,19 +1,19 @@
 {
   "about": "What the daily upstream review has already looked at. Commits, releases and issues newer than these are new.",
   "upstreams": {
-    "mxhm11cr/WSM": {"commit": "869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8", "release": "v0.2.9", "issues_updated": "2026-12-28T12:00:00Z"},
-    "steelbrain/reims-vgpu": {"commit": "2ed0a17a81727ba53724aef41665136baf569669", "release": "2026-12-28.5b25cbd", "issues_updated": "2026-12-28T12:00:00Z"},
-    "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-28T12:00:00Z"},
-    "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-28T12:00:00Z"},
-    "acidanthera/OpenCorePkg": {"commit": "e1340b5896d29744b5693e4a92a1ed8c8b47b848", "release": "1.0.8", "issues_updated": "2026-12-28T12:00:00Z"},
-    "quickemu-project/quickemu": {"commit": "cb5dc5571c544771ef19f7a434f0a994d03291cb", "release": "4.9.10", "issues_updated": "2026-12-28T12:00:00Z"},
-    "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2026-12-28T12:00:00Z"}
+    "mxhm11cr/WSM": {"commit": "869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8", "release": "v0.2.9", "issues_updated": "2026-12-29T20:00:00Z"},
+    "steelbrain/reims-vgpu": {"commit": "87ec8984cd798748f65266884cda69fcad81dd6b", "release": "2026-12-28.5b25cbd", "issues_updated": "2026-12-29T20:00:00Z"},
+    "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-29T20:00:00Z"},
+    "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-29T20:00:00Z"},
+    "acidanthera/OpenCorePkg": {"commit": "e1340b5896d29744b5693e4a92a1ed8c8b47b848", "release": "1.0.8", "issues_updated": "2026-12-29T20:00:00Z"},
+    "quickemu-project/quickemu": {"commit": "cb5dc5571c544771ef19f7a434f0a994d03291cb", "release": "4.9.10", "issues_updated": "2026-12-29T20:00:00Z"},
+    "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2026-12-29T20:00:00Z"}
   },
   "deferred": [
     {
       "link": "https://github.com/mxhm11cr/WSM/issues/326",
-      "reason": "iPhone over UsbDk: macOS never gets the phone into the mode Finder and Xcode use. Orchard only documents it and shows a note (IOS_ON_WINDOWS_NOTE).",
-      "unblocked_by": "A public fix in WSM, reims-vgpu's QEMU or UsbDk. Then remove the note and the paragraph in docs/devices.md."
+      "reason": "iPhone over UsbDk: macOS never gets the phone into the mode Finder and Xcode use. Orchard only documents it and shows a note (IOS_ON_WINDOWS_NOTE). WSM closed the issue as completed on 2026-12-29, but no commit or release of WSM has a fix, and the comments could not be read.",
+      "unblocked_by": "The reason WSM closed it (read the comments), or a public fix in WSM, reims-vgpu's QEMU or UsbDk. Then remove the note and the paragraph in docs/devices.md."
     },
     {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/07a20d2ba",
@@ -57,8 +57,8 @@
     },
     {
       "link": "https://github.com/nullmoth/liberator/issues/102",
-      "reason": "macOS 27 restarts when Users & Groups opens. Orchard only documents it (docs/install/macos-27.md).",
-      "unblocked_by": "A Liberator release with a fix. Then remove the line."
+      "reason": "macOS 27 restarts when Users & Groups opens. Orchard only documents it (docs/install/macos-27.md), as it does the Finder crash of Liberator #131.",
+      "unblocked_by": "A Liberator release with a fix for either. Then remove its line."
     },
     {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/c55e88eaa",
@@ -107,8 +107,13 @@
     },
     {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/5a2f959de",
-      "reason": "USB audio interfaces given to macOS lost their sound on Windows hosts, and the USB frame counter's wrap came late (afbf083c1). Both are fixed in reims-vgpu's QEMU, after the weekly release 2026-12-28.5b25cbd. Orchard needs no change.",
+      "reason": "USB audio interfaces given to macOS lost their sound on Windows hosts, and the USB frame counter's wrap came late (afbf083c1). Later fixes play more of late sound on Windows (03c1dc507) and keep the other USB devices on when sound stops (a9fa8aab3). All are in reims-vgpu's QEMU, after the weekly release 2026-12-28.5b25cbd. Orchard needs no change.",
       "unblocked_by": "The next weekly release of reims-vgpu. Then say in docs/devices.md which release USB audio needs."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/8f4f73ac7",
+      "reason": "On Linux before 7.3.9, khugepaged can lose bytes of the shared memory QEMU gives macOS. reims-vgpu's QEMU keeps it off that memory after the weekly release 2026-12-28.5b25cbd. Orchard uses the same kind of memory (memory-backend-memfd with share=on, qemu.rs) and needs no change with that QEMU.",
+      "unblocked_by": "The next weekly release of reims-vgpu. Then tell Linux users in CHANGELOG.md and docs/gpu.md to update. A distribution's own QEMU does not have the fix."
     }
   ]
 }

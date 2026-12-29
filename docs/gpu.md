@@ -120,7 +120,7 @@ With `reims-vgpu` installed and basic graphics chosen, QEMU still runs `reims-vg
 
 ### Check that the GPU works correctly
 
-A GPU driver that computes or decodes wrongly shows no error, only a wrong picture. `wsm diagnostics` therefore runs the check in reims-vgpu's QEMU (from 2026-12-28 on), some thirty small tests with known answers, including H.264 and HEVC decoding, and puts the result in its report. It needs no VM, can run beside one, and takes some seconds, 30 at most.
+A GPU driver that computes or decodes wrongly shows no error, only a wrong picture. `wsm diagnostics` therefore runs the check in reims-vgpu's QEMU (from 2026-12-28 on), some thirty small tests with known answers, including H.264 and HEVC decoding, and puts the result in its report. It needs no VM, can run beside one, and takes some seconds. A slow driver that has not cached its shaders yet can need more, and the check is stopped after 90 seconds. The first line of the result names the tests that had no time left.
 
 ## Automatic fallback to basic graphics
 

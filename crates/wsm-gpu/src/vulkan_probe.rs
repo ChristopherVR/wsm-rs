@@ -205,12 +205,17 @@ fn closed_render_node() -> Option<ClosedNode> {
     None
 }
 
-/// The name of group `gid` in the text of `/etc/group`. Never root's, which nobody should join.
+/// The groups distributions have for GPUs and similar devices. In a container, the number of the
+/// device's group can be that of another one, such as `kmem` or `disk`, which opens far more.
+#[cfg(any(target_os = "linux", test))]
+const DEVICE_GROUPS: [&str; 3] = ["kvm", "render", "video"];
+
+/// The name of group `gid` in the text of `/etc/group`, if it is one to join for a GPU.
 #[cfg(any(target_os = "linux", test))]
 fn group_name(etc_group: &str, gid: u32) -> Option<String> {
-    etc_group.lines().filter(|_| gid != 0).find_map(|line| {
+    etc_group.lines().find_map(|line| {
         let mut fields = line.split(':');
-        let name = fields.next().filter(|n| !n.is_empty())?;
+        let name = fields.next().filter(|n| DEVICE_GROUPS.contains(n))?;
         (fields.nth(1)?.parse() == Ok(gid)).then(|| name.to_owned())
     })
 }
@@ -541,10 +546,10 @@ mod tests {
 
     #[test]
     fn finds_the_group_of_a_render_node() {
-        let file = "root:x:0:\nbroken\nvideo:x:44:me\n:x:7:\nodd:x:many:\nrender:x:993:\n";
+        let file = "root:x:0:\nbroken\nvideo:x:44:me\n:x:7:\nodd:x:many:\nrender:x:993:\nkmem:x:15:\ndisk:x:6:\n";
         assert_eq!(group_name(file, 993).as_deref(), Some("render"));
         assert_eq!(group_name(file, 44).as_deref(), Some("video"));
-        for gid in [0, 7, 100] {
+        for gid in [0, 7, 100, 15, 6] {
             assert_eq!(group_name(file, gid), None, "{gid}");
         }
     }
