@@ -179,10 +179,9 @@ The installer puts `wsm` and `wsmd` in `~/.local/bin`. Install QEMU and OVMF usi
 |---|---|---|
 | winget | Windows | `winget install ChristopherVR.Orchard` (pending approval in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs)) |
 | Scoop | Windows | `scoop bucket add orchard https://github.com/ChristopherVR/scoop-orchard`, then `scoop install orchard/orchard` (add QEMU with `scoop install main/qemu`) |
-| Chocolatey | Windows | `choco install orchard` (pending the first moderated publish on community.chocolatey.org) |
 | Homebrew | Linux | `brew install ChristopherVR/orchard/orchard` (OVMF still comes from your distribution, see the table above) |
 
-winget and Chocolatey install QEMU for Windows as a dependency, Homebrew installs its own `qemu`. See [Install with a package manager](https://christophervr.github.io/wsm-rs/install/install/#install-with-a-package-manager).
+winget installs QEMU for Windows as a dependency, Homebrew installs its own `qemu`. Chocolatey rejected Orchard and is not a supported distribution channel. See [Install with a package manager](https://christophervr.github.io/wsm-rs/install/install/#install-with-a-package-manager).
 
 #### Manual download
 

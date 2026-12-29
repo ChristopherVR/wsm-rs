@@ -332,18 +332,8 @@ jobs:
           publish scoop-orchard packaging-out/scoop/bucket/orchard.json bucket/orchard.json
           publish homebrew-orchard packaging-out/homebrew/Formula/orchard.rb Formula/orchard.rb
 
-  # Keep moderation retries independent of the GitHub release and other registries.
-  chocolatey:
-    needs: [publish-release]
-    permissions:
-      contents: read
-    uses: ./.github/workflows/chocolatey.yml
-    with:
-      tag: ${{ inputs.tag || github.ref_name }}
-      publish: true
-      allow_pending: true
-    secrets:
-      CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
+  # Chocolatey publishing is permanently retired after moderation rejected Orchard.
+  # Do not reintroduce a Chocolatey upload or retry job.
 
   docker-image:
     name: Build & Push Linux KVM Docker Image
