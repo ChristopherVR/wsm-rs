@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.32] - 2026-12-29
 
 None of these changes was tried with a running macOS. Each is covered by unit tests with made-up values.
 
