@@ -765,6 +765,9 @@ pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
     if let Some(clock) = wsm_core::preflight::clock_source() {
         report.push_str(&format!("Clock source:      {clock}\n"));
     }
+    if let Some(interrupts) = wsm_core::preflight::kvm_interrupts() {
+        report.push_str(&format!("KVM interrupts:    {interrupts}\n"));
+    }
 
     report.push_str("\n== wsm.toml ==\n");
     report.push_str(&read_tail(cfg_path, 16 * 1024));

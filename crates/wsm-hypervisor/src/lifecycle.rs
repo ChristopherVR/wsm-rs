@@ -95,6 +95,8 @@ struct InnerState {
     gpu_driver_updated: bool,
     /// Where QEMU's output goes.
     log_path: PathBuf,
+    /// [`crate::oom::kills`] before QEMU started.
+    oom_kills: Option<u64>,
 }
 
 impl InnerState {
@@ -120,7 +122,11 @@ impl InnerState {
             self.last_exit = Some("QEMU exited (guest shut down)".into());
         } else {
             self.state = VmState::Error;
-            self.last_exit = Some(match qemu_last_words(&read_log_tail(&self.log_path)) {
+            let short_of_memory = crate::oom::reason(status, self.oom_kills, crate::oom::kills());
+            let why = short_of_memory
+                .map(str::to_string)
+                .or_else(|| qemu_last_words(&read_log_tail(&self.log_path)));
+            self.last_exit = Some(match why {
                 Some(words) => format!("QEMU exited unexpectedly ({status}): {words}"),
                 None => format!("QEMU exited unexpectedly ({status}); see the QEMU log in the data dir"),
             });
@@ -270,6 +276,7 @@ impl VmLifecycleManager {
                 hypervisor_failed: false,
                 gpu_driver_updated: false,
                 log_path,
+                oom_kills: None,
             })),
             transition: tokio::sync::Mutex::new(()),
             gpu_floor: RwLock::new(GpuFloor::Unknown),
@@ -456,6 +463,7 @@ impl VmLifecycleManager {
             decision.choice,
         );
 
+        let oom_kills = crate::oom::kills();
         let child = if backend == VmBackendKind::QemuWslKvm {
             // Load the KVM module when WSL's kernel has not (see `LOAD_KVM_SCRIPT`), enable kvm.ignore_msrs=1 (macOS reads MSRs KVM does not emulate) and, only if the
             // default WSL user cannot open /dev/kvm yet, grant it access. The check reads the mode
@@ -594,6 +602,7 @@ impl VmLifecycleManager {
         guard.last_command = Some(spec);
         guard.graphics = Some(decision.choice);
         guard.launches += 1;
+        guard.oom_kills = oom_kills;
         guard.memory_released_at = None;
         guard.disk_full = false;
         guard.hypervisor_failed = false;

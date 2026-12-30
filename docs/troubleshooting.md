@@ -46,7 +46,7 @@ Shows whether the VM is running, paused or stopped, the hypervisor backend in us
 wsm diagnostics
 ```
 
-Writes a report named `Orchard-diagnostics-<timestamp>.txt` to your Desktop (or to the logs folder if there is no Desktop folder) and prints its path. It contains host details (OS, CPUs, memory, hypervisor, `reims-vgpu`, Vulkan, QEMU, display and audio), your `wsm.toml`, the end of the QEMU logs, the text of macOS's last kernel panic if the VM's firmware still has it, the result of a [GPU check](gpu.md#check-that-the-gpu-works-correctly) when macOS runs on `reims-vgpu`, and whether `orchard-agent` answers. Your user name, home folder path, Apple Account (from `wsm.toml` or `WSM_APPLE_ID`), and hardware and IP addresses are replaced before the file is written. The same address gets the same number, such as `<ip 1>`, throughout the report. A public IP address directly after a word such as `version` or `driver` is kept, because it looks the same as a version number. Read it before you share it: `wsm.toml` can contain paths and settings you consider private.
+Writes a report named `Orchard-diagnostics-<timestamp>.txt` to your Desktop (or to the logs folder if there is no Desktop folder) and prints its path. It contains host details (OS, CPUs, memory, hypervisor and, on Linux, KVM's interrupt settings, `reims-vgpu`, Vulkan, QEMU, display and audio), your `wsm.toml`, the end of the QEMU logs, the text of macOS's last kernel panic if the VM's firmware still has it, the result of a [GPU check](gpu.md#check-that-the-gpu-works-correctly) when macOS runs on `reims-vgpu`, and whether `orchard-agent` answers. Your user name, home folder path, Apple Account (from `wsm.toml` or `WSM_APPLE_ID`), and hardware and IP addresses are replaced before the file is written. The same address gets the same number, such as `<ip 1>`, throughout the report. A public IP address directly after a word such as `version` or `driver` is kept, because it looks the same as a version number. Read it before you share it: `wsm.toml` can contain paths and settings you consider private.
 
 ## Where things are
 
@@ -124,6 +124,10 @@ cat /sys/devices/system/clocksource/clocksource0/current_clocksource
 ```
 
 `tsc` is right; `hpet` or `acpi_pm` is not. Update the PC's BIOS/UEFI, and remove `clocksource=` or `tsc=unstable` if you added one to the kernel command line. The developers of `reims-vgpu` found this problem and added a workaround to its macOS drivers on 2026-12-26. Its releases from 2026-12-28 on have it: run `wsm gpu install --download` again if yours is older. Orchard has not been tested on such a PC.
+
+### macOS is suddenly gone on Linux
+
+When your programs need more memory than the PC has, Linux ends one of them, and QEMU is often the largest. macOS then stops as if its power were cut, and what you had not saved in it is lost. `Last exit:` in `wsm status` says `Linux ended QEMU, most likely because this computer ran short of memory`. Close other programs before you start macOS again, or give it less memory with `wsm resources --memory <MiB>`. Orchard cannot tell this case from others when `systemd-oomd` ended QEMU instead of the kernel (`journalctl -u systemd-oomd` shows that), or on Windows with QEMU in WSL 2.
 
 ### The Apple SMC key is missing or wrong
 

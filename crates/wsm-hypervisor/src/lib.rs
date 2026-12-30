@@ -8,6 +8,7 @@
 pub mod keys;
 pub mod lifecycle;
 pub mod memory;
+mod oom;
 pub mod qemu;
 pub mod qcow2;
 pub mod qmp;

@@ -294,6 +294,24 @@ pub fn clock_source() -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Linux: whether KVM may leave the interrupts between virtual CPUs to the CPU itself (AMD's AVIC,
+/// Intel's IPI virtualization), such as `kvm_amd avic=Y`. A VM behaves differently then, and only a
+/// report shows it (after reims-vgpu).
+pub fn kvm_interrupts() -> Option<String> {
+    kvm_interrupts_in(std::path::Path::new("/sys/module"))
+}
+
+fn kvm_interrupts_in(modules: &std::path::Path) -> Option<String> {
+    let found: Vec<String> = [("kvm_amd", "avic"), ("kvm_intel", "enable_ipiv")]
+        .iter()
+        .filter_map(|(module, name)| {
+            let value = std::fs::read_to_string(modules.join(module).join("parameters").join(name)).ok()?;
+            Some(format!("{module} {name}={}", value.trim()))
+        })
+        .collect();
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
 /// Whether Linux keeps time by a slow timer, which it does when it found the CPU's own clock (TSC)
 /// unreliable. KVM then lets the clocks of the virtual CPUs drift apart, and macOS can panic with
 /// "Non-monotonic time" (found by reims-vgpu). `kvm-clock` and Hyper-V's clocks are a VM's own.
@@ -437,6 +455,24 @@ mod tests {
         // An image that already holds 70 GiB needs only 10 more.
         assert_eq!(disk_bytes_needed(80, 70 * GIB), 10 * GIB);
         assert_eq!(disk_bytes_needed(80, 90 * GIB), 0);
+    }
+
+    #[test]
+    fn kvms_interrupt_settings_are_read_where_the_module_is_loaded() {
+        let dir = std::env::temp_dir().join(format!("wsm-kvm-modules-{}", std::process::id()));
+        assert_eq!(kvm_interrupts_in(&dir), None);
+        let set = |module: &str, name: &str, value: &str| {
+            let parameters = dir.join(module).join("parameters");
+            std::fs::create_dir_all(&parameters).unwrap();
+            std::fs::write(parameters.join(name), value).unwrap();
+        };
+        set("kvm_amd", "npt", "Y\n");
+        assert_eq!(kvm_interrupts_in(&dir), None);
+        set("kvm_amd", "avic", "Y\n");
+        assert_eq!(kvm_interrupts_in(&dir).as_deref(), Some("kvm_amd avic=Y"));
+        set("kvm_intel", "enable_ipiv", "N\n");
+        assert_eq!(kvm_interrupts_in(&dir).as_deref(), Some("kvm_amd avic=Y, kvm_intel enable_ipiv=N"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

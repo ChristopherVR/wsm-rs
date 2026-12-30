@@ -3,6 +3,14 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+Neither change was tried with a running macOS.
+
+### Added
+- Linux: when Linux ended QEMU because memory ran short, `Last exit` in `wsm status` and the error of the waiting command say so, and what to do. Before, they showed only `SIGKILL` or unrelated lines of QEMU's log (after reims-vgpu). Tested on Linux with a small program in place of QEMU that really ran out of its memory limit; A kill by systemd-oomd, and QEMU inside WSL on Windows, are not recognized.
+- Linux: `wsm diagnostics` lists whether KVM may leave interrupts to the CPU (AMD's AVIC, Intel's IPI virtualization), as macOS can behave differently then (after reims-vgpu). Tested with made-up settings.
+
 ## [0.1.32] - 2026-12-29
 
 None of these changes was tried with a running macOS. Each is covered by unit tests with made-up values.
