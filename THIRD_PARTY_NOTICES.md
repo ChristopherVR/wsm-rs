@@ -68,7 +68,8 @@ Parts adapted from WSM's Apache-2.0 code (Copyright 2026 mxhm11cr and WSM contri
 modified for Orchard, carry an attribution comment and remain under Apache-2.0 terms:
 
 - `crates/wsm-integration/src/guest_settings.rs`: the scroll-direction step (WSM
-  `wsm-trim.sh`, #173), the screensaver keys (WSM PR #25), the Setup Assistant `DidSee*` key
+  `wsm-trim.sh`, #173), the window behaviour settings (WSM `wsm-trim.sh`; Reduce Transparency at
+  first setup also after `wsm-offline-setup.sh`), the screensaver keys (WSM PR #25), the Setup Assistant `DidSee*` key
   list (WSM `wsm-offline-setup.sh`), and the guest time zone sequence (WSM PR #229,
   `host_timezone.hpp`).
 - `crates/wsm-integration/src/provision/screen.rs`: recognising Recovery's main window, and with
@@ -77,6 +78,14 @@ modified for Orchard, carry an attribution comment and remain under Apache-2.0 t
   `scripts/macos27/orchard27-build.sh`: keeping the login window's preferences readable (WSM PR
   #344).
 - `scripts/orchard-agent.swift`: the iOS Simulator tuning steps (WSM `wsm-sim-tune.sh`).
+- `crates/wsm-cli/src/corners.rs`: the continuous corner curve and the macOS 26 corner radii
+  (WSM `window_pixels.hpp` and `window_streamer.cpp`, #288, rewritten in Rust).
+- `crates/wsm-daemon/src/session_end.rs`: shutting macOS down when Windows ends the session (WSM
+  `wsmd.cpp`, rewritten in Rust).
+- `crates/wsm-cli/src/app_check.sh`: finding out why an app opened no window (WSM
+  `wsm-app-check.sh`, #155).
+- `crates/wsm-cli/src/viewer.rs` and `scripts/orchard-agent.swift`: telling a toolbar list from
+  a window of its own (WSM `window_streamer.cpp`, #162).
 
 `crates/wsm-hypervisor/src/usb.rs` adapts the iPhone / iPad auto-attach behavior of WSM's
 `src/wsm-runtime/include/wsm/usb_bridge.hpp` (Apache-2.0): the iOS product ID range, attaching
@@ -96,6 +105,9 @@ Apache License 2.0 and modified for Orchard (each file carries a header saying s
   `src/wsm-runtime/include/wsm/graphics_fallback.hpp`.
 - `crates/wsm-integration/src/win_shell.rs`: the order of the taskbar relaunch properties,
   from `src/wsm-compositor/src/compositor.cpp`.
+- `crates/wsm-integration/src/guest_settings.rs`: links in the macOS home folder to the host's
+  Desktop, Documents and Downloads (`window_streamer.cpp`), and turning on automatic macOS
+  update installation (`wsm-trim.sh`).
 
 Reimplemented from WSM's documented behavior without copying code: the port move in steps
 of 100 (`crates/wsm-core/src/ports.rs`, after WSM PR #118) and the setup preflight checks

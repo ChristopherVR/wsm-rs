@@ -232,12 +232,6 @@ fn low_latency_with(gpu_vendor: Option<u32>, has_encoder: bool) -> (bool, &'stat
     }
 }
 
-/// reims-vgpu's QEMU refuses Linux before 7.2, where huge guest pages reach the GPU malformed.
-fn kernel_too_old(release: &str) -> bool {
-    let mut v = release.trim().split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().ok());
-    matches!((v.next().flatten(), v.next().flatten()), (Some(major), Some(minor)) if (major, minor) < (7, 2))
-}
-
 fn is_wsl_path(p: &Path) -> bool {
     let s = p.to_string_lossy().to_ascii_lowercase();
     s.starts_with(r"\\wsl.localhost\") || s.starts_with(r"\\wsl$\")
@@ -309,10 +303,11 @@ pub async fn install(
         let _ = std::fs::remove_dir_all(&downloads);
     }
 
-    if let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        && kernel_too_old(&release)
-    {
-        println!("{}", tr!("Warning: reims-vgpu needs Linux 7.2 or newer, and this PC runs {}. macOS may not start with the GPU until you update the kernel.", release.trim()));
+    if let Some(release) = wsm_core::gpu_fallback::refused_kernel() {
+        println!("{}", tr!("Warning: reims-vgpu needs Linux 7.2 or newer, and this PC runs {}. macOS starts with basic graphics until you update the kernel, unless `[gpu] backend = \"reims\"` forces it.", release));
+    }
+    if let Some(problem) = wsm_gpu::vulkan_probe::udmabuf_problem_with(crate::i18n::format_message) {
+        println!("{}", tr!("warning: {}", problem));
     }
     println!("{}", tr!("reims-vgpu is installed. macOS starts with a Metal GPU on the host's graphics card."));
     if cfg!(windows) && !wsm_core::capabilities::whpx_usable() {
@@ -367,15 +362,6 @@ mod tests {
         assert!(is_wsl_path(Path::new(r"\\wsl.localhost\Orchard\var\lib\orchard\macos.qcow2")));
         assert!(is_wsl_path(Path::new(r"\\WSL$\Orchard\x.qcow2")));
         assert!(!is_wsl_path(Path::new(r"C:\Users\me\macos.qcow2")));
-    }
-
-    #[test]
-    fn knows_kernels_reims_vgpu_refuses() {
-        assert!(kernel_too_old("6.6.87.2-microsoft-standard-WSL2"));
-        assert!(kernel_too_old("7.1.9-arch1-1\n"));
-        assert!(!kernel_too_old("7.2.0"));
-        assert!(!kernel_too_old("8.0-rc1"));
-        assert!(!kernel_too_old("unknown"));
     }
 
     #[test]

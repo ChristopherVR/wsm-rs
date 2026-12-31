@@ -10,6 +10,7 @@ use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use wsm_core::gpu_fallback::refused_kernel;
 use wsm_core::locale::{FormatMessage, render};
 
 /// reims-vgpu needs Vulkan 1.3 on the physical device.
@@ -242,6 +243,58 @@ fn with_closed_node(
     format!("{problem}; {closed}")
 }
 
+/// A kernel reims-vgpu refuses puts the host below its floor, whatever the GPU.
+fn with_kernel(problem: Option<String>, refused: Option<String>, msg: FormatMessage) -> Option<String> {
+    let Some(release) = refused else { return problem };
+    let kernel = msg("reims-vgpu needs Linux 7.2 or newer, and this PC runs {}", &[&release]);
+    Some(match problem {
+        Some(problem) => format!("{problem}; {kernel}"),
+        None => kernel,
+    })
+}
+
+/// Why `/dev/udmabuf` does not open for this user, and what helps. reims-vgpu reads the guest's
+/// memory through it on every GPU. `None` where it opens, and on other hosts than Linux.
+pub fn udmabuf_problem_with(msg: FormatMessage) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let path = "/dev/udmabuf";
+        let error = std::fs::OpenOptions::new().read(true).write(true).open(path).err()?;
+        let group = std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.mode() & 0o060 == 0o060)
+            .and_then(|m| group_name(&std::fs::read_to_string("/etc/group").ok()?, m.gid()));
+        Some(udmabuf_text(error.kind(), group, msg))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = msg;
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn udmabuf_text(error: std::io::ErrorKind, group: Option<String>, msg: FormatMessage) -> String {
+    let path = "/dev/udmabuf";
+    let why = match (error, group) {
+        (std::io::ErrorKind::PermissionDenied, Some(group)) => msg(
+            "this user cannot open {}. Add yourself to the {} group (`sudo usermod -aG {} $USER`), then sign out and in again",
+            &[&path, &group, &group],
+        ),
+        (std::io::ErrorKind::PermissionDenied, None) => msg(
+            "only root may open {}. Let the kvm group open it with a udev rule ({}), then run {}",
+            &[
+                &path,
+                &"`KERNEL==\"udmabuf\", GROUP=\"kvm\", MODE=\"0660\"` > /etc/udev/rules.d/99-udmabuf.rules",
+                &"`sudo udevadm control --reload && sudo udevadm trigger`",
+            ],
+        ),
+        _ => msg("{} cannot be opened. Load its module with `sudo modprobe udmabuf`", &[&path]),
+    };
+    msg("reims-vgpu needs /dev/udmabuf: {}", &[&why])
+}
+
 // --- Minimal Vulkan FFI (only what the probe needs) ---
 
 type VkInstance = *mut c_void;
@@ -464,6 +517,7 @@ pub fn probe_vulkan_with(msg: FormatMessage) -> VulkanProbeInfo {
         Err(e) => (Vec::new(), Some(e)),
     };
     let problem = problem.map(|p| with_closed_node(&devices, p, closed_render_node, msg));
+    let problem = with_kernel(problem, refused_kernel(), msg);
     let selected_device = select_device(&devices);
 
     VulkanProbeInfo {
@@ -573,6 +627,29 @@ mod tests {
         }
         assert_eq!(told(&[dev("Radeon 780M", "integrated", "1.3.270", true)], Some("render")), None);
         assert_eq!(with_closed_node(&[], "x".into(), || None, render), "x");
+    }
+
+    #[test]
+    fn an_old_kernel_is_below_the_floor() {
+        let old = || Some("6.18.1".to_string());
+        assert_eq!(with_kernel(None, None, render), None);
+        assert_eq!(
+            with_kernel(None, old(), render).unwrap(),
+            "reims-vgpu needs Linux 7.2 or newer, and this PC runs 6.18.1"
+        );
+        let both = with_kernel(Some("no shaderInt64".into()), old(), render).unwrap();
+        assert!(both.starts_with("no shaderInt64; ") && both.ends_with("6.18.1"), "{both}");
+    }
+
+    #[test]
+    fn says_what_opens_udmabuf() {
+        use std::io::ErrorKind;
+        let group = udmabuf_text(ErrorKind::PermissionDenied, Some("kvm".into()), render);
+        assert!(group.contains("`sudo usermod -aG kvm $USER`"), "{group}");
+        let root = udmabuf_text(ErrorKind::PermissionDenied, None, render);
+        assert!(root.contains("udev") && !root.contains("usermod"), "{root}");
+        let missing = udmabuf_text(ErrorKind::NotFound, None, render);
+        assert!(missing.contains("`sudo modprobe udmabuf`"), "{missing}");
     }
 
     #[test]

@@ -35,7 +35,7 @@ const COMPANION_FILES: &[&str] = &[
     "THIRD_PARTY_NOTICES.md",
 ];
 
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -106,13 +106,42 @@ fn copy_replacing(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `wsm self uninstall`: removes the installed binaries and the PATH entry. macOS disks,
-/// settings and the Apple SMC key are kept (delete them with `wsm --unregister`).
+/// Remove the launchers (and on Windows the file associations) Orchard made for the install in
+/// `dir`. Those of another copy of `wsm` stay.
+#[cfg(windows)]
+fn remove_launchers(dir: &Path) {
+    use wsm_integration::win_shell::{LauncherDirs, remove_file_associations, remove_windows_launchers};
+    if let Some(dirs) = LauncherDirs::current() {
+        for path in remove_windows_launchers(&dirs, dir) {
+            println!("{}", tr!("  removed {}", path.display()));
+        }
+    }
+    for ext in remove_file_associations(r"Software\Classes", dir) {
+        println!("{}", tr!("  removed {}", ext));
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_launchers(dir: &Path) {
+    use wsm_integration::linux_launchers::{
+        default_xdg_dirs, desktop_folder, refresh_desktop_caches, remove_linux_launchers,
+    };
+    let (apps_dir, icons_root) = default_xdg_dirs();
+    for path in remove_linux_launchers(dir, &apps_dir, &icons_root, desktop_folder().as_deref()) {
+        println!("{}", tr!("  removed {}", path.display()));
+    }
+    refresh_desktop_caches(&apps_dir, &icons_root);
+}
+
+/// `wsm self uninstall`: removes the installed binaries, Orchard's launchers and file
+/// associations, and the PATH entry. macOS disks, settings and the Apple SMC key are kept
+/// (delete them with `wsm --unregister`).
 pub fn uninstall(dir: Option<PathBuf>) -> Result<()> {
     let dir = match dir {
         Some(d) => d,
         None => default_install_dir()?,
     };
+    remove_launchers(&dir);
     let mut names = vec![exe_name("wsm"), exe_name("wsmd")];
     names.extend(COMPANION_FILES.iter().map(|s| s.to_string()));
     for name in names {

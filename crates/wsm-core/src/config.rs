@@ -35,6 +35,24 @@ pub struct WsmConfig {
     /// The Apple Account `wsm apple-id` signs macOS in with (`[apple_id]`).
     #[serde(default)]
     pub apple_id: AppleIdConfig,
+    /// Looking for newer Orchard releases (`[updates]`).
+    #[serde(default)]
+    pub updates: UpdatesConfig,
+}
+
+/// `[updates]` in wsm.toml.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdatesConfig {
+    /// Let `wsm status` ask GitHub, at most once a day, for the latest Orchard release, and say
+    /// when it is newer (on by default). `WSM_NO_UPDATE_CHECK=1` turns it off for every instance.
+    #[serde(default = "default_true")]
+    pub check: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { check: true }
+    }
 }
 
 /// AirDrop settings (`[airdrop]` in wsm.toml).
@@ -222,6 +240,11 @@ pub struct VmConfig {
     /// Optional `ReimsGraphics.rom` path for hardware Metal2Vulkan `reims-graphics-pci` vGPU.
     #[serde(default)]
     pub reims_rom: Option<PathBuf>,
+    /// The network card's address, the same as the Mac's SMBIOS ROM. Setup records it for a new
+    /// Mac only: macOS takes a card with another address for another card. Unset leaves QEMU's
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
     /// Guest virtual display resolution (e.g., `"1920x1080"` or `"2560x1440"`).
     #[serde(default = "default_display_resolution")]
     pub display_resolution: String,
@@ -821,6 +844,7 @@ impl Default for WsmConfig {
                 disk_image: base_dir.join("images").join("macos.qcow2"),
                 install_media: None,
                 work_disk: None,
+                mac_address: None,
                 data_dir: None,
                 opencore_image: reims_oc.unwrap_or_else(|| fw_dir.join("OpenCore.qcow2")),
                 ovmf_code: reims_ovmf_code.unwrap_or_else(|| {
@@ -886,6 +910,7 @@ impl Default for WsmConfig {
             guest: GuestConfig::default(),
             airdrop: AirDropConfig::default(),
             apple_id: AppleIdConfig::default(),
+            updates: UpdatesConfig::default(),
         }
     }
 }
@@ -1225,6 +1250,14 @@ mod interop_default_tests {
         assert!(!off.enabled);
         let empty: InteropConfig = toml::from_str("").unwrap();
         assert!(empty.enabled);
+    }
+
+    #[test]
+    fn update_check_is_on_by_default_and_can_be_turned_off() {
+        assert!(toml::from_str::<WsmConfig>("").unwrap().updates.check);
+        assert!(toml::from_str::<WsmConfig>("[updates]").unwrap().updates.check);
+        let off: WsmConfig = toml::from_str("[updates]\ncheck = false").unwrap();
+        assert!(!off.updates.check);
     }
 
     #[test]

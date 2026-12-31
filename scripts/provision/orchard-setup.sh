@@ -287,6 +287,8 @@ orchard_offline_setup() {
         orchard_dw "$H/Library/Preferences/com.apple.loginwindow" lastUpdatedSystemVersion -string "$VER"
     fi
     orchard_dw "$H/Library/Preferences/com.apple.screensaver" idleTime -int 0
+    # macOS protects this one from the running system (the guest profile can only try).
+    orchard_dw "$H/Library/Preferences/com.apple.universalaccess" reduceTransparency -bool true
     orchard_log "setup assistant skipped${VER:+ (macOS $VER $BLD)}"
 
     # 3. Automatic login.

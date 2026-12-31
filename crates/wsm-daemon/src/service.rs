@@ -30,6 +30,23 @@ mod usb;
 
 pub use airdrop::airdrop_inbox;
 
+/// Why macOS stands still although it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandsStill {
+    /// The drive its disk image is on has no space.
+    DiskFull,
+    /// The hypervisor could not go on with it.
+    HypervisorFailed,
+}
+
+/// What the program that runs a [`WsmDaemon`] tells the user of this PC.
+pub struct UserNotices {
+    /// Windows shows this at sign-out and shutdown while macOS shuts down.
+    pub ending: String,
+    /// Called once each time macOS comes to stand still. Its windows do not say so.
+    pub stands_still: Box<dyn Fn(StandsStill) + Send + Sync>,
+}
+
 /// The answer to a stop: `done` when nothing was lost, and why macOS was cut off otherwise. An older
 /// `wsm`, which does not read [`DaemonResponse::CutOff`], gets that as an `Ok`.
 fn stop_response(outcome: StopOutcome, done: &str, reads_cut_off: bool) -> DaemonResponse {
@@ -80,6 +97,8 @@ pub struct WsmDaemon {
     host_mounted: std::sync::atomic::AtomicBool,
     /// Consecutive automount checks the agent did not answer.
     automount_misses: AtomicU64,
+    /// Attempts left to link the host's Desktop, Documents and Downloads into macOS.
+    link_tries: AtomicU64,
     /// What the guest-settings task last applied in macOS.
     guest_settings: parking_lot::Mutex<GuestSettingsState>,
     /// USB passthrough: iPhone / iPad auto-attach, live attach and detach, usbipd-win.
@@ -89,6 +108,8 @@ pub struct WsmDaemon {
     /// Orchard Audio: host microphone and speakers for macOS (set once the bridge starts).
     host_audio: std::sync::OnceLock<Arc<crate::audio_bridge::AudioShared>>,
     /// The host-desktop server while `wsm host-desktop` has it on.
+    /// How the program around this daemon tells the user something.
+    notices: std::sync::OnceLock<UserNotices>,
     host_desktop: parking_lot::Mutex<Option<crate::host_desktop::HostDesktop>>,
 }
 
@@ -235,12 +256,42 @@ impl WsmDaemon {
             sign_in_bridge: AtomicBool::new(false),
             host_mounted: std::sync::atomic::AtomicBool::new(false),
             automount_misses: AtomicU64::new(0),
+            link_tries: AtomicU64::new(0),
             guest_settings: parking_lot::Mutex::new(GuestSettingsState::default()),
             usb: usb::UsbState::default(),
             airdrop_status: parking_lot::Mutex::new("starting".into()),
             host_audio: std::sync::OnceLock::new(),
             host_desktop: parking_lot::Mutex::new(None),
+            notices: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Say things to the user through `notices` (`wsm` has them in the user's language).
+    pub fn set_notices(&self, notices: UserNotices) {
+        let _ = self.notices.set(notices);
+    }
+
+    /// Shut macOS down, as the session or this daemon ends. QEMU never outlives this unless macOS
+    /// is shutting down: nothing would manage it.
+    async fn end_session(&self, at_once: bool) {
+        let state = self.vm.status().state;
+        if self.simulator_mode || !matches!(state, VmState::Starting | VmState::Running | VmState::Paused | VmState::Stopping) {
+            return;
+        }
+        info!("the session ends; shutting macOS down first");
+        // An orchard-agent that hangs must not use up the time; the power button is next.
+        let limit = std::time::Duration::from_secs(if at_once { 3 } else { 5 });
+        let asked = tokio::time::timeout(limit, self.ask_guest_to_shut_down()).await.unwrap_or(false);
+        if at_once && !asked {
+            warn!("no time to shut macOS down; closing QEMU");
+            self.vm.cut_power_within(std::time::Duration::from_millis(1500)).await;
+            return;
+        }
+        // With `at_once`, Windows ends wsmd during this. macOS goes on, and QEMU exits with it.
+        match self.vm.stop_for_session_end(asked).await {
+            Ok(outcome) => info!(?outcome, "macOS is down"),
+            Err(e) => warn!("macOS could not be shut down: {e:#}"),
+        }
     }
 
     /// Stop the VM. A plain stop first asks macOS to shut itself down through orchard-agent:
@@ -250,19 +301,19 @@ impl WsmDaemon {
     /// it the power button is all that is left. A paused macOS is woken first, because it
     /// cannot react to either.
     async fn stop_vm(&self, force: bool) -> Result<StopOutcome> {
-        let mut asked = false;
-        if !force && !self.simulator_mode {
-            if self.vm.status().state == VmState::Paused
-                && let Err(e) = self.vm.resume().await
-            {
-                warn!("could not wake macOS to shut it down: {e:#}");
-            }
-            let st = self.vm.status();
-            if st.state == VmState::Running && !st.hypervisor_failed {
-                asked = self.request_guest_shutdown().await;
-            }
-        }
+        let asked = !force && !self.simulator_mode && self.ask_guest_to_shut_down().await;
         self.vm.stop_asked(force, asked).await
+    }
+
+    /// Wake macOS if it is paused, and ask it to shut down through orchard-agent. Whether it was asked.
+    async fn ask_guest_to_shut_down(&self) -> bool {
+        if self.vm.status().state == VmState::Paused
+            && let Err(e) = self.vm.resume().await
+        {
+            warn!("could not wake macOS to shut it down: {e:#}");
+        }
+        let st = self.vm.status();
+        st.state == VmState::Running && !st.hypervisor_failed && self.request_guest_shutdown().await
     }
 
     async fn request_guest_shutdown(&self) -> bool {
@@ -837,6 +888,7 @@ impl WsmDaemon {
         if self.host_mounted.load(Ordering::Relaxed) {
             if self.agent_call(|a| Ok(a.ping())).await.unwrap_or(false) {
                 self.automount_misses.store(0, Ordering::Relaxed);
+                self.link_host_folders().await;
                 return;
             }
             // macOS can be too busy to answer for a while (right after boot); only treat the
@@ -851,9 +903,35 @@ impl WsmDaemon {
             Ok(v) if v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) => {
                 self.host_mounted.store(true, Ordering::Relaxed);
                 info!("host drives mounted in macOS at /Volumes/Host");
+                // macOS may still be asking for access to network volumes: try for 5 minutes.
+                self.link_tries.store(30, Ordering::Relaxed);
+                self.link_host_folders().await;
             }
             Ok(v) => debug!(reply = %v, "automount not done yet"),
             Err(e) => debug!(error = %e, "automount: agent not reachable yet"),
+        }
+    }
+
+    /// Put links to the host's Desktop, Documents and Downloads in the macOS home folder,
+    /// while attempts are left.
+    async fn link_host_folders(&self) {
+        let tries = self.link_tries.load(Ordering::Relaxed);
+        if tries == 0 {
+            return;
+        }
+        self.link_tries.store(tries - 1, Ordering::Relaxed);
+        let shares = self.config.shared_folders.clone();
+        let drives = self.config.automount.drives;
+        let done = self
+            .agent_call(move |a| {
+                use wsm_integration::guest_settings::{host_folder_links, link_host_folders};
+                link_host_folders(a, &host_folder_links(&shares, drives))
+            })
+            .await;
+        match done {
+            Ok(0) => self.link_tries.store(0, Ordering::Relaxed),
+            Ok(waiting) => debug!(waiting, "host folders not visible in macOS yet"),
+            Err(e) => debug!(error = %e, "could not link the host folders yet"),
         }
     }
 
@@ -1085,6 +1163,22 @@ impl WsmDaemon {
                 }
             });
         }
+
+        let ending = Arc::clone(&self);
+        tokio::spawn(async move {
+            let vm = Arc::clone(&ending.vm);
+            let busy = move || matches!(vm.status().state, VmState::Starting | VmState::Running | VmState::Paused | VmState::Stopping);
+            let why = ending.notices.get().map_or("Shutting macOS down safely", |n| &n.ending).to_string();
+            match crate::session_end::wait(why, busy).await {
+                Ok(session) => {
+                    ending.end_session(session.at_once).await;
+                    drop(session);
+                    info!("wsmd ends with the session");
+                    std::process::exit(0);
+                }
+                Err(e) => warn!("macOS will not be shut down when this PC shuts down: {e:#}"),
+            }
+        });
 
         if !self.simulator_mode {
             tokio::spawn(Arc::clone(&self).watch_health());

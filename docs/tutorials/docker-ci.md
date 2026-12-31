@@ -67,7 +67,9 @@ To boot real macOS you need, on a Linux host:
      - /dev/dri:/dev/dri   # GPU passthrough for Vulkan
    ```
 
-2. **Remove `--simulator`** from `command`, leaving `["--headless"]`.
+   If you install `reims-vgpu` in the container, also pass `/dev/udmabuf` (the third, commented line of that block). Run `sudo modprobe udmabuf` on the host first: `docker compose up` fails when a listed device does not exist, which is why the line is optional.
+
+2. **Remove `--simulator`** from `command`, leaving `["--headless"]`. `docker compose stop` then gives macOS up to 60 seconds to shut down (`stop_grace_period`). Without the compose file, use `docker stop -t 60`.
 3. **The Apple SMC key**: the compose file passes `WSM_APPLE_SMC_KEY` from your shell environment into the container. Set it in your shell or in an `.env` file next to the compose file that you never commit. See [The Apple SMC key](../apple-smc-key.md).
 4. **A provisioned macOS disk**: bring a disk image with macOS already installed, for example one you installed on a desktop with `wsm install-os`. The macOS installer is interactive, so installing from scratch inside a headless container is not practical.
 

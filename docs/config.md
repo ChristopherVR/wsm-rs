@@ -134,6 +134,7 @@ Every key the current code defines. "Required" keys must be present in the file;
 | `qemu_binary` | path | none (Orchard finds QEMU itself; see `wsm doctor`) | QEMU executable to use. Optional. |
 | `reims_rom` | path | `ReimsGraphics.rom` if the `reims-vgpu` runtime is installed | Enables the third-party `reims-vgpu` Metal device. See [GPU acceleration](gpu.md). Optional. |
 | `display_resolution` | string | `"1920x1080"` | Virtual display size, `WxH`, or `native`: the size of the PC's main screen, read each time macOS starts (1920x1080 if it cannot be read or is outside 1024x720 to 7680x4320). Applied only with `reims-vgpu`. With basic graphics macOS keeps the size the firmware sets at boot and offers no other. Optional. |
+| `mac_address` | string | unset | The network card's address. Setup records one, equal to the Mac's ROM, only for a new Mac (no boot image and no installed disk yet). Unset keeps QEMU's `52:54:00:12:34:56`. Changing it makes macOS see another network card. Optional. |
 | `network_mode` | string | `"user-slirp"` | `user-slirp`, `bridged` or `virtio-vhost`. Only `user-slirp` works with Orchard's integration. See [Networking](networking.md#other-network-modes). Required. |
 | `idle_pause_secs` | integer | `300` | Pause the idle VM after this many seconds. `0` disables auto-pause. Required. |
 | `idle_shutdown_secs` | integer | `0` | Shut down a VM that has been auto-paused this many seconds. `0` disables. Optional. |
@@ -247,7 +248,7 @@ Optional section.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `enabled` | boolean | `true` | Mount the host drives at `/Volumes/Host` whenever macOS starts. With `false`, mount on demand with `wsm mount-host`. |
+| `enabled` | boolean | `true` | Mount the host drives at `/Volumes/Host` whenever macOS starts, and [link your Desktop, Documents and Downloads](filesystems.md#desktop-documents-and-downloads) into the macOS home folder. With `false`, mount on demand with `wsm mount-host`. |
 | `drives` | boolean | `true` | Give macOS every host drive (`/` on Linux). With `false`, `/Volumes/Host` holds only your `[[shared_folders]]`. See [Share only some folders](filesystems.md#share-only-some-folders). |
 
 ### `[input]`
@@ -288,6 +289,14 @@ Optional section.
 |---|---|---|---|
 | `account` | string | none | The Apple Account `wsm apple-id sign-in` types (`WSM_APPLE_ID` and `--account` win over it). The password is never read from `wsm.toml`. |
 
+### `[updates]`
+
+Optional section.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `check` | boolean | `true` | Let `wsm status` say when a newer Orchard release exists, and how to update. At most once a day it sends a plain `GET` to `https://api.github.com/repos/ChristopherVR/wsm-rs/releases/latest` with the `User-Agent` `orchard-wsm/<version>`, and gives up after 2 seconds. The answer, or the failure, is kept in `cache/latest-release.json` in the data folder, shared by all instances. Orchard does not update itself. There is no request or notice with `--json`, when the output is not a terminal, or when the `CI` environment variable is set. `false` turns it off for this instance; `WSM_NO_UPDATE_CHECK=1` turns it off for all. |
+
 ### macOS settings Orchard applies
 
 Besides `[input]` and `[guest]`, `wsmd` applies these in macOS once per macOS session (and `wsm agent install` and `wsm trim` apply them right away), so seamless windows never go black or locked after a while:
@@ -295,6 +304,9 @@ Besides `[input]` and `[guest]`, `wsmd` applies these in macOS once per macOS se
 - The screensaver is off (`com.apple.screensaver idleTime 0`) and asks for no password.
 - `orchard-agent` holds a "prevent display sleep" power assertion while it runs, which needs no administrator rights. With administrator rights Orchard also sets `pmset displaysleep 0` and turns off the screen lock (`DisableScreenLock`).
 - Setup Assistant's screens are marked as seen (the `DidSee*` keys for macOS 14 to 26, and the version keys), once per macOS build, so the screens it shows after a macOS update do not appear over your apps.
+- The Dock stays hidden and the desktop icons off, except while `wsm view --desktop` shows them.
+- Once, so that a change you make later in macOS stays: no desktop widgets, click-to-reveal-desktop, Stage Manager, edge tiling, hot corners or window animations; Control+Command+F for every app's Enter and Exit Full Screen menu item; Reduce Transparency (macOS may refuse this one outside a new install); and, with administrator rights, no automatic App Store app updates.
+- Once, with administrator rights, on macOS 26 and earlier: **Install macOS updates** is turned on, also if it was off before, so that macOS does not keep asking to **Update Mac Automatically**, and automatic downloads are turned off, so that macOS does not update and restart by itself; see [macOS updates](install/macos-versions.md#automatic-macos-updates). Update checks and security data updates are not changed.
 
 ## Example
 
@@ -338,6 +350,7 @@ sync_time_zone = true
 | Variable | Effect |
 |---|---|
 | `WSM_RUNTIME_DIR` | Look for firmware in `$WSM_RUNTIME_DIR/firmware` first. |
+| `WSM_NO_UPDATE_CHECK` | Set to any value, such as `1`, to stop `wsm status` looking for newer Orchard releases. See [`[updates]`](#updates). |
 | `WSM_APPLE_SMC_KEY` | The Apple SMC key, instead of `apple-smc-key.txt`. See [Apple SMC key](apple-smc-key.md). |
 | `WSM_APPLE_ID` | The Apple Account for `wsm apple-id sign-in`. |
 | `WSM_APPLE_ID_PASSWORD` | The Apple Account password for `wsm apple-id sign-in` to type. Read from the environment only, never stored. |

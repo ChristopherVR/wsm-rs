@@ -4295,6 +4295,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "notify",
  "parking_lot",
  "percent-encoding",
@@ -4357,6 +4358,7 @@ name = "wsm-hypervisor"
 version = "0.1.33"
 dependencies = [
  "anyhow",
+ "libc",
  "parking_lot",
  "serde",
  "serde_json",

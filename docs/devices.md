@@ -13,7 +13,7 @@ nav_order: 18
 
 - `wsm devices enable` and `disable` edit `wsm.toml` (the `[devices]` and `[audio]` sections). They take effect after `wsm --shutdown`, which stops the VM and `wsmd`; the next command starts both with the new settings. `wsm devices` prints this reminder. See [Applying changes](config.md#applying-changes).
 - `wsm devices attach` and `detach` also change the running VM right away (hot-plug over QEMU's control socket, QMP). When macOS is not running they only save the setting, and QEMU gets the device at the next start.
-- USB devices are given to QEMU as `usb-host` devices on the VM's xHCI controller (8 USB 2 and 8 USB 3 ports), matched by vendor and product ID. Each has a stable QEMU device id (`usb-05ac-12a8`), so it can be removed again while macOS runs.
+- USB devices are given to QEMU as `usb-host` devices on the VM's xHCI controller (7 USB 2 and 7 USB 3 ports), matched by vendor and product ID. Each has a stable QEMU device id (`usb-05ac-12a8`), so it can be removed again while macOS runs.
 - iPhones and iPads are attached automatically while macOS runs; see [iPhone and iPad](#iphone-and-ipad).
 - Each command works on the default instance, or on another with `-d <name>` / `--instance <name>`.
 
@@ -63,6 +63,8 @@ Both are on by default. What QEMU gets:
 
 `enable mic` turns on `[audio] enable_microphone` and `[devices] audio_input`. `disable audio` turns off audio output only; the audio device is removed entirely when both output and input are off, or when `[audio] enabled = false`.
 
+**USB audio interfaces and headsets on Windows:** do not pass them through to macOS, as their sound may break up or stop. reims-vgpu traced one cause to QEMU for Windows picking up finished audio transfers as rarely as once a second ([commit 5a2f959d](https://github.com/steelbrain/reims-vgpu/commit/5a2f959dedf7550b2ccef72606c08e77bd1db9f6)). From the source, upstream QEMU has the same timing, and reims-vgpu's release `2026-12-28.5b25cbd` predates the fix. Neither project has confirmed the fix with a real device, and Orchard has not tested one. Instead, leave the device on Windows (`wsm devices detach <ID>` if you attached it), choose it as Windows' default sound output or input, and use macOS's virtual sound device.
+
 ## Bluetooth and webcam
 
 Pass the USB ID of the adapter or camera from `wsm devices list`:
@@ -109,8 +111,21 @@ For Xcode (run on device, "Devices and Simulators"), Finder sync and backups, Or
 
 ### Prerequisites on Windows (QEMU for Windows: WHPX or `reims-vgpu`)
 
-1. **UsbDk.** QEMU for Windows opens USB devices through the [UsbDk](https://github.com/daynix/UsbDk/releases) driver. Install the x64 MSI and reboot. `wsm doctor` reports whether it is installed. Orchard does not install it for you (it is a kernel filter driver).
+1. **UsbDk.** Read [Before you install UsbDk](#before-you-install-usbdk) first. QEMU for Windows opens USB devices through the [UsbDk](https://github.com/daynix/UsbDk/releases) driver. Install the x64 MSI and reboot. `wsm doctor` reports whether it is installed. Orchard does not install it for you (it is a kernel filter driver).
 2. **Let go of the phone on Windows.** Close Apple Devices, iTunes, 3uTools and similar apps. If QEMU still cannot take the phone, Windows' Apple Mobile Device Service may hold it: stop it in an administrator terminal with `sc stop "Apple Mobile Device Service"` (start it again when you want the phone back on Windows). `wsm doctor` says when the service runs.
+
+#### Before you install UsbDk
+
+UsbDk sits in Windows' USB driver stack, so a fault in it can stop Windows from starting or leave it without a working keyboard and mouse. Users have reported this with version 1.0.22, the latest release:
+
+- Windows 11 24H2 no longer booted, and USB stayed dead after the driver was removed by hand; a restore point fixed it ([UsbDk #134](https://github.com/daynix/UsbDk/issues/134)).
+- `DRIVER_POWER_STATE_FAILURE` crashes at startup and restart, and a very slow PC, on Windows 10 22H2 ([UsbDk #129](https://github.com/daynix/UsbDk/issues/129)).
+
+Before you install it:
+
+- Create a restore point, and make a recovery drive.
+- Know how to remove it: uninstall it in **Settings > Apps > Installed apps** and reboot. If Windows does not start normally, users in those reports removed it from Safe Mode or recovery, for example with `UsbDkController.exe -u`, which did not finish cleanly for everyone. Do not only delete or disable the driver: users report that this can leave all USB devices dead.
+- A UsbDk maintainer suggested [1.00.21](https://github.com/daynix/UsbDk/releases/tag/v1.00-21) for the power state crash, which they traced to a change in 1.0.22. It is not a confirmed fix for the boot failure.
 
 ### Prerequisites on Windows (WSL2 backend)
 

@@ -44,12 +44,16 @@ wsm-hypervisor.workspace = true
 wsm-integration.workspace = true
 wsm-proto.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 cpal = "0.16"
 windows = { workspace = true, features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
+    "Win32_System_Shutdown",
 ] }
 
 [dev-dependencies]

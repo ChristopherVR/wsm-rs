@@ -41,10 +41,24 @@ macOS in the VM has no Wi-Fi radio, so it cannot do AirDrop by itself. Orchard d
 ### What you need
 
 - **A Wi-Fi card Owly supports.** Owly needs a card that can capture and send raw Wi-Fi frames; see [its hardware list](https://github.com/t4t5/owly#supported-hardware). Built-in Qualcomm WCN6855 and WCN7850 (FastConnect 7800) cards do not work yet ([owly#40](https://github.com/t4t5/owly/issues/40), [owly#45](https://github.com/t4t5/owly/issues/45)). A USB adapter, such as one with a MediaTek MT7612U or Realtek RTL8812BU chip, works as a second card next to your normal Wi-Fi.
-- **Linux hosts:** install Owly as its [README](https://github.com/t4t5/owly#install) describes.
-- **Windows hosts:** Owly runs inside WSL2. Install it in your WSL distribution, install [usbipd-win](https://github.com/dorssel/usbipd-win), and share the USB Wi-Fi adapter once from an administrator terminal (`usbipd bind --busid <BUSID>`; `usbipd list` shows the bus ID). The WSL kernel must have a driver for the adapter; Microsoft's kernel ships only a few Wi-Fi drivers, so you may need to build the module for it. The PC's own Wi-Fi card cannot be used, because Windows keeps it.
+- **An Owly built from source, at commit `b611c3024` or newer.** Orchard reads Owly's `--json` output, which no release up to v0.5.0 has ([owly#189](https://github.com/t4t5/owly/issues/189)), so do not install the `.deb`, `.rpm` or AUR 0.5.0 packages. An older Owly fails with "this Owly is too old". See [Build Owly](#build-owly).
+- **Windows hosts:** Owly runs inside WSL2. Build and install it in your WSL distribution, install [usbipd-win](https://github.com/dorssel/usbipd-win), and share the USB Wi-Fi adapter once from an administrator terminal (`usbipd bind --busid <BUSID>`; `usbipd list` shows the bus ID). The WSL kernel must have a driver for the adapter; Microsoft's kernel ships only a few Wi-Fi drivers, so you may need to build the module for it. The PC's own Wi-Fi card cannot be used, because Windows keeps it.
 - **On the iPhone or iPad:** set AirDrop to **Everyone for 10 minutes**. Owly cannot hold the Apple-issued identity that **Contacts Only** needs.
 - Sending to a sleeping iPhone needs the host's Bluetooth to wake it. Without Bluetooth in WSL, open the iPhone's AirDrop sheet first so it is listening.
+
+### Build Owly
+
+With Rust 1.88 or newer, on the Linux host or inside the WSL distribution, these are the steps from Owly's [README](https://github.com/t4t5/owly#install):
+
+```sh
+git clone https://github.com/t4t5/owly
+cd owly
+cargo build --release --locked -p owlyd -p owly-cli
+sudo packaging/install.sh owly
+sudo systemctl daemon-reload && sudo nmcli general reload conf
+```
+
+The last two steps expect systemd and NetworkManager.
 
 ### Turn it on
 

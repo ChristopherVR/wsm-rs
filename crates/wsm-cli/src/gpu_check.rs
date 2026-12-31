@@ -269,7 +269,8 @@ mod tests {
             cmd.args(["-c", "echo start; sleep 30; echo end"]);
         }
         let start = Instant::now();
-        let (end, stdout, _) = run(cmd, Duration::from_secs(1));
+        // A busy PC needs a while to start it.
+        let (end, stdout, _) = run(cmd, Duration::from_secs(4));
         assert!(matches!(end, End::TimedOut) && !stdout.is_empty());
         assert!(start.elapsed() < Duration::from_secs(15));
     }

@@ -56,7 +56,7 @@ wsm apps --sync-shortcuts    # create a Start Menu shortcut for each of them
 
 That shared identity makes the shortcut and the app's windows one taskbar button. Pinning a running macOS window (right-click its taskbar button, **Pin to taskbar**) pins that app, with its own name and icon, and the pinned button runs `wsm run "<App>"`. Without it, Windows would pin `wsm.exe`. The window sets this itself, so pinning works for apps without a Start Menu shortcut too; the icon comes from the `.ico` Orchard caches in `<data>\icons` the first time the app opens.
 
-Running the sync again removes shortcuts for apps you have since uninstalled from macOS. Versions before 0.1.3 wrote icon-less `.cmd` files into a folder called "WSM macOS Apps"; the sync deletes that folder.
+Running the sync again removes shortcuts for apps you have since uninstalled from macOS (on Linux, the `.desktop` entries an earlier sync of the same instance wrote; delete those from Orchard 0.1.33 or earlier by hand in `~/.local/share/applications`). An [imported instance](instances.md) gets launchers of its own, named `<App> (<instance>)`, which open the app in that instance. Apps built only for Apple silicon get no launcher, because x86_64 macOS cannot run them; `wsm apps` marks them. Versions before 0.1.3 wrote icon-less `.cmd` files into a folder called "WSM macOS Apps"; the sync deletes that folder.
 
 To make a shortcut for a single app:
 
@@ -119,13 +119,13 @@ wsm start --gui   # start the VM (if needed) and open the desktop window
 
 Both accept `--win-frame` for a standard Windows 11 title bar. `wsm view --addr <host:port>` connects to a different VNC address than the one in `wsm.toml`.
 
-Seamless mode keeps the Dock hidden and the desktop icons off (`wsm trim` sets this up), so `wsm view` shows the wallpaper and the menu bar only. To see the complete macOS desktop, Dock and desktop icons included:
+Seamless mode keeps the Dock hidden and the desktop icons off (see [macOS settings Orchard applies](config.md#macos-settings-orchard-applies)), so `wsm view` shows the wallpaper and the menu bar only. To see the complete macOS desktop, Dock and desktop icons included:
 
 ```bash
 wsm view --desktop
 ```
 
-`--desktop` saves the current Dock and desktop-icon settings in macOS (`~/Library/Application Support/Orchard/desktop-mode.saved`), shows both, and puts the saved settings back when you close the window. If the window does not close normally (for example the VM stops), the next `wsm view` restores them.
+`--desktop` saves the current Dock and desktop-icon settings in macOS (`~/Library/Application Support/Orchard/desktop-mode.saved`), shows both, and puts the saved settings back when you close the window. If the window does not close normally (for example the VM stops), the next `wsm view` restores them, and the next start of macOS hides both again.
 
 ## Install apps
 

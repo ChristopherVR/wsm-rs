@@ -787,6 +787,12 @@ pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
         report.push_str(&crate::gpu_check::report(check));
     }
 
+    #[cfg(windows)]
+    if let Some(data) = std::env::var_os("ProgramData") {
+        report.push_str("\n== GPU hangs reported by Windows (LiveKernelEvent 141 and 117) ==\n");
+        report.push_str(&gpu_hang_reports(&Path::new(&data).join(r"Microsoft\Windows\WER")));
+    }
+
     // The file does not say when the panic was.
     if let Some(panic) = wsm_core::firmware_vars::last_panic_in(&config.vm.ovmf_vars) {
         report.push_str(&format!("\n== macOS kernel panic (the last one, maybe from an earlier start) ==\n{panic}\n"));
@@ -828,6 +834,47 @@ pub fn cmd_diagnostics(config: &WsmConfig, cfg_path: &Path) -> Result<()> {
     std::fs::write(&out_path, clean)?;
     println!("{}", tr!("Exported redacted diagnostic report to {}", out_path.display()));
     Ok(())
+}
+
+/// The newest reports Windows keeps under `wer` of a GPU engine (141) or a whole GPU (117) that
+/// hung: it resets the GPU and says nothing to the program. A report that was sent moves from the
+/// queue to the archive, so its folder's creation time is when the GPU hung.
+#[cfg(any(windows, test))]
+fn gpu_hang_reports(wer: &Path) -> String {
+    let mut found = Vec::new();
+    let mut unreadable = String::new();
+    for folder in ["ReportQueue", "ReportArchive"] {
+        let entries = match std::fs::read_dir(wer.join(folder)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                unreadable.push_str(&format!("{folder} could not be read: {e}\n"));
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("Kernel_141_") || name.starts_with("Kernel_117_") {
+                let when = entry
+                    .metadata()
+                    .and_then(|m| m.created().or_else(|_| m.modified()))
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                found.push((when, name));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    let mut text: String = found
+        .iter()
+        .take(20)
+        .map(|(when, name)| format!("{}  {name}\n", crate::provision::utc_stamp(*when)))
+        .collect();
+    if found.is_empty() && unreadable.is_empty() {
+        text.push_str("none\n");
+    }
+    text + &unreadable
 }
 
 /// What `wsm autologin` runs in macOS. The preferences stay readable for everyone (macOS's own
@@ -1243,6 +1290,25 @@ fn diagnostics_read_only_the_requested_suffix() {
     assert_eq!(read_suffix(Cursor::new(data), 4).unwrap(), "6789");
     assert_eq!(read_suffix(Cursor::new(data), 0).unwrap(), "");
     assert_eq!(read_suffix(Cursor::new(data), 64).unwrap(), "0123456789");
+}
+
+#[test]
+fn diagnostics_list_only_gpu_hang_reports() {
+    let wer = std::env::temp_dir().join(format!("wsm-wer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&wer);
+    assert_eq!(gpu_hang_reports(&wer), "none\n");
+    for folder in [
+        "ReportQueue/Kernel_141_abc",
+        "ReportArchive/Kernel_117_def",
+        "ReportArchive/Kernel_1a8_ghi",
+        "ReportQueue/AppCrash_jkl",
+    ] {
+        std::fs::create_dir_all(wer.join(folder)).unwrap();
+    }
+    let text = gpu_hang_reports(&wer);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(text.contains("  Kernel_141_abc\n") && text.contains("  Kernel_117_def\n"), "{text}");
+    let _ = std::fs::remove_dir_all(&wer);
 }
 
 fn exec_agent_long(

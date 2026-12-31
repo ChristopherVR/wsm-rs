@@ -41,6 +41,16 @@ The demo recordings in the README were made with macOS 15 on Windows. An install
 
 Use Software Update inside macOS as usual for updates within a release. `wsm upgrade-macos` upgrades a VM on an older release to the newest macOS 26 Tahoe in place. It downloads Apple's full installer (about 17.5 GB) on the host, like `wsm install-os` (several connections, checked against Apple's integrity data, kept for later installs and instances), plugs it into the running VM as a read-only USB disk, expands it in macOS and starts it. macOS restarts on its own to finish (30 to 60 minutes). If the host cannot hand the installer over, macOS downloads it through Software Update instead, which is several times slower. macOS needs about 40 GB free. `--list` only lists the installers Apple offers, `--fetch` only downloads, and `--version <version>` picks another version.
 
+**Software Update may not offer macOS updates on basic graphics or WSL2.** This is inferred from reims-vgpu and not verified in Orchard. reims-vgpu measured that Apple offers no macOS update to the Mac model Orchard also presents (`iMac20,1`) while macOS hides that it runs in a VM, which Orchard does by default ([`vm.hide_hypervisor`](../config.md)). Its `RgfxGate.kext` lets the update services see the VM ([known issues](https://github.com/steelbrain/reims-vgpu/blob/main/docs/known-issues.md), [source](https://github.com/steelbrain/reims-vgpu/blob/main/guest/rgfxgate/src/rgfx_vm_present.h)), and a setup without that driver has nothing to do this. Software Update may list Safari updates only, without reporting an error.
+
+To move from an older release to macOS 26, `wsm upgrade-macos` does not depend on that offer: it downloads Apple's full installer on the host. It does nothing by default when macOS 26 is already installed, so it is not a way to get newer macOS 26 updates.
+
+### Automatic macOS updates
+
+Orchard turns on **Install macOS updates** once in macOS 26 and earlier, because macOS 26 can otherwise keep showing an **Update Mac Automatically** screen (as WSM found). At the same time it turns off automatic **downloads**, so that macOS does not update and restart by itself and lose unsaved work. It needs administrator rights in macOS. Update checks and security data updates are not changed. None of this has been tried with a running macOS.
+
+You choose when to update, in Software Update. With `reims-vgpu`, a new macOS build may not work with reims-vgpu's macOS drivers. To change these settings, open `wsm view`, then **System Settings > General > Software Update**, and the settings for automatic updates. Orchard does not change them again.
+
 ## macOS 27 and later
 
 **macOS 27 and later cannot be installed directly in Orchard.** Apple made them Apple silicon (arm64) only, and an arm64 Mac cannot be virtualized on a Windows or Linux PC. macOS 26 Tahoe is the newest release Orchard installs.

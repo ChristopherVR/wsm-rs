@@ -122,6 +122,12 @@ pub async fn doctor(cfg: &AirDropConfig) -> Result<String> {
 /// The last lines Owly wrote to stderr, for an error message.
 pub(crate) fn failure_text(what: &str, stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
+    // No release up to Owly 0.5.0 has `--json`, and newer source builds still report 0.5.0.
+    if text.contains("unexpected argument '--json'") {
+        return format!(
+            "{what} failed: this Owly is too old (no `--json` output). Build Owly from source at commit b611c3024 or newer (see the AirDrop docs)."
+        );
+    }
     let tail: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let tail = tail[tail.len().saturating_sub(4)..].join(" | ");
     if tail.is_empty() {
@@ -142,5 +148,13 @@ mod tests {
             failure_text("owly send", b"a\n\nb\nc\nd\ne\n"),
             "owly send failed: b | c | d | e"
         );
+    }
+
+    #[test]
+    fn failure_text_names_an_owly_without_json_output() {
+        let stderr = b"error: unexpected argument '--json' found\n\nUsage: owly radio up\n\nFor more information, try '--help'.\n";
+        let text = failure_text("owly radio up", stderr);
+        assert!(text.contains("this Owly is too old"), "{text}");
+        assert!(text.contains("b611c3024"), "{text}");
     }
 }

@@ -295,7 +295,7 @@ Next, read [Basic commands](../basic-commands.md) and [Set up a development envi
 
 ## Updates
 
-Orchard has no self-update command yet. To update:
+Orchard does not update itself. When a newer release exists, `wsm status` says so and names the command for Scoop, Homebrew and the installer scripts, or links the release page. It asks GitHub at most once a day; see [`[updates]`](../config.md#updates) to turn this off. To update:
 
 1. Stop macOS and the daemon with `wsm shutdown`, then run the installer command again (or your package manager's update command, see [Install with a package manager](#install-with-a-package-manager)). It downloads the latest release and replaces the files in the install folder. (On Windows a running program cannot be overwritten, which is why `wsmd.exe` must be stopped first.)
 2. Update the agent inside macOS to the version that ships with the new `wsm`:
@@ -310,17 +310,22 @@ Check the [Release notes](../release-notes.md) for changes. macOS itself updates
 
 ## Uninstall
 
-There is no `wsm uninstall` command. Remove Orchard by hand (if you installed it with a package manager, uninstall the package instead of steps 3 and 4):
-
 1. Stop everything: `wsm shutdown`.
 2. Delete the macOS instance and its disk if you no longer need it: `wsm unregister macOS` (asks you to type the name, or pass `--yes`). Instances you imported have their own names (list them with `wsm list`), and their disks live in the folder you gave `wsm import`.
-3. Remove the files:
+3. Run `wsm self uninstall` (add `--dir <path>` if you installed somewhere else). It removes:
+
+   - `wsm`, `wsmd` and the README and license files from the install folder;
+   - the launchers Orchard made: on Windows the Start Menu, Desktop and pinned taskbar shortcuts of macOS apps, on Linux the `.desktop` entries and their icons;
+   - on Windows, the per-user `.dmg`, `.pkg` and `.app` handlers of `wsm register-shell`, and the install folder from your user `PATH`.
+
+   Launchers and handlers that run another copy of `wsm` which still exists are left alone. On Windows the running `wsm.exe` cannot delete itself: it is renamed to `wsm.old`, which you can delete afterwards.
+
+4. On Linux, remove the `# Orchard (wsm-rs)` line the installer added to your shell profile.
+5. To remove the rest, delete these folders:
 
    | | Windows | Linux |
    |---|---|---|
-   | Programs | `%LOCALAPPDATA%\wsm-rs\bin` | `~/.local/bin/wsm`, `~/.local/bin/wsmd` |
    | Configuration, SMC key, instances | `%APPDATA%\wsm-rs\wsm\config` | `~/.config/wsm` |
    | Disk images, recovery downloads, runtime | `%LOCALAPPDATA%\wsm-rs\wsm\data` | `~/.local/share/wsm` |
 
-4. Remove the install folder from your `PATH`: on Windows from the user `Path` environment variable, on Linux the `# Orchard (wsm-rs)` line the installer added to your shell profile.
-5. On Windows, delete the **Orchard macOS Apps** Start Menu folder if you synced shortcuts, and any Desktop shortcuts made by `wsm shortcut`. `wsm register-shell` adds per-user (HKCU) file associations for `.dmg`, `.pkg` and `.app`; there is no command to remove them yet.
+If you installed with a package manager, uninstall the package instead of step 3. The package manager does not remove launchers or file associations: delete the **Orchard macOS Apps** Start Menu folder (Linux: the `Orchard.macOS.App.*.desktop` entries in `~/.local/share/applications`) and any Desktop shortcuts yourself.

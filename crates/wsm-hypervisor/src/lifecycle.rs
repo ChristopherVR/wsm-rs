@@ -211,6 +211,16 @@ const STOP_LIMITS: StopLimits = StopLimits {
     quit: Duration::from_secs(30),
 };
 
+/// For the end of the user's session: Windows shows its user a screen that waits for this, and
+/// systemd kills what is left after a time that is 45 s on Fedora and 90 s elsewhere.
+const SESSION_END_LIMITS: StopLimits = StopLimits {
+    reach: Duration::from_secs(6),
+    retry: Duration::from_secs(1),
+    shutdown: Duration::from_secs(30),
+    power_button: Duration::from_secs(8),
+    quit: Duration::from_secs(8),
+};
+
 /// How asking macOS to shut down ended.
 enum Asked {
     Exited,
@@ -538,6 +548,7 @@ impl VmLifecycleManager {
             info!(gui, "spawning QEMU macOS guest via WSL2 hardware KVM (/dev/kvm + WSLg)");
             let mut wsl_cmd = wsl_command();
             wsl_cmd.args(&wsl_args).kill_on_drop(true);
+            keep_signals_from(&mut wsl_cmd);
             // QEMU's errors go to logs/qemu.log, as on the native backend ("see the QEMU log").
             let log_dir = self.config.data_dir().join("logs");
             if let Ok(file) = new_qemu_log(&log_dir, repaired.as_deref())
@@ -580,6 +591,7 @@ impl VmLifecycleManager {
                 .env("REIMS_VGPU_WINDOW", if gui { "1" } else { "0" })
                 .env("REIMS_VGPU_LOG", "info")
                 .kill_on_drop(true);
+            keep_signals_from(&mut cmd);
             if let Ok(file) = new_qemu_log(&log_dir, repaired.as_deref())
                 && let Ok(err_file) = file.try_clone() {
                     cmd.stdout(std::process::Stdio::from(file));
@@ -846,6 +858,29 @@ impl VmLifecycleManager {
     /// [`Self::stop`] for a macOS that may already have been `asked` to shut down, by
     /// orchard-agent. A plain stop fails, and leaves macOS running, when nothing could ask it.
     pub async fn stop_asked(&self, force: bool, asked: bool) -> Result<StopOutcome> {
+        self.stop_within(force, asked, &self.stop_limits).await
+    }
+
+    /// [`Self::stop_asked`] while the PC shuts down or the user signs out, which waits less long.
+    /// It closes QEMU also when nothing could ask macOS: wsmd ends next, and QEMU would run on
+    /// with nothing to manage it.
+    pub async fn stop_for_session_end(&self, asked: bool) -> Result<StopOutcome> {
+        match self.stop_within(false, asked, &SESSION_END_LIMITS).await {
+            Err(e) => {
+                warn!(vm = %self.config.vm.name, "closing QEMU: {e:#}");
+                self.stop_within(true, false, &SESSION_END_LIMITS).await.map(|_| StopOutcome::CutOff)
+            }
+            stopped => stopped,
+        }
+    }
+
+    /// Close QEMU, and kill it if that takes longer than `limit`. For a wsmd about to be ended.
+    pub async fn cut_power_within(&self, limit: Duration) {
+        // Giving up drops the QEMU process, which kills it (`kill_on_drop`).
+        let _ = tokio::time::timeout(limit, self.stop_within(true, false, &SESSION_END_LIMITS)).await;
+    }
+
+    async fn stop_within(&self, force: bool, asked: bool, limits: &StopLimits) -> Result<StopOutcome> {
         let _transition = self.transition.lock().await;
         let (backend, before) = {
             let mut guard = self.inner.write();
@@ -865,7 +900,7 @@ impl VmLifecycleManager {
             let mut exited = false;
             // Give macOS time to flush APFS and power off on its own.
             if !force {
-                match self.ask_to_shut_down(&mut child, asked).await {
+                match self.ask_to_shut_down(&mut child, asked, limits).await {
                     Asked::Exited => exited = true,
                     Asked::TimedOut => {
                         warn!(vm = %self.config.vm.name, "macOS did not shut down in time; closing QEMU");
@@ -895,7 +930,7 @@ impl VmLifecycleManager {
             {
                 let _ = qmp.pause_vm().await;
                 if qmp.quit().await.is_ok() {
-                    exited = exits_within(&mut child, self.stop_limits.quit).await;
+                    exited = exits_within(&mut child, limits.quit).await;
                 }
             }
             if !exited
@@ -918,8 +953,7 @@ impl VmLifecycleManager {
 
     /// Ask macOS to shut down over QMP, trying again while another client holds QEMU's control
     /// socket, and wait for `child` to exit.
-    async fn ask_to_shut_down(&self, child: &mut Option<Child>, asked: bool) -> Asked {
-        let limits = &self.stop_limits;
+    async fn ask_to_shut_down(&self, child: &mut Option<Child>, asked: bool, limits: &StopLimits) -> Asked {
         let known_failed = self.inner.read().hypervisor_failed;
         let mut waited = Duration::ZERO;
         let button = loop {
@@ -970,6 +1004,31 @@ impl VmLifecycleManager {
     }
 }
 
+/// Keep QEMU running when the user's session ends, or Ctrl+C is pressed in the terminal of a
+/// `wsm daemon`: it would exit at once, which cuts macOS's power, while wsmd still asks macOS to
+/// shut down. QMP `quit` and `kill` end it as before.
+fn keep_signals_from(cmd: &mut Command) {
+    // A console of its own, without a window: closing the one it shared would end it.
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    // Blocked signals stay blocked in the program that is started, and QEMU only sets handlers.
+    #[cfg(unix)]
+    // SAFETY: only async-signal-safe calls between fork and exec, on a set of this stack frame.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut set = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::sigaddset(&mut set, signal);
+            }
+            match libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) {
+                0 => Ok(()),
+                e => Err(std::io::Error::from_raw_os_error(e)),
+            }
+        });
+    }
+}
+
 /// Whether QEMU exits within `limit`. Without a process to wait for there is nothing to do.
 /// Each part of the wait counts for a second at most, so a PC that sleeps in it (Windows' clock
 /// goes on) does not use up the time macOS has to shut down.
@@ -1009,8 +1068,13 @@ const ORCHARD_NOTE: &str = "orchard: ";
 /// The last lines of a QEMU log that can say why QEMU ended: not reims-vgpu's notes and counts,
 /// which it also writes while QEMU exits.
 fn qemu_last_words(log: &str) -> Option<String> {
-    const NOTES: [&str; 4] =
-        ["reims-vgpu INFO ", "reims-vgpu: rt-diag ", "reims-vgpu: degradation counts:", "reims-vgpu: pacing"];
+    const NOTES: [&str; 5] = [
+        "reims-vgpu INFO ",
+        "reims-vgpu: rt-diag ",
+        "reims-vgpu: degradation counts:",
+        "reims-vgpu: pacing",
+        "reims-vgpu: guest clock ",
+    ];
     const LINES: usize = 3;
     const CHARS: usize = 600;
     let mut lines: Vec<String> = log
@@ -1120,6 +1184,21 @@ mod tests {
         assert!(!exits_within(&mut slow, Duration::from_millis(100)).await);
         assert!(!exits_within(&mut slow, Duration::from_millis(1200)).await);
         slow.unwrap().kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_end_of_a_session_does_not_end_qemu_by_itself() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").kill_on_drop(true);
+        keep_signals_from(&mut cmd);
+        let mut child = Some(cmd.spawn().unwrap());
+        let pid = child.as_ref().unwrap().id().unwrap() as i32;
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        }
+        assert!(!exits_within(&mut child, Duration::from_millis(300)).await);
+        child.as_mut().unwrap().kill().await.unwrap();
     }
 
     fn simulator() -> Arc<VmLifecycleManager> {
@@ -1351,6 +1430,10 @@ mod tests {
         assert_eq!(qemu.vm.status().state, VmState::Stopped);
         assert_eq!(qemu.vm.stop(false).await.unwrap(), StopOutcome::Clean, "already stopped");
 
+        let qemu = FakeQemu::new("session", 1, "system_powerdown", |_| "running");
+        assert_eq!(qemu.vm.stop_for_session_end(false).await.unwrap(), StopOutcome::Clean);
+        assert!(!qemu.was_sent("quit"));
+
         let qemu = FakeQemu::new("force", 0, "quit", |_| "running");
         assert_eq!(qemu.vm.stop(true).await.unwrap(), StopOutcome::Clean);
         assert!(!qemu.was_sent("system_powerdown"));
@@ -1390,6 +1473,31 @@ mod tests {
         assert_eq!(qemu.vm.status().state, VmState::Stopped);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qemu_does_not_outlive_the_session_when_nothing_reaches_macos() {
+        let runs = |pid: u32| unsafe { libc::kill(pid as i32, 0) } == 0;
+        for at_once in [false, true] {
+            let qemu = FakeQemu::new(if at_once { "end-now" } else { "end" }, 0, "never", |_| "running");
+            std::fs::remove_file(qemu.dir.join("q.sock")).unwrap();
+            let pid = qemu.vm.status().pid.unwrap();
+            assert!(runs(pid));
+            if at_once {
+                qemu.vm.cut_power_within(Duration::from_millis(1500)).await;
+            } else {
+                assert_eq!(qemu.vm.stop_for_session_end(false).await.unwrap(), StopOutcome::CutOff);
+            }
+            // A killed process is gone once it is reaped.
+            for _ in 0..50 {
+                if !runs(pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(!runs(pid), "at_once: {at_once}");
+        }
+    }
+
     #[test]
     fn a_status_of_an_older_wsmd_is_read() {
         let mut v = serde_json::to_value(simulator().status()).unwrap();
@@ -1411,6 +1519,9 @@ mod tests {
             qemu_last_words(&format!("a\nb\n{error}\n{notes}{fatal}\n{end}")),
             Some(format!("b\n    {error}\n    {fatal}"))
         );
+        let clock = "2026-12-28T10:00:00Z reims-vgpu: guest clock set: asleep\n\
+                     reims-vgpu: guest clock not set: macOS's clock is behind\n";
+        assert_eq!(qemu_last_words(&format!("{error}\n{clock}")).as_deref(), Some(error));
         assert_eq!(qemu_last_words(&format!("{notes}{end}")), None);
         assert_eq!(qemu_last_words(""), None);
         let long = qemu_last_words(&format!("{}\u{1b}\0 cause\n", "\u{e9}".repeat(5000))).unwrap();

@@ -514,16 +514,23 @@ pub fn build_macos_qemu_command_with_graphics(
             }
         }
     };
+    // Without `mac=` every VM gets QEMU's 52:54:00:12:34:56.
+    let mac = config
+        .vm
+        .mac_address
+        .as_deref()
+        .filter(|m| is_unicast_mac(m))
+        .map_or_else(String::new, |m| format!(",mac={m}"));
     args.extend([
         "-netdev".into(),
         netdev,
         "-device".into(),
         if use_reims_vgpu {
-            "virtio-net-pci,netdev=net0,addr=0x3".into()
+            format!("virtio-net-pci,netdev=net0,addr=0x3{mac}")
         } else {
             // Same slot as the virtio-net card: OpenCore marks the device at this path built-in
             // (`NIC_DEVICE_PATH`), which iMessage and FaceTime require of en0.
-            "vmxnet3,netdev=net0,addr=0x3".into()
+            format!("vmxnet3,netdev=net0,addr=0x3{mac}")
         },
     ]);
 
@@ -535,15 +542,16 @@ pub fn build_macos_qemu_command_with_graphics(
         ]);
     }
 
-    // 8. USB xHCI controller for 1 ms keyboard & absolute tablet pointer injection. Eight USB 2
-    // and eight USB 3 ports leave room for an iPhone or iPad next to keyboard, tablet,
-    // Bluetooth and webcam (QEMU's default is four of each).
+    // 8. USB xHCI controller for 1 ms keyboard & absolute tablet pointer injection. Seven USB 2
+    // and seven USB 3 ports leave room for an iPhone or iPad next to keyboard, tablet,
+    // Bluetooth and webcam (QEMU's default is four of each). No more than 15 in all: macOS
+    // does not see a 16th.
     args.extend([
         "-device".into(),
         if use_reims_vgpu {
-            "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=8,p3=8".into()
+            "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7".into()
         } else {
-            "qemu-xhci,id=xhci,p2=8,p3=8".into()
+            "qemu-xhci,id=xhci,p2=7,p3=7".into()
         },
         "-device".into(),
         "usb-kbd,bus=xhci.0".into(),
@@ -627,6 +635,14 @@ pub fn build_macos_qemu_command_with_graphics(
         hypervisor,
         host_os,
     }
+}
+
+/// Six hex pairs of one card's address. Anything else would add options to QEMU's `-device`.
+fn is_unicast_mac(text: &str) -> bool {
+    let pairs: Vec<&str> = text.split(':').collect();
+    pairs.len() == 6
+        && pairs.iter().all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+        && u8::from_str_radix(pairs[0], 16).is_ok_and(|first| first & 1 == 0)
 }
 
 /// Round the configured vCPU count down to an even number between 2 and 64.
@@ -967,7 +983,7 @@ mod tests {
         assert!(cmd.contains("memory-backend-ram,id=ram"));
         assert!(cmd.contains("max-ram-below-4g=1G"));
         assert!(cmd.contains("discard=unmap,discard-no-unref=on,detect-zeroes=unmap,l2-cache-size=32M"));
-        assert!(cmd.contains("qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=8,p3=8"));
+        assert!(cmd.contains("qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7"));
         assert!(!cmd.contains("virtio-balloon-pci"));
     }
 
@@ -984,6 +1000,29 @@ mod tests {
         assert!(cmd.contains(&format!("prealloc=on,prealloc-threads={cpus} ")), "{cmd}");
         let own = "id=audio0,out.fixed-settings=off,in.fixed-settings=off ";
         assert!(cmd.contains(&format!("pipewire,{own}")) || cmd.contains(&format!("none,{own}")), "{cmd}");
+    }
+
+    #[test]
+    fn only_a_recorded_mac_address_changes_the_network_card() {
+        let rom = std::env::temp_dir().join(format!("wsm_test_reims_mac_{}.rom", std::process::id()));
+        std::fs::write(&rom, b"ROM").unwrap();
+        for (reims, card) in [(false, "vmxnet3"), (true, "virtio-net-pci")] {
+            let mut cfg = WsmConfig::default();
+            cfg.vm.reims_rom = reims.then(|| rom.clone());
+            let nic = |cfg: &WsmConfig| {
+                let spec = build_macos_qemu_command(cfg, HostOs::Linux, HypervisorKind::Kvm);
+                spec.args.into_iter().find(|a| a.starts_with(card)).unwrap()
+            };
+            let plain = format!("{card},netdev=net0,addr=0x3");
+            assert_eq!(nic(&cfg), plain);
+            cfg.vm.mac_address = Some("a4:5e:60:01:02:03".into());
+            assert_eq!(nic(&cfg), format!("{plain},mac=a4:5e:60:01:02:03"));
+            for bad in ["a5:5e:60:01:02:03", "a4:5e:60:01:02", "a4:5e:60:01:02:03,romfile=x", ""] {
+                cfg.vm.mac_address = Some(bad.into());
+                assert_eq!(nic(&cfg), plain, "{bad}");
+            }
+        }
+        let _ = std::fs::remove_file(&rom);
     }
 
     #[test]
@@ -1054,7 +1093,7 @@ mod tests {
         assert!(cmd.contains("usb-host,id=usb-8087-0033,bus=xhci.0,vendorid=0x8087,productid=0x0033"));
         assert!(cmd.contains("usb-host,id=usb-046d-085e,bus=xhci.0,vendorid=0x046d,productid=0x085e"));
         assert!(cmd.contains("usb-host,id=usb-05ac-12a8,bus=xhci.0,vendorid=0x05ac,productid=0x12a8"));
-        assert!(cmd.contains("qemu-xhci,id=xhci,p2=8,p3=8"), "{cmd}");
+        assert!(cmd.contains("qemu-xhci,id=xhci,p2=7,p3=7"), "{cmd}");
         // OpenCore marks PciRoot(0x0)/Pci(0x3,0x0) built-in for iMessage: the NIC must be there.
         assert!(cmd.contains("vmxnet3,netdev=net0,addr=0x3"), "{cmd}");
         // VNC has no password: it must never listen beyond loopback, even in WSL2 mode.

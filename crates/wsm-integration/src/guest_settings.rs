@@ -1,21 +1,27 @@
 //! macOS settings the host keeps in step with itself: the guest profile (scroll direction,
-//! no screensaver or display sleep, no Setup Assistant screens after updates) and the host's
-//! time zone.
+//! no screensaver or display sleep, window behaviour that suits seamless windows, no Setup
+//! Assistant screens after updates), the host's time zone, and links to the host's Desktop,
+//! Documents and Downloads folders.
 //!
-//! Both run through `orchard-agent`'s `exec` command as `zsh` scripts, so they work with every
+//! All run through `orchard-agent`'s `exec` command as `zsh` scripts, so they work with every
 //! protocol 2 agent. Values reach the scripts only through the exec environment, never by
 //! interpolation into the script text.
 //!
-//! The scroll-direction step, the screensaver keys, the Setup Assistant `DidSee*` key list and
-//! the time zone sequence are adapted from WSM (https://github.com/mxhm11cr/WSM), Copyright 2026
-//! mxhm11cr and WSM contributors, Apache-2.0 (`wsm-trim.sh`, `wsm-offline-setup.sh`, PR #25 and
-//! PR #229); modified for Orchard.
+//! The scroll-direction step, the screensaver keys, the window behaviour settings, the Setup
+//! Assistant `DidSee*` key list and the time zone sequence are adapted from WSM
+//! (https://github.com/mxhm11cr/WSM), Copyright 2026 mxhm11cr and WSM contributors, Apache-2.0
+//! (`wsm-trim.sh`, `wsm-offline-setup.sh`, PR #25 and PR #229); modified for Orchard. The host
+//! folder links (`window_streamer.cpp`) and turning on automatic macOS update installation
+//! (`wsm-trim.sh`) are adapted from WSM too.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use wsm_core::{HostOs, SharedFolderConfig};
 
 use crate::agent::AgentClient;
+use crate::path_bridge::{GUEST_HOST_MOUNT, PathTranslator, UNIX_ROOT_NAME, share_roots};
 
 /// Longest time zone name accepted (IANA names are far shorter).
 const MAX_ZONE_LEN: usize = 64;
@@ -182,6 +188,76 @@ fi
 # setting (not com.apple.loginwindow TALLogoutSavesState). A value already set in macOS stays.
 defaults read -g ApplePersistence >/dev/null 2>&1 || defaults write -g ApplePersistence -bool false
 
+# Nothing of macOS's own desktop may show up inside an app's window. The Dock and the desktop
+# icons are checked every session, except while `wsm view --desktop` shows them. A file from
+# before macOS started is of a desktop session that never ended.
+dm="$sup/desktop-mode.saved"
+boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{{ sec = \([0-9]*\),.*/\1/p')
+[[ -f "$dm" && -n "$boot" ]] && (( $(stat -f %m "$dm") < boot )) && rm -f "$dm"
+if [[ -f "$dm" ]]; then
+  # A desktop session saved before this ran puts the seamless values back when it ends.
+  sed -i '' -e 's/^dock_autohide=unset$/dock_autohide=1/' -e 's/^dock_delay=unset$/dock_delay=86400/' \
+    -e 's/^create_desktop=unset$/create_desktop=0/' "$dm"
+else
+  if [[ "$(defaults read com.apple.dock autohide 2>/dev/null)" != 1 ||
+        "$(defaults read com.apple.dock autohide-delay 2>/dev/null)" != 86400 ]]; then
+    defaults write com.apple.dock autohide -bool true
+    defaults write com.apple.dock autohide-delay -float 86400
+    defaults write com.apple.dock autohide-time-modifier -float 0
+    defaults write com.apple.dock no-bouncing -bool true
+    killall Dock 2>/dev/null
+  fi
+  if [[ "$(defaults read com.apple.finder CreateDesktop 2>/dev/null)" != 0 ]]; then
+    defaults write com.apple.finder CreateDesktop -bool false
+    killall Finder 2>/dev/null
+  fi
+fi
+
+# The rest once, so a choice made later in macOS stays: no widgets, click-to-reveal-desktop,
+# Stage Manager, edge tiling, hot corners or window animations, Control+Command+F for every
+# app's Full Screen menu item, and less transparency (macOS may refuse that one).
+ws="$sup/window-settings"
+if [[ ! -f "$ws" ]]; then
+  for k in StandardHideWidgets StageManagerHideWidgets; do
+    defaults write com.apple.WindowManager $k -bool true
+  done
+  for k in EnableStandardClickToShowDesktop GloballyEnabled EnableTilingByEdgeDrag \
+           EnableTopTilingByEdgeDrag EnableTilingOptionAccelerator; do
+    defaults write com.apple.WindowManager $k -bool false
+  done
+  for c in tl tr bl br; do
+    defaults write com.apple.dock wvous-$c-corner -int 1
+    defaults write com.apple.dock wvous-$c-modifier -int 0
+  done
+  defaults write com.apple.dock show-recents -bool false
+  defaults write com.apple.dock launchanim -bool false
+  defaults write com.apple.dock mineffect -string scale
+  defaults write -g NSAutomaticWindowAnimationsEnabled -bool false
+  defaults write -g NSWindowResizeTime -float 0.001
+  defaults write -g NSUserKeyEquivalents -dict-add "Enter Full Screen" "@^f" "Exit Full Screen" "@^f"
+  defaults write com.apple.universalaccess reduceTransparency -bool true >/dev/null 2>&1
+  killall Dock WindowManager NotificationCenter 2>/dev/null
+  print -r -- 1 >"$ws"
+fi
+
+# "Install macOS updates" on, once: with it off, macOS 26 can show "Update Mac Automatically"
+# again and again. Automatic downloads go off with it, so that macOS does not update and restart
+# by itself. Not on macOS 27. Checks and security data updates are left as they are.
+mu="$sup/macos-auto-install"
+mv=$(sw_vers -productVersion 2>/dev/null)
+if (( admin )) && [[ ! -f "$mu" && "${{mv%%.*}}" == <-26> ]]; then
+  S defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false >/dev/null 2>&1 &&
+    S defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool true >/dev/null 2>&1 &&
+    print -r -- on >"$mu"
+fi
+
+# No automatic App Store app updates, once. Security data updates are left as they are.
+au="$sup/app-auto-update"
+if (( admin )) && [[ ! -f "$au" ]]; then
+  S defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool false >/dev/null 2>&1 &&
+    print -r -- off >"$au"
+fi
+
 # Setup Assistant: mark its screens as seen, once per macOS build, so the screens it shows
 # after an update do not appear over app windows.
 SA_V=$(sw_vers -productVersion 2>/dev/null)
@@ -217,6 +293,94 @@ fi
 echo "PROFILE scroll=$want admin=$admin"
 "#
     )
+}
+
+/// Link the folders in `$ORCHARD_LINKS` (lines of `name<TAB>target`) into the home folder, each
+/// name once: a link the user deletes stays deleted, and anything already there under the name
+/// is left alone. A target macOS cannot see (yet) is counted and tried again later.
+const HOST_LINKS_SCRIPT: &str = r#"
+m="$HOME/Library/Application Support/Orchard/host-folder-links"
+mkdir -p "$m" || exit 1
+linked=0 waiting=0
+for line in ${(f)ORCHARD_LINKS}; do
+  name=${line%%$'\t'*} t=${line#*$'\t'}
+  [[ -f "$m/$name" ]] && continue
+  if [[ ! -e "$HOME/$name" && ! -L "$HOME/$name" ]]; then
+    [[ -d "$t" ]] || { (( waiting += 1 )); continue; }
+    ln -s "$t" "$HOME/$name" || { (( waiting += 1 )); continue; }
+    (( linked += 1 ))
+  fi
+  print -r -- "$t" >"$m/$name"
+done
+echo "LINKS $linked $waiting"
+"#;
+
+/// The links macOS should get to the host's Desktop, Documents and Downloads folders, as
+/// `(name in the macOS home folder, path under /Volumes/Host)`. The folders are the ones the
+/// host reports (Windows Known Folders, XDG user directories), so redirected ones are followed.
+/// A folder macOS cannot see with these `[automount] drives` and `[[shared_folders]]` settings
+/// gets no link.
+pub fn host_folder_links(shares: &[SharedFolderConfig], drives: bool) -> Vec<(String, String)> {
+    let Some(user) = directories::UserDirs::new() else {
+        return Vec::new();
+    };
+    let folder = |p: Option<&std::path::Path>| {
+        // XDG marks a folder the user does not want by pointing it at the home folder.
+        p.filter(|p| *p != user.home_dir()).map(PathBuf::from)
+    };
+    let folders = [
+        ("Desktop", folder(user.desktop_dir())),
+        ("Documents", folder(user.document_dir())),
+        ("Downloads", folder(user.download_dir())),
+    ];
+    let host_os = if cfg!(windows) { HostOs::Windows } else { HostOs::Linux };
+    links_for(host_os, shares, drives, &folders)
+}
+
+fn links_for(
+    host_os: HostOs,
+    shares: &[SharedFolderConfig],
+    drives: bool,
+    folders: &[(&str, Option<PathBuf>)],
+) -> Vec<(String, String)> {
+    let translator = PathTranslator::new(host_os, shares.to_vec());
+    let shared = share_roots(host_os, shares);
+    let prefix = if host_os == HostOs::Windows { "Windows" } else { "Linux" };
+    folders
+        .iter()
+        .filter_map(|(kind, path)| {
+            let guest = translator.host_to_guest(&path.as_ref()?.to_string_lossy());
+            let root = guest.strip_prefix(GUEST_HOST_MOUNT)?.strip_prefix('/')?.split('/').next()?;
+            let drive = match host_os {
+                HostOs::Windows => root.len() == 1,
+                _ => root == UNIX_ROOT_NAME,
+            };
+            let visible = (drives && drive) || shared.iter().any(|r| r.name.eq_ignore_ascii_case(root));
+            // The script takes one `name<TAB>target` pair per line.
+            let safe = !guest.contains(['\t', '\n', '\r']);
+            (visible && safe).then(|| (format!("{prefix} {kind}"), guest))
+        })
+        .collect()
+}
+
+/// Create the host folder links in macOS (`/Volumes/Host` must be mounted). Returns how many
+/// could not be made yet.
+pub fn link_host_folders(agent: &AgentClient, links: &[(String, String)]) -> Result<usize> {
+    let list: Vec<String> = links.iter().map(|(name, t)| format!("{name}\t{t}")).collect();
+    let env = [("ORCHARD_LINKS", list.join("\n"))];
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r = agent.exec_shell_env(HOST_LINKS_SCRIPT, &env, Duration::from_secs(30))?;
+    let waiting = r
+        .stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("LINKS "))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|n| n.parse().ok());
+    match waiting {
+        Some(n) if r.exit_code == 0 && !r.timed_out => Ok(n),
+        _ => bail!("linking the host folders failed (exit {}): {}", r.exit_code, r.stderr.trim()),
+    }
 }
 
 /// The full guest profile script (`zsh`).
@@ -353,6 +517,98 @@ mod tests {
         assert_eq!(parse_time_zone_outcome("UNKNOWN Mars/Base"), Some(TimeZoneOutcome::UnknownZone));
         assert_eq!(parse_time_zone_outcome("FAILED UTC"), None);
         assert_eq!(parse_time_zone_outcome(""), None);
+    }
+
+    #[test]
+    fn profile_keeps_the_desktop_out_of_app_windows() {
+        let p = guest_profile_script();
+        for key in [
+            "autohide-delay -float 86400",
+            "CreateDesktop -bool false",
+            "StandardHideWidgets",
+            "EnableStandardClickToShowDesktop",
+            "GloballyEnabled",
+            "EnableTilingByEdgeDrag",
+            "wvous-$c-corner",
+            "NSAutomaticWindowAnimationsEnabled",
+            "Enter Full Screen",
+            "reduceTransparency -bool true",
+            "com.apple.commerce AutoUpdate -bool false",
+        ] {
+            assert!(p.contains(key), "{key}");
+        }
+        // A desktop session keeps its Dock and icons.
+        let guard = p.find(r#"if [[ -f "$dm" ]]"#).unwrap();
+        assert!(guard < p.find("autohide -bool true").unwrap());
+        assert!(guard < p.find("CreateDesktop -bool false").unwrap());
+        assert!(p.contains("desktop-mode.saved") && p.contains(r"'s/^{ sec = \([0-9]*\),.*/\1/p'"));
+        assert!(p.find(r#"rm -f "$dm""#).unwrap() < guard);
+        // Security data updates and checks are not ours to change, and `wsm trim` owns daemons.
+        for key in [
+            "CriticalUpdateInstall",
+            "ConfigDataInstall",
+            "AutomaticCheckEnabled",
+            "launchctl",
+        ] {
+            assert!(!p.contains(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn profile_turns_on_macos_update_install_once_and_not_on_27() {
+        let p = guest_profile_script();
+        assert!(p.contains("AutomaticallyInstallMacOSUpdates -bool true"));
+        assert!(p.contains("AutomaticDownload -bool false"));
+        assert!(p.contains(r#"(( admin )) && [[ ! -f "$mu" && "${mv%%.*}" == <-26> ]]"#));
+    }
+
+    fn shared(host: &str, name: &str) -> SharedFolderConfig {
+        SharedFolderConfig {
+            tag: name.into(),
+            host_path: PathBuf::from(host),
+            guest_mount: format!("/Volumes/Host/{name}"),
+            read_only: false,
+        }
+    }
+
+    fn folders(list: [(&'static str, &str); 3]) -> Vec<(&'static str, Option<PathBuf>)> {
+        list.iter().map(|(k, p)| (*k, Some(PathBuf::from(p)))).collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn links_follow_redirected_folders_and_the_drive_setting() {
+        let shares = [shared(r"C:\Users\me", "Home")];
+        let dirs = folders([
+            ("Desktop", r"C:\Users\me\OneDrive\Desktop"),
+            ("Documents", r"D:\Documents"),
+            ("Downloads", r"\\server\me\Downloads"),
+        ]);
+        assert_eq!(
+            links_for(HostOs::Windows, &shares, true, &dirs),
+            pairs(&[
+                ("Windows Desktop", "/Volumes/Host/Home/OneDrive/Desktop"),
+                ("Windows Documents", "/Volumes/Host/D/Documents"),
+            ])
+        );
+        assert_eq!(
+            links_for(HostOs::Windows, &shares, false, &dirs),
+            pairs(&[("Windows Desktop", "/Volumes/Host/Home/OneDrive/Desktop")])
+        );
+        assert!(links_for(HostOs::Windows, &[], false, &dirs).is_empty());
+    }
+
+    #[test]
+    fn links_on_linux_hosts() {
+        let dirs = [("Documents", Some(PathBuf::from("/data/docs"))), ("Desktop", None)];
+        assert_eq!(
+            links_for(HostOs::Linux, &[], true, &dirs),
+            pairs(&[("Linux Documents", "/Volumes/Host/root/data/docs")])
+        );
+        assert!(links_for(HostOs::Linux, &[], false, &dirs).is_empty());
     }
 
     #[test]

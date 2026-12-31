@@ -1,19 +1,19 @@
 {
   "about": "What the daily upstream review has already looked at. Commits, releases and issues newer than these are new.",
   "upstreams": {
-    "mxhm11cr/WSM": {"commit": "869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8", "release": "v0.2.9", "issues_updated": "2026-12-29T20:00:00Z"},
-    "steelbrain/reims-vgpu": {"commit": "80f07abc2815583f16d364547a2ee9071a18519b", "release": "2026-12-28.5b25cbd", "issues_updated": "2026-12-29T20:00:00Z"},
-    "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-29T20:00:00Z"},
-    "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-29T20:00:00Z"},
-    "acidanthera/OpenCorePkg": {"commit": "e2fbd7cce93ce63d356705e774f2ad84fb4a436d", "release": "1.0.8", "issues_updated": "2026-12-29T20:00:00Z"},
-    "quickemu-project/quickemu": {"commit": "885aed2c832a005e93a41e0c0797d85565cd28d5", "release": "4.9.10", "issues_updated": "2026-12-29T20:00:00Z"},
-    "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2026-12-29T20:00:00Z"}
+    "mxhm11cr/WSM": {"commit": "869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8", "release": "v0.2.9", "issues_updated": "2026-12-31T03:15:00Z"},
+    "steelbrain/reims-vgpu": {"commit": "2924cecdcda1e8cf6f8cffb8f0195a68fc2cc033", "release": "2026-12-28.5b25cbd", "issues_updated": "2026-12-31T03:15:00Z"},
+    "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-31T03:15:00Z"},
+    "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-31T03:15:00Z"},
+    "acidanthera/OpenCorePkg": {"commit": "e2fbd7cce93ce63d356705e774f2ad84fb4a436d", "release": "1.0.8", "issues_updated": "2026-12-31T03:15:00Z"},
+    "quickemu-project/quickemu": {"commit": "885aed2c832a005e93a41e0c0797d85565cd28d5", "release": "4.9.10", "issues_updated": "2026-12-31T03:15:00Z"},
+    "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2026-12-31T03:15:00Z"}
   },
   "deferred": [
     {
       "link": "https://github.com/mxhm11cr/WSM/issues/326",
-      "reason": "iPhone over UsbDk: macOS never gets the phone into the mode Finder and Xcode use. Orchard only documents it and shows a note (IOS_ON_WINDOWS_NOTE). WSM closed the issue as completed on 2026-12-29, but no commit or release of WSM has a fix, and the comments could not be read.",
-      "unblocked_by": "The reason WSM closed it (read the comments), or a public fix in WSM, reims-vgpu's QEMU or UsbDk. Then remove the note and the paragraph in docs/devices.md."
+      "reason": "iPhone over UsbDk: macOS never gets the phone into the mode Finder and Xcode use. Orchard only documents it and shows a note (IOS_ON_WINDOWS_NOTE). WSM closed the issue on 2026-12-29. Its author wrote only \"Fixing it soon\" (2026-12-22), and no commit or release has a fix.",
+      "unblocked_by": "A public fix in WSM, reims-vgpu's QEMU or UsbDk. Then remove the note and the paragraph in docs/devices.md."
     },
     {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/07a20d2ba",
@@ -31,9 +31,9 @@
       "unblocked_by": "The owner's test of the option with macOS. The weekly release 2026-12-28.5b25cbd has it."
     },
     {
-      "link": "https://github.com/steelbrain/reims-vgpu/commit/d1fc2ab0f",
-      "reason": "reims-ctl shuts macOS down when the Linux session ends, and now also where systemd's stop limit is short. wsmd does not handle the end of a session at all, so macOS loses its power then. Holding off a Linux shutdown while macOS runs (f55c84c1e) belongs to it.",
-      "unblocked_by": "A run with time to design it for wsmd (SIGTERM, systemd's limits, and Windows' shutdown messages). It needs a pull request, as it decides over unsaved work."
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/f55c84c1e",
+      "reason": "wsmd now shuts macOS down when the session ends, within about 40 s. reims-ctl also holds a Linux shutdown back with a logind lock while macOS runs, and gives its processes systemd limits of their own (d1fc2ab0f), which helps where systemd waits only 10 s (CachyOS). Orchard documents that case (docs/troubleshooting.md).",
+      "unblocked_by": "The owner's decision whether Orchard may refuse a Linux shutdown, and a test on desktops with systemd."
     },
     {
       "link": "https://github.com/quickemu-project/quickemu/commit/fd8dec1",
@@ -86,11 +86,6 @@
       "unblocked_by": "An orchard-agent that reports macOS's own request to keep the display on, tested in macOS."
     },
     {
-      "link": "https://github.com/steelbrain/reims-vgpu/commit/377e76bab",
-      "reason": "Mac app windows do not say that macOS stands still on a full drive or after a hypervisor failure. Only `wsm status` and waiting commands do.",
-      "unblocked_by": "A design for how a window without a title bar tells the user on Windows, X11 and Wayland."
-    },
-    {
       "link": "https://github.com/mxhm11cr/WSM/releases/tag/v0.2.8",
       "reason": "macOS 27 menus have a see-through margin of 75 points around them, which WSM crops. A wrong guess would cut off menu entries.",
       "unblocked_by": "A working macOS 27 in Orchard to capture the menus from."
@@ -99,6 +94,36 @@
       "link": "https://github.com/mxhm11cr/WSM/releases/tag/v0.2.9",
       "reason": "WSM copies apps from macOS 26 to macOS 27 after the build. Orchard only warns that they are not copied.",
       "unblocked_by": "A working macOS 27 in Orchard to test the copy with."
+    },
+    {
+      "link": "https://github.com/mxhm11cr/WSM/pull/355",
+      "reason": "WSM signs in again or restarts when macOS stays at the login window. Orchard now only says so, as a restart can lose unsaved work.",
+      "unblocked_by": "The owner's decision, and a reliable way to see the login window."
+    },
+    {
+      "link": "https://github.com/mxhm11cr/WSM/blob/869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8/src/wsm-compositor/src/window_streamer.cpp",
+      "reason": "WSM adds the Windows folders to the Finder sidebar with `sfltool add-item`, which no longer works on current macOS. Orchard links them into the home folder only.",
+      "unblocked_by": "A way to add sidebar entries with what ships with macOS."
+    },
+    {
+      "link": "https://github.com/mxhm11cr/WSM/releases/tag/v0.2.9#back-to-tahoe",
+      "reason": "WSM can boot macOS 26 again before `remove-26`. It changes which boot image starts, which cannot be tested without macOS 27.",
+      "unblocked_by": "A working macOS 27 in Orchard."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/issues/271",
+      "reason": "One report: reims-vgpu's QEMU on WHPX with vmware-svga hangs in the firmware. Orchard's automatic GPU fallback builds that configuration.",
+      "unblocked_by": "A boot with `[gpu] backend = \"basic\"` on Windows that reaches OpenCore."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/e2fb7b344",
+      "reason": "AVX-512 and the host's sha-ni, vaes and vpclmulqdq (7fe849bd9) would make macOS faster on some CPUs. They change QEMU's CPU line.",
+      "unblocked_by": "The owner tests them with macOS."
+    },
+    {
+      "link": "https://github.com/acidanthera/OpenCorePkg/commit/8087e27d",
+      "reason": "Unreleased OpenCore fixes (also 3b273da4). Orchard pins the 1.0.8 release.",
+      "unblocked_by": "OpenCore 1.0.9."
     },
     {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/9fc34923f",
@@ -116,11 +141,6 @@
       "unblocked_by": "The next weekly release of reims-vgpu. Then tell Linux users in CHANGELOG.md and docs/gpu.md to update. A distribution's own QEMU does not have the fix."
     },
     {
-      "link": "https://github.com/steelbrain/reims-vgpu/commit/e3d5cd94e",
-      "reason": "On integrated graphics macOS's graphics take up to 2.5 GiB of the PC's memory beside macOS's own (reims-vgpu's figure). Orchard checks memory only before an install (preflight.rs) and does not count that.",
-      "unblocked_by": "A run with time to warn at each start on such a GPU, with the GPU that reims-vgpu will use known there."
-    },
-    {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/d5e27fb8f",
       "reason": "On Linux, two-finger swipes go back and forward in Safari, and swipes of three and four fingers reach macOS, through a trackpad that reims-vgpu's own window gives the guest. Orchard has its own windows and sends only the wheel over QMP. reims-vgpu has not tried it with a real touchpad.",
       "unblocked_by": "A way to feed that trackpad from outside reims-vgpu's window, and a test with a real touchpad and macOS."
@@ -129,6 +149,16 @@
       "link": "https://github.com/steelbrain/reims-vgpu/commit/0caceff13",
       "reason": "In China, one of Apple's download networks breaks off every recovery image. reims-util then goes on from another one. Orchard retries, but only with the servers that the name lookup gives.",
       "unblocked_by": "A report from an Orchard user in China, or someone who can test there."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/88744835b",
+      "reason": "reims-ctl can put macOS on the host's own network on Linux (a bridge with the wired card), so that it finds iPhones, printers and other Macs. Orchard's `network_mode = \"bridged\"` is untested, and orchard-agent, host drives and WebDriver do not work with it.",
+      "unblocked_by": "A design with a second network card, so that orchard-agent keeps its own, and a test with macOS on a wired Linux host."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/cc187e721",
+      "reason": "Keys and clicks beyond the 8th were lost while macOS stood still for a moment. Fixed in reims-vgpu's QEMU, after the weekly release 2026-12-28.5b25cbd. Orchard needs no change.",
+      "unblocked_by": "The next weekly release of reims-vgpu. Then tell users in CHANGELOG.md to update."
     }
   ]
 }

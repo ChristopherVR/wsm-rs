@@ -1,5 +1,5 @@
 //! Follow a single QEMU launch. Never force-kill a guest for a watchdog decision.
-use super::{WsmDaemon, epoch_secs};
+use super::{StandsStill, WsmDaemon, epoch_secs};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +9,7 @@ use wsm_core::gpu_fallback::{
     GpuAction, GpuFallbackState, GpuFault, GraphicsChoice, driver_updated_in_log, gpu_fault_in_log,
     recovery_action,
 };
-use wsm_hypervisor::{QmpClient, VmBackendKind, VmState};
+use wsm_hypervisor::{QmpClient, VmBackendKind, VmState, VmStatusReport};
 
 /// Snapshot the end so even a continuously writing driver cannot keep us here.
 /// Re-read enough bytes to match markers split across polls or buffers.
@@ -121,6 +121,17 @@ async fn wsl_memory(pid_file: &str) -> Option<(u64, u64)> {
     ))
 }
 
+/// Why macOS stands still since `before`.
+fn newly_still(before: &VmStatusReport, now: &VmStatusReport) -> Option<StandsStill> {
+    if now.hypervisor_failed && !before.hypervisor_failed {
+        Some(StandsStill::HypervisorFailed)
+    } else if now.disk_full && !before.disk_full {
+        Some(StandsStill::DiskFull)
+    } else {
+        None
+    }
+}
+
 impl WsmDaemon {
     /// Notice when QEMU holds macOS: its disk image has no space, or the hypervisor gave up. QEMU is
     /// asked only while orchard-agent does not answer: it serves one client at a time, and in WSL
@@ -141,6 +152,11 @@ impl WsmDaemon {
             }
             if let Err(e) = self.vm.check_held().await {
                 debug!(error = %e, "could not ask QEMU whether it holds macOS");
+            }
+            if let Some(why) = newly_still(&st, &self.vm.status())
+                && let Some(notices) = self.notices.get()
+            {
+                (notices.stands_still)(why);
             }
         }
     }
@@ -336,6 +352,24 @@ fn force_stop_after(asked: u32, macos27: bool) -> bool {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn the_user_is_told_once_that_macos_stands_still() {
+        let status = |full: bool, failed: bool| -> VmStatusReport {
+            serde_json::from_value(serde_json::json!({
+                "vm_name": "t", "state": "Running", "backend": "QemuKvm", "vcpus": 2, "memory_mb": 1,
+                "uptime_secs": 1, "pid": null, "disk_full": full, "hypervisor_failed": failed,
+            }))
+            .unwrap()
+        };
+        let runs = status(false, false);
+        assert_eq!(newly_still(&runs, &runs), None);
+        assert_eq!(newly_still(&runs, &status(true, false)), Some(StandsStill::DiskFull));
+        assert_eq!(newly_still(&status(true, false), &status(true, false)), None);
+        assert_eq!(newly_still(&status(true, false), &runs), None);
+        assert_eq!(newly_still(&runs, &status(false, true)), Some(StandsStill::HypervisorFailed));
+        assert_eq!(newly_still(&status(false, true), &status(false, true)), None);
+    }
 
     #[test]
     fn a_hung_guest_is_stopped_only_after_three_requests() {

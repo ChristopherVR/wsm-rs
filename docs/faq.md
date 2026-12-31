@@ -48,7 +48,7 @@ The numbers in the README's Benchmarks section are host-side micro-benchmarks of
 
 ### How much memory does Orchard use?
 
-The VM gets 8192 MiB (8 GiB) by default. You can change it with `wsm resources --memory <MiB>` (minimum 4096) or `memory_mb` under `[vm]` in `wsm.toml`. The host needs at least 8 GB of RAM; 16 GB or more is recommended for Xcode or several apps at once.
+The VM gets 8192 MiB (8 GiB) by default. You can change it with `wsm resources --memory <MiB>` (minimum 4096) or `memory_mb` under `[vm]` in `wsm.toml`. The host needs at least 8 GB of RAM; 16 GB or more is recommended for Xcode or several apps at once. When little memory is free as macOS starts, `wsm` says so and starts it anyway. On graphics without memory of their own, macOS's graphics can take up to 2.5 GB more.
 
 When nothing is using macOS for 300 seconds (the default `idle_pause_secs`), `wsmd` pauses the VM so it uses no host CPU. On Windows, Orchard also offers the memory macOS does not use to the host, both then and while macOS runs. Windows compresses it: with the default 8 GB, an idle macOS gave about 5 GB back. On Linux, the VM keeps its RAM while it exists. To get all of it back:
 
@@ -153,7 +153,7 @@ No. Orchard is open source, dual-licensed under the MIT license or the Apache Li
 
 ### Does Orchard collect data about me?
 
-The project's code contains no analytics. `wsm diagnostics` writes a report to your Desktop (or Orchard's `logs` folder) on your own machine. It contains host capability details, your `wsm.toml`, the tail of the QEMU and serial logs, and the text of macOS's last kernel panic if there is one, with your user name, home folder path, Apple Account and network addresses replaced. Nothing is uploaded; you decide whether to attach it to an issue. Read it first, since other details in your logs or configuration are not redacted.
+The project's code contains no analytics. `wsm status` asks GitHub at most once a day for the latest Orchard release, with a plain request that carries only Orchard's version in its `User-Agent` (GitHub sees your IP address, as with any download). `[updates] check = false` in `wsm.toml` or `WSM_NO_UPDATE_CHECK=1` [turns it off](config.md#updates). `wsm diagnostics` writes a report to your Desktop (or Orchard's `logs` folder) on your own machine. It contains host capability details, your `wsm.toml`, the tail of the QEMU and serial logs, and the text of macOS's last kernel panic if there is one, with your user name, home folder path, Apple Account and network addresses replaced. Nothing is uploaded; you decide whether to attach it to an issue. Read it first, since other details in your logs or configuration are not redacted.
 
 The SMC key is kept in a local file or environment variable. `wsm` never prints it (`wsm vm-cmd` shows a placeholder in its place).
 
@@ -169,14 +169,12 @@ Re-run the installer, or download the newer release. Then run `wsm agent install
 
 ### How do I uninstall Orchard?
 
-There is no uninstaller yet. To remove Orchard by hand:
+If you installed Orchard with a package manager, uninstall the package instead of step 4. Otherwise:
 
 1. Stop every instance with `wsm --shutdown`.
 2. Delete instances you imported with `wsm --unregister <instance>` (this deletes the instance and its disk).
 3. Delete Orchard's data folder (this deletes the default macOS disk) and configuration folder, using the paths in [Where is the macOS disk stored?](#where-is-the-macos-disk-stored) and [Where is the configuration file?](#where-is-the-configuration-file).
-4. Remove the launchers: on Windows, the Start Menu folder `Orchard macOS Apps`; on Linux, the `wsm-*.desktop` entries in `~/.local/share/applications`.
-5. On Windows, if you ran `wsm register-shell`, remove the Explorer handlers it added under `HKEY_CURRENT_USER\Software\Classes` (the `Orchard.MacDiskImage`, `Orchard.MacPackage` and `Orchard.MacAppBundle` types, and the `.dmg`, `.pkg` and `.app` associations pointing to them).
-6. Delete the install folder (`%LOCALAPPDATA%\wsm-rs\bin` on Windows, or `wsm` and `wsmd` from `~/.local/bin` on Linux) and remove it from your `PATH`. The Linux installer may have added a `PATH` line to your shell profile.
+4. Run `wsm self uninstall`. It removes `wsm` and `wsmd` from the install folder (`%LOCALAPPDATA%\wsm-rs\bin` on Windows, `~/.local/bin` on Linux), Orchard's launchers and, on Windows, the Explorer handlers of `wsm register-shell`. On Windows it also removes the folder from your `PATH`; the Linux installer may have added a `PATH` line to your shell profile, which you remove yourself. See [Uninstall](install/install.md#uninstall).
 
 QEMU and OVMF packages you installed from your Linux distribution are not removed; uninstall them with your package manager if nothing else needs them.
 

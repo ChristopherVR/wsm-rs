@@ -622,6 +622,7 @@ pub async fn cmd_import(name: &str, install_dir: &Path, file: &Path, in_place: b
                     cfg.vm.memory_mb = exported.vm.memory_mb;
                     cfg.vm.display_resolution = exported.vm.display_resolution;
                     cfg.vm.network_mode = exported.vm.network_mode;
+                    cfg.vm.mac_address = exported.vm.mac_address;
                     cfg.compositor = exported.compositor;
                 }
                 let _ = std::fs::remove_file(&manifest);

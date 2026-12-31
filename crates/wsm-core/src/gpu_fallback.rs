@@ -48,6 +48,18 @@ pub enum GpuFloor {
     Below(String),
 }
 
+/// reims-vgpu's QEMU refuses Linux before 7.2, where huge guest pages reach the GPU malformed.
+pub fn kernel_too_old(release: &str) -> bool {
+    let mut v = release.trim().split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().ok());
+    matches!((v.next().flatten(), v.next().flatten()), (Some(major), Some(minor)) if (major, minor) < (7, 2))
+}
+
+/// The running Linux kernel's release when [`kernel_too_old`]; `None` on other hosts.
+pub fn refused_kernel() -> Option<String> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    kernel_too_old(&release).then(|| release.trim().to_string())
+}
+
 /// What decided the graphics, for `wsm doctor` / `wsm gpu info` and the daemon log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphicsDecision {
@@ -281,6 +293,15 @@ mod tests {
         assert_eq!(c(K::Reims, true, &below, &fallen_back()), Reims);
         let d = choose_graphics(K::Reims, true, &below, &none);
         assert!(d.reason.contains("forced"), "{}", d.reason);
+    }
+
+    #[test]
+    fn knows_kernels_reims_vgpu_refuses() {
+        assert!(kernel_too_old("6.6.87.2-microsoft-standard-WSL2"));
+        assert!(kernel_too_old("7.1.9-arch1-1\n"));
+        assert!(!kernel_too_old("7.2.0"));
+        assert!(!kernel_too_old("8.0-rc1"));
+        assert!(!kernel_too_old("unknown"));
     }
 
     #[test]

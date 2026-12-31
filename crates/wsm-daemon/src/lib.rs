@@ -14,6 +14,7 @@ pub mod control;
 pub mod host_bridge;
 pub mod host_desktop;
 pub mod service;
+pub mod session_end;
 
 pub use control::{
     ControlAuth, DaemonRequest, DaemonResponse, Rejection, control_token_path, load_or_create_control_token,
@@ -23,4 +24,4 @@ pub use host_bridge::{
     HostBridgeConfig, HostBridgeHandle, ROOTS_TTL, RootsProvider, serve_host_bridge,
     start_host_bridge,
 };
-pub use service::WsmDaemon;
+pub use service::{StandsStill, UserNotices, WsmDaemon};

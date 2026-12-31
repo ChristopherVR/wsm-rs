@@ -50,6 +50,17 @@ wsm mount-host     # same as: wsm --mount
 
 It prints the result as JSON, including an error message if the bridge was not reachable. Mounting needs `wsmd` running and `orchard-agent` installed (see [Install Orchard](install/install.md)). The first time, macOS asks whether the agent may access network volumes: click **Allow**.
 
+### Desktop, Documents and Downloads
+
+After mounting the share, `wsmd` puts links to your host folders in the macOS home folder: **Windows Desktop**, **Windows Documents** and **Windows Downloads** (**Linux Desktop** and so on on a Linux host). Open them in Finder's home folder, or in an Open or Save dialog.
+
+- The folders are the ones your host reports (Windows Known Folders, XDG user directories), so a folder redirected to OneDrive or another drive is followed.
+- A folder macOS cannot see gets no link: for example one on a network path without a drive letter, or, with `drives = false`, one outside your shared folders.
+- Each link is made once. A link you delete stays deleted, and anything already in your macOS home folder under that name is left alone. A link is not updated if you later move the host folder. To have Orchard make a link again, delete it and the file of the same name in `~/Library/Application Support/Orchard/host-folder-links` in macOS, then restart macOS.
+- No links are made with `[automount] enabled = false`.
+- Orchard does not add them to Finder's sidebar, because macOS has no built-in command for that. To add one, drag it to **Favorites** in the sidebar.
+- macOS's own Desktop, Documents and Downloads, and where apps save by default, are unchanged.
+
 ### Shared folders and read-only shares
 
 Add `[[shared_folders]]` entries to `wsm.toml` to expose extra host folders under their own names. A file written by `wsm init` already contains the `host-home` entry; add yours after it:

@@ -4,8 +4,11 @@ mod cli_help;
 mod agent_client;
 mod airdrop;
 mod apple_id;
+mod app_check;
 mod awake;
 mod browser;
+#[cfg(any(windows, target_os = "linux", test))]
+mod corners;
 mod wsl_store;
 mod gpu_check;
 #[cfg(any(windows, target_os = "linux"))]
@@ -34,6 +37,7 @@ mod redact;
 mod rfb;
 mod selfinstall;
 mod shell;
+mod update_check;
 mod usb;
 mod viewer;
 mod window_sync;
@@ -766,6 +770,18 @@ async fn send_with_startup_retries(config: &WsmConfig, req: &DaemonRequest) -> R
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // The daemon outlives this command. In the terminal's own console or process group, closing
+    // the terminal or a later Ctrl+C there would end it.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let _ = cmd.spawn();
 
     // Wait briefly for the daemon control plane to come online
@@ -839,6 +855,62 @@ fn gpu_driver_updated_text() -> &'static str {
     tr!("The graphics driver of this PC was updated while macOS ran, so heavy GPU work in Mac apps can fail. Run `wsm stop`, then `wsm start`.")
 }
 
+/// Tell the user of this PC something from the daemon, which has no console: macOS's app windows
+/// only show a picture that stands still.
+fn tell_user(message: &str) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
+        };
+        let text = windows::core::HSTRING::from(message);
+        // The message waits for the user, and the daemon goes on.
+        std::thread::spawn(move || unsafe {
+            MessageBoxW(None, &text, windows::core::w!("Orchard"), MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let args = ["--urgency=critical", "--app-name=Orchard", "Orchard", message];
+        if let Ok(mut child) = std::process::Command::new("notify-send").args(args).spawn() {
+            std::thread::spawn(move || child.wait());
+        }
+    }
+}
+
+/// Before macOS starts: say when it leaves the PC little memory. The start goes on.
+fn note_short_memory(config: &WsmConfig) {
+    use wsm_core::preflight::{SHARED_GRAPHICS_MB, memory_now, memory_short_at_start};
+    let (guest, free) = (config.vm.memory_mb, memory_now().0);
+    // Asking for the GPU starts its driver, so only where the answer matters.
+    if !memory_short_at_start(guest, SHARED_GRAPHICS_MB, free) {
+        return;
+    }
+    let caps = detect_host_capabilities();
+    // WSL has memory of its own.
+    if caps.hypervisor == wsm_core::HypervisorKind::WslKvm {
+        return;
+    }
+    if memory_short_at_start(guest, 0, free) {
+        eprintln!("{}", tr!("Note: macOS takes {} MB of memory, and only {} MB are free. Your PC may get slow. Close some programs, or give macOS less with `wsm resources --memory`.", guest, free));
+    } else if config.gpu.backend != wsm_core::config::GpuBackendKind::Basic
+        && wsm_hypervisor::reims_runtime_installed(config, caps.hypervisor)
+        && starts_on_integrated_gpu(config)
+    {
+        eprintln!("{}", tr!("Note: macOS takes {} MB of memory and up to {} MB more for its graphics, and only {} MB are free. Your PC may get slow. Close some programs, or give macOS less with `wsm resources --memory`.", guest, SHARED_GRAPHICS_MB, free));
+    }
+}
+
+/// Whether macOS will use reims-vgpu on a GPU that shares the PC's memory.
+fn starts_on_integrated_gpu(config: &WsmConfig) -> bool {
+    use wsm_core::gpu_fallback::{GpuFallbackState, GraphicsChoice, choose_graphics_with};
+    let vk = probe_vulkan_with(i18n::format_message);
+    let state = GpuFallbackState::load(&config.gpu_state_path());
+    vk.selected().is_some_and(|gpu| gpu.device_type == "integrated")
+        && choose_graphics_with(config.gpu.backend, true, &vk.floor(), &state, i18n::format_message).choice
+            == GraphicsChoice::Reims
+}
+
 /// Exit code of a `wsm stop` that had to cut macOS's power.
 const EXIT_CUT_OFF: i32 = 3;
 
@@ -873,6 +945,9 @@ async fn wait_for_guest_reply(
         }
         VmState::Stopped => {
             eprintln!("{}", messages().start);
+            if st.backend != VmBackendKind::InProcessSimulator {
+                note_short_memory(config);
+            }
             Some(DaemonRequest::StartVm { gui: false })
         }
         VmState::Running | VmState::Starting => None,
@@ -892,6 +967,7 @@ async fn wait_for_guest_reply(
     let mut next_status = 5;
     let mut next_report = 60;
     eprintln!("{}", messages().waiting);
+    let signed_out_probe = agent.clone();
     let mut probes = agent_client::BootProbes::new(agent, purpose);
     let wait = async {
         loop {
@@ -922,9 +998,13 @@ async fn wait_for_guest_reply(
             }
         }
     };
-    timeout(Duration::from_secs(limit), wait).await.map_err(|_| {
-        anyhow::anyhow!("{}", tr!("orchard-agent did not answer within {} seconds. Check `wsm status` or `wsm view --no-wait`.", limit))
-    })?
+    if let Ok(result) = timeout(Duration::from_secs(limit), wait).await {
+        return result;
+    }
+    if tokio::task::spawn_blocking(move || agent_client::agent_port_closed(&signed_out_probe)).await? {
+        anyhow::bail!("{}", tr!("macOS is running, but orchard-agent did not answer within {} seconds. Usually nobody is signed in: macOS is at the login window. Sign in with `wsm login` or in `wsm view`, then run `wsm autologin --user <name>` so that macOS signs in by itself at the next start. If you are already signed in, run `wsm agent bootstrap`.", limit));
+    }
+    anyhow::bail!("{}", tr!("orchard-agent did not answer within {} seconds. Check `wsm status` or `wsm view --no-wait`.", limit))
 }
 
 async fn ensure_guest_reply(config: &WsmConfig, status: Option<VmStatusReport>) -> Option<ReadyGuest> {
@@ -1269,7 +1349,17 @@ async fn run(cli: Cli) -> Result<()> {
             headless,
             simulator,
         } => {
+            let disk_image = config.vm.disk_image.clone();
             let daemon = WsmDaemon::new(config, simulator, headless);
+            daemon.set_notices(wsm_daemon::UserNotices {
+                ending: tr!("Shutting macOS down safely").to_string(),
+                stands_still: Box::new(move |why| {
+                    tell_user(&match why {
+                        wsm_daemon::StandsStill::DiskFull => disk_full_text(&disk_image),
+                        wsm_daemon::StandsStill::HypervisorFailed => hypervisor_failed_text().to_string(),
+                    })
+                }),
+            });
             if simulator {
                 daemon.vm.start().await?;
                 daemon.connect_guest().await?;
@@ -1331,6 +1421,12 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::Init { write_opencore } => cmd_init(&config, &cfg_path, write_opencore).await,
         Commands::Start { gui, win_frame } => {
+            if guest_status(&config).await.is_ok_and(|st| {
+                st.state == wsm_hypervisor::VmState::Stopped
+                    && st.backend != wsm_hypervisor::VmBackendKind::InProcessSimulator
+            }) {
+                note_short_memory(&config);
+            }
             let resp = send_or_autostart(&config, &DaemonRequest::StartVm { gui }).await?;
             print_response(resp);
             if gui {
@@ -1406,6 +1502,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Status { json } => {
+            let _notice = update_check::ReleaseNotice::start(&config, json);
             if !json
                 && let Ok(Some(setup)) = wsm_core::setup_state::load(&config.data_dir())
                 && !setup.is_ready()
@@ -1475,18 +1572,29 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Apps { sync_shortcuts } => {
             // Resume an idle-paused VM (or start a stopped one) like `wsm exec` does.
             if let Some(reply) = ensure_guest_reply(&config, initial_status).await
-                && let Ok(guest_apps) = reply.agent.list_installed_apps()
+                && let Ok(mut guest_apps) = reply.agent.list_installed_apps()
                 && !guest_apps.is_empty()
             {
+                let arm_only = wsm_integration::shortcuts::apple_silicon_only(&reply.agent, &guest_apps);
                 // With --sync-shortcuts only the sync summary is printed.
                 if !sync_shortcuts {
                     println!("{}", tr!("Installed macOS applications ({}):", guest_apps.len()));
                     for app in &guest_apps {
+                        let note = if arm_only.contains(&app.path) {
+                            format!("  [{}]", tr!("Apple silicon only: cannot run on this macOS"))
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "  - {:<24} {:<36} v{:<10} {}",
+                            "  - {:<24} {:<36} v{:<10} {}{note}",
                             app.name, app.bundle_id, app.version, app.path
                         );
                     }
+                } else if !arm_only.is_empty() {
+                    // No launchers for apps that cannot start; the sync removes those an earlier one wrote.
+                    let names: Vec<&str> = guest_apps.iter().filter(|a| arm_only.contains(&a.path)).map(|a| a.name.as_str()).collect();
+                    println!("{}", tr!("Left out {} apps built only for Apple silicon, which this macOS cannot run: {}", names.len(), names.join(", ")));
+                    guest_apps.retain(|a| !arm_only.contains(&a.path));
                 }
                 #[cfg(target_os = "linux")]
                 if sync_shortcuts {
@@ -1497,6 +1605,7 @@ async fn run(cli: Cli) -> Result<()> {
                         &guest_apps,
                         &reply.agent,
                         &exe,
+                        &launcher_instance(),
                     )?;
                     println!(
                         "{}", tr!("Synced {} launchers into {}", report.created_or_updated, report.target_dir.display()));
@@ -2123,6 +2232,9 @@ fn cmd_doctor(config: &WsmConfig) -> Result<()> {
     {
         println!("  {}", tr!("warning: Linux keeps time by {} instead of the CPU's own clock (TSC), usually because it found that clock unreliable. macOS can then restart over and over with a kernel panic. A BIOS/UEFI update of the PC often helps.", clock));
     }
+    if let Some(cpu) = wsm_core::preflight::check_avx2_with(wsm_core::preflight::host_has_avx2(), i18n::format_message) {
+        println!("  {}", tr!("warning: {}", cpu.detail));
+    }
     println!(
         "{}", tr!("  Apple SMC key:      {}", i18n::translate(&wsm_core::smc_key::smc_key_status())));
     println!(
@@ -2202,6 +2314,7 @@ fn program_available(prog: &Path) -> bool {
 /// qemu-img. Prints every check; fails on a failed check unless `force`.
 fn install_preflight(
     config: &WsmConfig,
+    release: MacOsRelease,
     disk_gb: u32,
     recovery_dir: &Path,
     qemu_img: &Path,
@@ -2220,6 +2333,12 @@ fn install_preflight(
         recovery_cached,
         i18n::format_message,
     );
+    if release != MacOsRelease::Monterey {
+        checks.extend(wsm_core::preflight::check_avx2_with(
+            wsm_core::preflight::host_has_avx2(),
+            i18n::format_message,
+        ));
+    }
     checks.push(if program_available(qemu_img) {
         PreflightCheck {
             name: "qemu-img",
@@ -2289,6 +2408,9 @@ fn print_graphics_choice(
     let d = choose_graphics_with(config.gpu.backend, installed, &vk.floor(), &state, i18n::format_message);
     println!(
         "{}", tr!("  Graphics:           {} ([gpu] backend = \"{}\": {})", i18n::translate(d.choice.label()), config.gpu.backend.as_str(), d.reason));
+    if installed && let Some(problem) = wsm_gpu::vulkan_probe::udmabuf_problem_with(i18n::format_message) {
+        println!("  {}", tr!("warning: {}", problem));
+    }
     if state.device_losses > 0 {
         let policy = if config.uses_macos27() {
             tr!("macOS 27 stops after three GPU retries")
@@ -2450,7 +2572,7 @@ async fn cmd_install_os(
 
     // Preflight before anything is downloaded: a host that cannot run macOS should find out in
     // seconds, not after a long download.
-    install_preflight(&config, disk_gb, &recovery_dir, &qemu_img, opts.force)?;
+    install_preflight(&config, release, disk_gb, &recovery_dir, &qemu_img, opts.force)?;
 
     std::fs::create_dir_all(&recovery_dir)?;
     std::fs::create_dir_all(&img_dir)?;
@@ -2952,14 +3074,31 @@ async fn provision_opencore(config: &mut WsmConfig, rebuild: bool) -> Result<()>
         println!(
             "{}", tr!("Building the OpenCore boot image from OpenCorePkg {} (acidanthera, BSD-3-Clause)...", OPENCORE_VERSION));
     }
+    let new_mac = !rebuild && is_new_machine(&configured, &opencore_image_target(&configured), &config.vm.disk_image);
     let status = ensure_opencore_image(&configured, &opencore_cache_dir(), rebuild, config.vm.hide_hypervisor, config.reims_guest_kexts())
         .await
         .context(tr!("could not provision the OpenCore boot image"))?;
     if status.built {
         println!("{}", tr!("  OpenCore Image:   {} (built)", status.path.display()));
+        if new_mac {
+            config.vm.mac_address = wsm_integration::MachineIdentity::from_image(&status.path)
+                .map(|id| id.rom.map(|b| format!("{b:02x}")).join(":"));
+        }
     }
     config.vm.opencore_image = status.path;
     Ok(())
+}
+
+/// Whether there is no Mac here yet: no boot image, whose identity a new one would keep, and no
+/// disk that macOS is installed on (below 2 GiB, as QEMU's install media rule has it). Only such
+/// a machine gets a network address of its own.
+fn is_new_machine(configured: &Path, target: &Path, disk: &Path) -> bool {
+    !configured.is_file()
+        && !target.is_file()
+        && std::fs::metadata(disk).map_or_else(
+            |e| e.kind() == std::io::ErrorKind::NotFound,
+            |m| m.len() < 2 << 30,
+        )
 }
 
 fn cmd_gpu_bench(config: &WsmConfig, shader_count: usize, width: u32, height: u32) -> Result<()> {
@@ -3197,6 +3336,7 @@ fn create_windows_app_shortcut(app: &str, include_desktop: bool, agent_addr: &st
             include_desktop,
             &agent,
             &exe,
+            &launcher_instance(),
         )? {
             println!("{}", tr!("Created launcher: {}", path.display()));
         }
@@ -3225,22 +3365,36 @@ fn windows_start_menu_dir() -> Option<PathBuf> {
 }
 
 /// The arguments that make a launcher open this instance, and the name it carries after the app's.
-#[cfg(target_os = "windows")]
-fn shortcut_instance() -> (String, String) {
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn shortcut_instance() -> (Vec<String>, String) {
     let name = INSTANCE_NAME.get().cloned().unwrap_or_else(wsl::default_instance);
     let config = CONFIG_PATH.get().cloned().unwrap_or_else(default_config_path);
     shortcut_selection(&name, &config)
 }
 
-#[cfg(target_os = "windows")]
-fn shortcut_selection(name: &str, config: &Path) -> (String, String) {
+/// This instance as its `.desktop` launchers know it.
+#[cfg(target_os = "linux")]
+fn launcher_instance() -> wsm_integration::linux_launchers::LauncherInstance {
+    let (select, label) = shortcut_instance();
+    let key = match select.first().map(String::as_str) {
+        Some("--config") => select[1].clone(),
+        _ => label.clone(),
+    };
+    wsm_integration::linux_launchers::LauncherInstance { key, label, select }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn shortcut_selection(name: &str, config: &Path) -> (Vec<String>, String) {
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect();
     if config == default_config_path() {
-        let select = if wsl::default_instance().eq_ignore_ascii_case("macOS") { "" } else { "--instance macOS " };
-        (select.into(), "macOS".into())
+        let default = wsl::default_instance().eq_ignore_ascii_case("macOS");
+        (if default { Vec::new() } else { args(&["--instance", "macOS"]) }, "macOS".into())
     } else if config == wsl::instance_config_path(name) {
-        (format!("--instance {name} "), name.to_string())
+        (args(&["--instance", name]), name.to_string())
     } else {
-        (format!("--config \"{}\" ", config.display()), "macOS".into())
+        // A launcher does not start in the folder this command runs in.
+        let config = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
+        (args(&["--config", &config.display().to_string()]), "macOS".into())
     }
 }
 
@@ -3268,6 +3422,7 @@ fn create_windows_app_shortcuts(
         std::fs::create_dir_all(&start_menu)?;
         let mut created = Vec::new();
         let (select, suffix) = shortcut_instance();
+        let select: String = select.iter().map(|a| if a.contains(' ') { format!("\"{a}\" ") } else { format!("{a} ") }).collect();
         for app in apps {
             let label = app_shortcut_label(app);
             let ico = app_icon_ico_path(app);
@@ -3310,22 +3465,10 @@ fn sync_windows_shortcuts(apps: &[String], agent_addr: &str) -> Result<()> {
     let created = create_windows_app_shortcuts(apps, false, agent_addr)?;
     let suffix = format!("({})", shortcut_instance().1);
     // Drop launchers for apps that are no longer installed in macOS.
-    let mut removed = 0usize;
-    if let Some(dir) = windows_start_menu_dir()
-        && let Ok(entries) = std::fs::read_dir(&dir)
-    {
-        for e in entries.flatten() {
-            let p = e.path();
-            let is_lnk = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"));
-            // Another instance's launchers end in its own name.
-            let own = p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
-                s.ends_with(&suffix) || (suffix == "(macOS)" && !s.ends_with(')'))
-            });
-            if is_lnk && own && !created.contains(&p) && std::fs::remove_file(&p).is_ok() {
-                removed += 1;
-            }
-        }
-    }
+    let desktops = wsm_integration::win_shell::LauncherDirs::current().map(|d| d.desktops).unwrap_or_default();
+    let removed = windows_start_menu_dir().map_or(0, |dir| {
+        wsm_integration::win_shell::remove_stale_shortcuts(&dir, &desktops, &suffix, &created)
+    });
     // Versions before 0.1.3 wrote icon-less .cmd launchers into "WSM macOS Apps".
     if let Some(dir) = windows_start_menu_dir()
         && let Some(legacy) = dir.parent().map(|p| p.join("WSM macOS Apps"))
@@ -3679,6 +3822,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_mac_with_no_boot_image_and_no_installed_disk_is_new() {
+        let dir = std::env::temp_dir().join(format!("wsm-new-mac-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (image, disk) = (dir.join("OpenCore.img"), dir.join("macos.qcow2"));
+        let new = || super::is_new_machine(&image, &image, &disk);
+        assert!(new(), "nothing there yet");
+        let file = std::fs::File::create(&disk).unwrap();
+        assert!(new(), "an empty disk");
+        file.set_len(2 << 30).unwrap();
+        assert!(!new(), "macOS is on the disk");
+        file.set_len(0).unwrap();
+        std::fs::write(&image, b"img").unwrap();
+        assert!(!new(), "an existing boot image");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn shutdown_or_crash_ends_a_pending_launch() {
         use super::check_boot_state;
         use wsm_hypervisor::VmState::*;
@@ -3820,17 +3980,21 @@ mod human_duration_tests {
     }
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
 mod shortcut_tests {
     use super::*;
 
     #[test]
     fn launchers_open_the_instance_they_were_made_for() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(shortcut_selection("macOS", &default_config_path()).1, "macOS");
         assert_eq!(
             shortcut_selection("lab", &wsl::instance_config_path("lab")),
-            ("--instance lab ".to_string(), "lab".to_string())
+            (args(&["--instance", "lab"]), "lab".to_string())
         );
-        assert_eq!(shortcut_selection("macOS", Path::new(r"D:\my vm\wsm.toml")).0, r#"--config "D:\my vm\wsm.toml" "#);
+        let own = std::env::temp_dir().join("my vm").join("wsm.toml");
+        assert_eq!(shortcut_selection("macOS", &own).0, args(&["--config", &own.display().to_string()]));
+        // Launchers start in another folder.
+        assert!(Path::new(&shortcut_selection("macOS", Path::new("wsm.toml")).0[1]).is_absolute());
     }
 }

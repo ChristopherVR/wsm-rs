@@ -29,7 +29,7 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--pty-exec" 
 // `ORCHARD_AGENT_PORT` overrides the listen port (used for side-by-side testing) and
 // `ORCHARD_AGENT_NO_PORT_MIRROR=1` disables host localhost port mirroring.
 
-let agentVersion = "2.2.3"
+let agentVersion = "2.2.4"
 let agentProtocol = 2
 let defaultAgentPort: UInt16 = 47901
 /// When this agent process started (Unix seconds). Reported by `ping` and `version` so the
@@ -601,6 +601,14 @@ func isAttachedModalDialog(_ child: WinInfo, parent: WinInfo) -> Bool {
         return false
     }
     if child.w < 320 || child.h < 240 {
+        return true
+    }
+    // A wide list hanging from the parent's toolbar (Safari's address bar suggestions).
+    // A window with a title of its own is a document.
+    if (child.title.isEmpty || child.title == child.owner)
+        && child.x >= parent.x - 2 && child.y >= parent.y && child.y - parent.y <= 140
+        && child.x + child.w <= parent.x + parent.w + 2 && child.y + child.h <= parent.y + parent.h + 2
+        && child.w * child.h * 2 < parent.w * parent.h {
         return true
     }
     if child.w <= 760 && child.h <= 640 {

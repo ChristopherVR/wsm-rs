@@ -2,6 +2,7 @@
 //! and overlay layers, scaled desktop presentation, damage mapping, and the pixel
 //! classifiers ported from the Windows viewer (menu bar span, title-bar drag zones).
 
+use crate::corners::Corner;
 use crate::rfb::{Framebuffer, Rect};
 
 /// A 1:1 layer: window rectangle `dst` shows guest pixels starting at `(src_x, src_y)`.
@@ -234,15 +235,16 @@ impl Placed {
 }
 
 /// Set every pixel of `region` opaque (alpha 0xFF in the top byte, as ARGB8888 surfaces
-/// expect) and cut the window's four corners to radius `radius` with anti-aliased,
+/// expect) and cut the window's four corners to `corner` (a plain number is a circular
+/// radius) with anti-aliased,
 /// premultiplied coverage (same geometry as the Windows viewer's DirectComposition path).
-pub fn finish_alpha(dst: &mut [u32], dst_w: u32, dst_h: u32, region: Rect, radius: u32) {
-    finish_alpha_in(dst, dst_w, dst_h, region, Rect::new(0, 0, dst_w, dst_h), radius);
+pub fn finish_alpha(dst: &mut [u32], dst_w: u32, dst_h: u32, region: Rect, corner: impl Into<Corner>) {
+    finish_alpha_in(dst, dst_w, dst_h, region, Rect::new(0, 0, dst_w, dst_h), corner);
 }
 
 /// [`finish_alpha`] for a rounded rectangle `shape` inside the buffer: only pixels of
 /// `region` inside `shape` are touched, so padding around it keeps its (transparent) value.
-pub fn finish_alpha_in(dst: &mut [u32], dst_w: u32, dst_h: u32, region: Rect, shape: Rect, radius: u32) {
+pub fn finish_alpha_in(dst: &mut [u32], dst_w: u32, dst_h: u32, region: Rect, shape: Rect, corner: impl Into<Corner>) {
     if dst.len() < dst_w as usize * dst_h as usize {
         return;
     }
@@ -258,11 +260,12 @@ pub fn finish_alpha_in(dst: &mut [u32], dst_w: u32, dst_h: u32, region: Rect, sh
             *p |= 0xFF00_0000;
         }
     }
-    let r = radius.min(shape.w / 2).min(shape.h / 2);
+    let kept = corner.into().kept_mask(shape.w as usize, shape.h as usize);
+    let (n, mask) = (kept.0, &kept.1);
+    let r = n as u32;
     if r == 0 {
         return;
     }
-    let rf = r as f64;
     let (sx0, sy0, sx1, sy1) = (shape.x, shape.y, shape.right(), shape.bottom());
     // Corner squares as (x0, y0, mirror_x, mirror_y): coverage is computed in top-left
     // orientation and mirrored into the other three corners.
@@ -280,9 +283,7 @@ pub fn finish_alpha_in(dst: &mut [u32], dst_w: u32, dst_h: u32, region: Rect, sh
             let ly = if my { sy1 - 1 - y } else { y - sy0 };
             for x in i.x..i.right() {
                 let lx = if mx { sx1 - 1 - x } else { x - sx0 };
-                let dx = rf - lx as f64 - 0.5;
-                let dy = rf - ly as f64 - 0.5;
-                let cov = (rf + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                let cov = mask[ly as usize * n + lx as usize];
                 if cov >= 1.0 {
                     continue;
                 }

@@ -5,11 +5,14 @@ services:
       dockerfile: Dockerfile
     container_name: orchard-wsm
     restart: unless-stopped
+    # Time for macOS to shut down on `docker compose stop` (Docker's own limit is 10 s).
+    stop_grace_period: 60s
     # The default command below runs the simulator smoke test, which needs no devices. For a real
     # macOS guest, uncomment these (Linux hosts only) and remove --simulator from `command`.
     # devices:
     #   - /dev/kvm:/dev/kvm   # hardware virtualization (KVM)
     #   - /dev/dri:/dev/dri   # GPU passthrough for Vulkan
+    #   - /dev/udmabuf:/dev/udmabuf   # reims-vgpu only (`sudo modprobe udmabuf` on the host)
     # iPhone / iPad passthrough (Linux hosts): also mount /dev/bus/usb (see volumes) and let the
     # container open USB device nodes, including ones created when a phone re-enumerates.
     # device_cgroup_rules:

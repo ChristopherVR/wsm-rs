@@ -11,7 +11,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetSystemMetrics, LWA_ALPHA, MB_ICONERROR, MB_SETFOREGROUND, MSG,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetSystemMetrics, LWA_ALPHA, MB_ICONERROR, MB_ICONINFORMATION, MB_SETFOREGROUND, MSG,
     MessageBoxW, PM_REMOVE, PeekMessageW, SM_CXSCREEN, SM_CYSCREEN, SendMessageW, SetLayeredWindowAttributes,
     TranslateMessage, WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
@@ -40,6 +40,17 @@ pub fn begin(app: &str) {
 /// The app's window is there.
 pub fn opened() {
     OPENED.store(true, Ordering::SeqCst);
+}
+
+/// Tell a shortcut's user something, while the viewer goes on behind the message.
+pub fn notice(message: &str) {
+    opened();
+    if FROM_SHORTCUT.load(Ordering::SeqCst) {
+        let text = HSTRING::from(message);
+        std::thread::spawn(move || unsafe {
+            MessageBoxW(None, &text, w!("Orchard"), MB_ICONINFORMATION | MB_SETFOREGROUND);
+        });
+    }
 }
 
 /// Show an error that would otherwise go to a console nobody sees.

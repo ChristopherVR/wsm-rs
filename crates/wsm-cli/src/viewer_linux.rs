@@ -60,13 +60,11 @@ use crate::viewer::{
     ChildWindowRole, MenuFocus, PopupWin, ViewerOptions, app_popups, classify_same_app_child, compute_desktop_initial_size,
     select_primary_window_index,
 };
+use crate::corners::{Corner, Surface};
 use compose::{CaptionHit, CleanCache, Layer, Placed, Scene, Viewport};
 use keymap::WheelAccumulator;
 
 const BACKGROUND: u32 = 0x0000_0000;
-/// Corner radius of seamless app windows and of popup menus (physical px, as on Windows).
-const WINDOW_RADIUS: u32 = 12;
-const POPUP_RADIUS: u32 = 8;
 /// Distance past the window edge (left button held) that turns a macOS drag into a host drag.
 const DRAG_OUT_MARGIN: f64 = 6.0;
 /// Borderless edge band (physical px) that starts a host-side resize.
@@ -247,8 +245,8 @@ struct HostWin {
     full: bool,
     history: VecDeque<Vec<Rect>>,
     shown: bool,
-    /// Corner radius of the last presented frame.
-    radius: u32,
+    /// Corners of the last presented frame.
+    radius: Corner,
 }
 
 /// A same-app popup placed relative to the main window's client origin.
@@ -256,6 +254,7 @@ struct HostWin {
 struct PopupPlace {
     id: u32,
     menubar_child: bool,
+    layer: i32,
     place: Placed,
 }
 
@@ -274,6 +273,8 @@ fn x11_popup_position(origin: PhysicalPosition<i32>, place: &Placed) -> Physical
 struct PopupSurface {
     id: u32,
     place: Placed,
+    layer: i32,
+    menubar_child: bool,
     dirty: bool,
     kind: PopupKind,
 }
@@ -284,6 +285,9 @@ struct App {
     agent: Option<AgentClient>,
     vnc_addr: String,
     is_seamless: bool,
+    /// Major macOS version of the guest, if the agent told it, and its pixels per point.
+    macos: Option<u32>,
+    density: u32,
     is_child: bool,
     proxy: EventLoopProxy<UserEvent>,
     shared: Arc<Shared>,
@@ -455,6 +459,13 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
         }
     }
 
+    if initial_crop.is_none()
+        && opts.window_id.is_none()
+        && let (Some(app_name), Some(ag)) = (&opts.seamless_app, &agent)
+    {
+        crate::app_check::no_window(ag, app_name)?;
+    }
+
     // Connect to the QEMU RFB server (shared session, so other viewers stay connected).
     let rfb_opts = rfb_options_for(&opts.vnc_addr);
     let mut session = None;
@@ -514,6 +525,8 @@ pub fn run_viewer_with_options_linux(mut opts: ViewerOptions) -> Result<()> {
         vnc_addr: opts.vnc_addr.clone(),
         agent: agent.clone(),
         is_seamless,
+        macos: is_seamless.then(|| crate::agent_client::guest_macos_major(opts.agent_addr.as_deref())).flatten(),
+        density: crate::agent_client::display_density(opts.agent_addr.as_deref().filter(|_| is_seamless), fb_w),
         is_child,
         proxy: proxy.clone(),
         shared: Arc::clone(&shared),
@@ -719,7 +732,7 @@ impl App {
             full: true,
             history: VecDeque::new(),
             shown: false,
-            radius: 0,
+            radius: Corner::SQUARE,
         });
         self.request_redraw();
         Ok(())
@@ -736,15 +749,15 @@ impl App {
         softbuffer::Surface::new(ctx, Rc::clone(window)).map_err(|e| anyhow::anyhow!("softbuffer surface: {e}"))
     }
 
-    /// Corner radius for the main window right now.
-    fn window_radius(&self) -> u32 {
+    /// Corners of the main window right now.
+    fn window_radius(&self) -> Corner {
         let Some(hw) = &self.win else {
-            return 0;
+            return Corner::SQUARE;
         };
         if !self.alpha_ok || hw.window.is_maximized() || hw.window.fullscreen().is_some() {
-            0
+            Corner::SQUARE
         } else {
-            WINDOW_RADIUS
+            Corner::of(self.macos, Surface::Window, self.density, false)
         }
     }
 
@@ -786,6 +799,7 @@ impl App {
             Placed::new((dx, dy), (p.x as i64, p.y as i64, p.w as i64, p.h as i64), fb).map(|place| PopupPlace {
                 id: p.id,
                 menubar_child: p.menubar_child,
+                layer: p.layer,
                 place,
             })
         };
@@ -994,7 +1008,7 @@ impl App {
         }
         drop(fb);
         vdebug!(
-            "present {w}x{h} age={age} regions={} radius={radius} centre=0x{:08x}",
+            "present {w}x{h} age={age} regions={} radius={radius:?} centre=0x{:08x}",
             regions.len(),
             buffer.get((h / 2 * w + w / 2) as usize).copied().unwrap_or(0)
         );
@@ -1210,6 +1224,8 @@ impl App {
                 self.popup_surfaces.push(PopupSurface {
                     id: p.id,
                     place: p.place,
+                    layer: p.layer,
+                    menubar_child: p.menubar_child,
                     dirty: true,
                     kind,
                 });
@@ -1255,10 +1271,12 @@ impl App {
         let fb_arc = Arc::clone(&self.fb);
         let fb = fb_arc.lock().unwrap_or_else(|e| e.into_inner());
         let alpha_ok = self.alpha_ok;
+        let (macos, density) = (self.macos, self.density);
         let Some(ps) = self.popup_surfaces.get_mut(idx) else {
             return;
         };
         ps.dirty = false;
+        let corner = Corner::of(macos, Surface::popup(ps.layer, ps.menubar_child), density, false);
         let (w, h) = (ps.place.w, ps.place.h);
         let full = Rect::new(0, 0, w, h);
         let scene = Scene {
@@ -1281,7 +1299,7 @@ impl App {
                 };
                 compose::compose_1to1(&mut buf, w, h, full, &fb, &scene);
                 if alpha_ok {
-                    compose::finish_alpha(&mut buf, w, h, full, POPUP_RADIUS);
+                    compose::finish_alpha(&mut buf, w, h, full, corner);
                 }
                 let _ = buf.present();
             }
@@ -1312,7 +1330,7 @@ impl App {
                     }
                 };
                 compose::compose_1to1(buf, bw, bh, buf_rect, &fb, &scene);
-                compose::finish_alpha_in(buf, bw, bh, buf_rect, content, POPUP_RADIUS);
+                compose::finish_alpha_in(buf, bw, bh, buf_rect, content, corner);
                 p.presenter.present(ctx, &[buf_rect]);
             }
         }

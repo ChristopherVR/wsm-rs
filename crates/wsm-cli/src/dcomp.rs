@@ -9,6 +9,7 @@
 //! - Geometric premultiplied-alpha corner clipping so macOS rounded corners blend smoothly
 //!   onto the Windows desktop with zero wallpaper bleed-through.
 
+use crate::corners::Corner;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows_numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct3D::{
@@ -474,8 +475,8 @@ impl DCompSurface {
 }
 
 /// Set opaque alpha (255) on BGRA pixels and clip all four corners geometrically with smooth
-/// premultiplied anti-aliasing (matching `mxhm11cr/WSM`'s `round_window_pixels`).
-pub fn apply_opaque_and_round_corners(pixels: &mut [u8], width: usize, height: usize, radius: f64) {
+/// premultiplied anti-aliasing (after `mxhm11cr/WSM`'s `round_window_pixels`, see [`Corner`]).
+pub fn apply_opaque_and_round_corners(pixels: &mut [u8], width: usize, height: usize, corner: Corner) {
     if width == 0 || height == 0 || pixels.len() < width * height * 4 {
         return;
     }
@@ -483,16 +484,11 @@ pub fn apply_opaque_and_round_corners(pixels: &mut [u8], width: usize, height: u
     for px in pixels[..width * height * 4].as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
-    let radius = radius.clamp(0.0, (width.min(height) as f64) / 2.0);
-    if radius < 1.0 {
-        return;
-    }
-    let extent = radius.ceil() as usize;
-    for y in 0..extent {
-        for x in 0..extent {
-            let dx = radius - (x as f64) - 0.5;
-            let dy = radius - (y as f64) - 0.5;
-            let coverage = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+    let kept = corner.kept_mask(width, height);
+    let (n, mask) = (kept.0, &kept.1);
+    for y in 0..n {
+        for x in 0..n {
+            let coverage = mask[y * n + x];
             if coverage >= 1.0 {
                 continue;
             }
@@ -524,7 +520,7 @@ mod tests {
             p[2] = 200;
             p[3] = 0; // BGRX zero alpha from VNC
         }
-        apply_opaque_and_round_corners(&mut px, w, h, 12.0);
+        apply_opaque_and_round_corners(&mut px, w, h, Corner::from(12));
         // Corner pixel (0,0) is transparent
         assert_eq!(px[3], 0);
         assert_eq!(px[0], 0);

@@ -300,6 +300,7 @@ pub(crate) struct PopupWin {
     pub w: u32,
     pub h: u32,
     pub menubar_child: bool,
+    pub layer: i32,
 }
 
 /// The menu strip is a crop of the guest's global menu bar. A poll that
@@ -357,7 +358,7 @@ pub(crate) fn app_popups(
         } else {
             continue;
         };
-        popups.push(PopupWin { id: w.id, x: w.x, y: w.y, w: w.w, h: w.h, menubar_child });
+        popups.push(PopupWin { id: w.id, x: w.x, y: w.y, w: w.w, h: w.h, menubar_child, layer: w.layer });
     }
     popups
 }
@@ -462,6 +463,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     use windows::core::HSTRING;
 
     use crate::agent_client::AgentClient;
+    use crate::corners::{Corner, Surface};
     use crate::dcomp::{DCompDevice, DCompSurface, apply_opaque_and_round_corners};
     use crate::input_steps::{SHIFT_L, Scroll, Step, TYPED_REPEAT, Wheel, cancel_drag, typed_char};
 
@@ -556,6 +558,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         } else {
             None
         };
+    if initial_crop.is_none()
+        && opts.window_id.is_none()
+        && let (Some(app_name), Some(ag)) = (&opts.seamless_app, &agent)
+    {
+        crate::app_check::no_window(ag, app_name)?;
+    }
 
     // Connect to QEMU loopback RFB/VNC server with TCP_NODELAY
     let mut stream = None;
@@ -610,6 +618,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     // Everything but the picture itself is in macOS points, as macOS reports its windows.
     let density = crate::agent_client::display_density(opts.agent_addr.as_deref(), init_px_w);
     let (init_w, init_h) = (init_px_w / density, init_px_h / density);
+    // macOS 26 rounds its windows more.
+    let macos = opts.seamless_app.as_ref().and_then(|_| crate::agent_client::guest_macos_major(opts.agent_addr.as_deref()));
     let name_len =
         u32::from_be_bytes([init_hdr[20], init_hdr[21], init_hdr[22], init_hdr[23]]) as usize;
     let mut name_buf = vec![0u8; name_len];
@@ -710,6 +720,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         overlay_origins: Mutex<HashMap<isize, (CropRect, bool)>>,
         menubar_click_at: Mutex<Option<Instant>>,
         is_seamless: bool,
+        /// Major macOS version of the guest, if the agent told it.
+        macos: Option<u32>,
         borderless: bool,
         use_dcomp: bool,
         /// Guest framebuffer (width, height) packed with `pack_dims`, readable without
@@ -1089,6 +1101,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         overlay_origins: Mutex::new(HashMap::new()),
         menubar_click_at: Mutex::new(None),
         is_seamless,
+        macos,
         borderless: !opts.windows_frame,
         use_dcomp,
         fb_dims: AtomicU64::new(pack_dims(init_w, init_h)),
@@ -1970,6 +1983,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         source: CropRect,
         damage: CropRect,
         scratch: &mut Vec<u8>,
+        (macos, surface): (Option<u32>, Surface),
     ) {
         if !repaint_overlay(overlay.presented, source, damage) {
             return;
@@ -2012,7 +2026,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             return;
         }
         if let Some(dev) = dcomp_dev {
-            apply_opaque_and_round_corners(scratch, cw, ch, 8.0 * density as f64);
+            apply_opaque_and_round_corners(scratch, cw, ch, Corner::of(macos, surface, density as u32, true));
             if overlay.surf.is_none() {
                 overlay.surf = dev.create_surface(hwnd, cw as u32, ch as u32);
             }
@@ -2256,12 +2270,12 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
 
         // 1. Hardware D3D11 + DXGI Flip-Sequential + DirectComposition GPU path!
         if let Some(dev) = dcomp_dev {
-            let radius = if !shared.is_seamless || zoomed {
-                0.0
+            let corner = if !shared.is_seamless || zoomed {
+                Corner::SQUARE
             } else {
-                12.0 * density as f64
+                Corner::of(shared.macos, Surface::Window, density as u32, true)
             };
-            apply_opaque_and_round_corners(scratch, src_w as usize, src_h as usize, radius);
+            apply_opaque_and_round_corners(scratch, src_w as usize, src_h as usize, corner);
 
             let (offset_x, offset_y, scale_x, scale_y) = if shared.is_seamless && !zoomed {
                 // One point per window unit, never stretched (right-anchored on left-edge drags).
@@ -4696,6 +4710,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             source,
                             damage,
                             &mut overlay_scratch,
+                            (shared.macos, Surface::Other),
                         );
                     }
                 }
@@ -4750,7 +4765,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                     }
                 }
                 if let Ok(p) = main_presenter.lock() {
-                    present_overlay_crop(ov, p.dev.as_ref(), &fb, source, damage, &mut overlay_scratch);
+                    present_overlay_crop(ov, p.dev.as_ref(), &fb, source, damage, &mut overlay_scratch, (shared.macos, Surface::Other));
                 }
                 if !ov.visible {
                     ov.visible = true;
@@ -4850,6 +4865,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                             source,
                             damage,
                             &mut overlay_scratch,
+                            (shared.macos, Surface::popup(pop.layer, pop.menubar_child)),
                         );
                     }
                 }
@@ -5243,6 +5259,15 @@ pub(crate) fn classify_same_app_child(
             return ChildWindowRole::OwnedOverlayModal;
         }
         return ChildWindowRole::DetachedWindow;
+    }
+
+    // A wide list or popover hanging from the parent's toolbar (Safari's address bar
+    // suggestions, WSM #162). As a window of its own it took the focus and a taskbar button.
+    let in_toolbar_list = cx0 >= px0 - 2 && cy0 >= py0 && cx1 <= px1 + 2 && cy1 <= py1 + 2 && cy0 - py0 <= 140;
+    // A window with a title of its own is a document (macOS reports the app's name without one).
+    let untitled = child.title.is_empty() || child.title == child.owner;
+    if child_above_parent && child.layer == 0 && untitled && in_toolbar_list && child_area * 2 < parent_area {
+        return ChildWindowRole::InPlaceModal;
     }
 
     // 2. Standard macOS modal sheets and dialogs (e.g. App Store "Stay up to date with
@@ -5961,7 +5986,7 @@ mod tests {
 
     #[test]
     fn popup_clips_all_four_edges_and_skips_invisible_windows() {
-        let mut p = PopupWin { id: 1, x: -30, y: -15, w: 210, h: 95, menubar_child: false };
+        let mut p = PopupWin { id: 1, x: -30, y: -15, w: 210, h: 95, menubar_child: false, layer: 0 };
         assert!(p.clip_to_frame(160, 70));
         assert_eq!((p.x, p.y, p.w, p.h), (0, 0, 160, 70));
         assert!(!PopupWin { x: -160, ..p }.clip_to_frame(160, 70));
@@ -5971,7 +5996,7 @@ mod tests {
 
     #[test]
     fn popup_projection_matches_letterboxed_app_and_input() {
-        let p = PopupWin { id: 1, x: 200, y: 150, w: 200, h: 100, menubar_child: false };
+        let p = PopupWin { id: 1, x: 200, y: 150, w: 200, h: 100, menubar_child: false, layer: 0 };
         let crop = (100, 50, 800, 600);
         let client = (1600, 900);
         let (x, y, w, h) = p.client_rect(PresentLayout::Fit, client, crop);
@@ -5992,7 +6017,7 @@ mod tests {
 
     #[test]
     fn fractional_scale_keeps_adjacent_popup_edges_together() {
-        let p = PopupWin { id: 1, x: 9, y: 12, w: 101, h: 80, menubar_child: false };
+        let p = PopupWin { id: 1, x: 9, y: 12, w: 101, h: 80, menubar_child: false, layer: 0 };
         let next = PopupWin { id: 2, x: 110, ..p };
         let project = |popup: PopupWin| popup.client_rect(PresentLayout::Fit, (1000, 750), (0, 0, 800, 600));
         let (x, _, width, _) = project(p);
@@ -6059,7 +6084,7 @@ mod tests {
         ];
         let popups = super::app_popups(&windows, &windows[3], true, 25, false);
         assert_eq!(popups, [PopupWin {
-            id: 43, x: 402, y: 330, w: 210, h: 90, menubar_child: false,
+            id: 43, x: 402, y: 330, w: 210, h: 90, menubar_child: false, layer: 101,
         }]);
     }
 
@@ -6151,6 +6176,24 @@ mod tests {
             classify_same_app_child(&code2, &code1, true),
             ChildWindowRole::DetachedWindow
         );
+    }
+
+    #[test]
+    fn wide_toolbar_list_stays_in_its_window() {
+        let safari = mk(540, "Safari", "Safari", 100, 25, 1600, 1000, 0);
+        let list = mk(541, "Safari", "", 300, 80, 1000, 420, 0);
+        assert_eq!(classify_same_app_child(&list, &safari, true), ChildWindowRole::InPlaceModal);
+        let named = mk(541, "Safari", "Safari", 300, 80, 1000, 420, 0);
+        assert_eq!(classify_same_app_child(&named, &safari, true), ChildWindowRole::InPlaceModal);
+        // A smaller document over a larger one.
+        let document = mk(541, "Safari", "Notes.pdf", 300, 80, 1000, 420, 0);
+        assert_eq!(classify_same_app_child(&document, &safari, true), ChildWindowRole::DetachedWindow);
+        // Too low under the toolbar, or half the window: a window of its own.
+        let low = mk(542, "Safari", "", 300, 200, 1000, 420, 0);
+        assert_eq!(classify_same_app_child(&low, &safari, true), ChildWindowRole::DetachedWindow);
+        let large = mk(543, "Safari", "", 150, 80, 1500, 700, 0);
+        assert_eq!(classify_same_app_child(&large, &safari, true), ChildWindowRole::DetachedWindow);
+        assert_eq!(classify_same_app_child(&list, &safari, false), ChildWindowRole::DetachedWindow);
     }
 
     #[test]

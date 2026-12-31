@@ -52,7 +52,7 @@ To build reims-vgpu yourself instead:
 3. On Windows, if the macOS disk is inside WSL (`\\wsl.localhost\...`), copy it to a Windows folder and point `disk_image` at the copy: reims-vgpu runs on Windows, and reading the disk through WSL is slow.
 4. Check with `wsm gpu info`, then `wsm start`.
 
-On Linux, reims-vgpu needs kernel 7.2 or newer: its QEMU refuses older ones, where large guest memory pages reach the GPU malformed.
+On Linux, reims-vgpu needs kernel 7.2 or newer: its QEMU refuses older ones, where large guest memory pages reach the GPU malformed. There the GPU check fails, so `auto` starts macOS with basic graphics; `backend = "reims"` still forces the GPU. It also needs `/dev/udmabuf` open for your user: see [Install on Linux hosts](install/linux-hosts.md#for-gpu-acceleration-reims-vgpu).
 
 `--from <dir>` and `--qemu <dir>` name a reims-vgpu source folder and QEMU folder elsewhere. `--from` also takes an unpacked release, whose QEMU is used unless `--qemu` names another. Run the command again after each update of reims-vgpu: the QEMU and the macOS drivers must come from the same version. `wsm gpu install --remove` undoes the install: basic graphics, and the boot image without the kexts.
 
@@ -106,7 +106,7 @@ Supply a dedicated lab root, an explicit lab configuration, and **each** active 
 | `reims` | `reims-vgpu` whenever it is installed, even when the check fails or a fallback is recorded. |
 | `basic` | Basic graphics (VMware SVGA), never the host GPU. |
 
-**The GPU check.** `reims-vgpu` needs a GPU with Vulkan 1.3 and the `shaderInt64` feature (Intel Iris Xe, for example, lacks it; a GeForce GT 730 only has Vulkan 1.2). `wsmd` creates a Vulkan instance, lists every physical GPU (also on hybrid laptops whose driver answers with `VK_INCOMPLETE`), and passes when at least one real GPU meets both; a CPU renderer such as llvmpipe never does.
+**The GPU check.** `reims-vgpu` needs a GPU with Vulkan 1.3 and the `shaderInt64` feature (Intel Iris Xe, for example, lacks it; a GeForce GT 730 only has Vulkan 1.2). `wsmd` creates a Vulkan instance, lists every physical GPU (also on hybrid laptops whose driver answers with `VK_INCOMPLETE`), and passes when at least one real GPU meets both; a CPU renderer such as llvmpipe never does. On Linux it also fails on a kernel older than 7.2.
 
 On Linux, your user must also be able to open the GPU's render node (`/dev/dri/renderD128`). Sitting at the PC, most distributions allow it. Over SSH, or on others, the driver finds no GPU, or only the CPU renderer, and `wsm doctor` and `wsm gpu info` name the group to join, usually `render`:
 

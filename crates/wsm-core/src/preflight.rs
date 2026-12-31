@@ -208,6 +208,31 @@ fn check_hypervisor_with(f: &HypervisorFacts, msg: FormatMessage) -> PreflightCh
     }
 }
 
+/// Whether this x86 CPU has AVX2. macOS 13 and later panic at their first process without it.
+/// `true` on other CPUs, which this check says nothing about.
+pub fn host_has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        true
+    }
+}
+
+/// The failure for installing macOS 13 or later on a CPU without AVX2.
+pub fn check_avx2_with(has_avx2: bool, msg: FormatMessage) -> Option<PreflightCheck> {
+    (!has_avx2).then(|| {
+        PreflightCheck::new(
+            "CPU",
+            CheckStatus::Fail,
+            msg("this CPU has no AVX2, which macOS 13 and later need to start", &[]),
+            Some(msg("Install macOS 12 (`wsm install-os --macos monterey`), or use a PC whose CPU has AVX2.", &[])),
+        )
+    })
+}
+
 /// Whether any check failed (the install must not start without `--force`).
 pub fn has_failures(checks: &[PreflightCheck]) -> bool {
     checks.iter().any(|c| c.status == CheckStatus::Fail)
@@ -268,6 +293,16 @@ pub fn memory_now() -> (u64, u64) {
     let avail = sys.available_memory() / MIB;
     let swap_free = sys.free_swap() / MIB;
     (avail, avail + swap_free)
+}
+
+/// The most host memory macOS's graphics take beside macOS's own on a GPU without memory of its
+/// own (measured by reims-vgpu).
+pub const SHARED_GRAPHICS_MB: u64 = 2560;
+
+/// Whether starting a macOS with `guest_mb` of memory, and `graphics_mb` beside it, leaves the PC
+/// less than 2 GiB of the `available_mb` it has free now.
+pub fn memory_short_at_start(guest_mb: u64, graphics_mb: u64, available_mb: u64) -> bool {
+    available_mb < guest_mb + graphics_mb + 2048
 }
 
 /// Linux: whether `/dev/kvm` exists and cannot be opened read-write by this user.
@@ -413,6 +448,22 @@ mod tests {
         for good in ["tsc", "kvm-clock", "hyperv_clocksource_tsc_page", "arch_sys_counter"] {
             assert!(!clock_is_untrusted(good), "{good}");
         }
+    }
+
+    #[test]
+    fn graphics_count_where_they_make_memory_short() {
+        assert!(!memory_short_at_start(8192, 0, 10_240));
+        assert!(memory_short_at_start(8192, 0, 10_239));
+        assert!(memory_short_at_start(8192, SHARED_GRAPHICS_MB, 12_799));
+        assert!(!memory_short_at_start(8192, SHARED_GRAPHICS_MB, 12_800));
+    }
+
+    #[test]
+    fn only_a_cpu_without_avx2_fails() {
+        assert_eq!(check_avx2_with(true, render), None);
+        let check = check_avx2_with(false, render).unwrap();
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert!(check.detail.contains("macOS 13") && check.fix.unwrap().contains("monterey"));
     }
 
     #[test]

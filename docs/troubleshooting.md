@@ -193,11 +193,21 @@ You can also pause and resume by hand with `wsm pause` and `wsm resume`.
 
 ### macOS stands still because the drive is full
 
-On Linux, and with QEMU in WSL 2, QEMU stops macOS when the drive that holds the macOS disk image has no space left. `wsm status` says so. Free some space on that drive: Orchard lets macOS go on where it was within about a minute, and macOS does not notice the failed write. If you stop macOS instead, unsaved work is lost.
+On Linux, and with QEMU in WSL 2, QEMU stops macOS when the drive that holds the macOS disk image has no space left. `wsm status` says so. Free some space on that drive: Orchard lets macOS go on where it was within about a minute, and macOS does not notice the failed write. A message on your desktop says so too when it happens (on Linux through `notify-send`). If you stop macOS instead, unsaved work is lost.
 
 ### macOS stands still because the hypervisor could not go on
 
 KVM (Linux, WSL 2) or the Windows Hypervisor Platform can fail to run macOS any further. macOS then stands still for good, and `wsm status` says so. Run `wsm stop`, which closes QEMU at once because macOS can no longer shut down, then `wsm start`. Unsaved work is lost. If it happens again, run `wsm diagnostics`: the end of `qemu.log` in it says what the hypervisor reported.
+
+### Shutting the PC down while macOS runs
+
+When you shut down or restart the PC, or sign out, Orchard first asks macOS to shut down and gives it about 30 seconds. An unsaved document can hold macOS up, and is lost when the time is over, so save your work in Mac apps first. `wsm --shutdown` beforehand waits longer.
+
+- **Windows** shows `Shutting macOS down safely` meanwhile. **Shut down anyway** cuts macOS's power.
+- **Linux**: systemd ends everything that is left after a time of its own. Most distributions wait 45 seconds or more; with only 10 (CachyOS), macOS can still lose its power. Run `wsm --shutdown` first there.
+- **Docker** waits 10 seconds by default. The `docker-compose.yml` in the repository sets 60 (`stop_grace_period`); with `docker stop`, use `docker stop -t 60`.
+
+A `wsmd` that you started by hand with `wsm daemon` does the same when you press Ctrl+C. Do not close its window on Windows instead: Windows then ends `wsmd` after 5 seconds, and macOS only shuts down if orchard-agent answers in that time. When nothing can ask macOS to shut down, for example during its installation, its power is cut.
 
 ### `wsm stop` says that macOS did not shut down
 
@@ -214,6 +224,8 @@ KVM (Linux, WSL 2) or the Windows Hypervisor Platform can fail to run macOS any 
 Most commands need `orchard-agent`, the helper inside macOS. Symptoms: `wsm status` shows `orchard-agent: not answering yet (macOS booting or signed out)`, or a command fails with `orchard-agent is not reachable at ...` or `macOS is not ready`.
 
 1. **macOS is still booting or at the login screen.** Wait for startup, then run `wsm login`. The agent can answer while the screen is locked. Orchard uses the saved password only for the matching active account on a registered instance with a private keyboard connection. A custom configuration, `--qmp-addr` or a TCP monitor requires you to supply the password. If the screen cannot be verified or sign-in times out, check `wsm view`. Orchard never retries a password automatically.
+
+   If you changed the account's password inside macOS, automatic login and Orchard's saved password still have the old one, and macOS stops at the login screen. Sign in with `wsm login --password <new>` (or in `wsm view`), then run `wsm autologin --password <new>`. Without `--password` it uses the old one again.
 2. **The agent was never installed.** Run `wsm agent bootstrap` and paste the printed command into Terminal in macOS (open the desktop with `wsm view`). The Command Line Tools must be installed first (`xcode-select --install`).
 3. **The agent is out of date or stopped.** Run `wsm agent install` (same as `wsm update`). It compiles the agent that matches your `wsm` version inside macOS and restarts it. If the agent does not come back within 60 seconds, read `/tmp/orchard-agent.log` in macOS.
 4. **Token mismatch.** The host and the agent share a token. If they disagree, commands fail with:

@@ -87,6 +87,20 @@ sudo usermod -aG kvm "$USER"
 
 If `/dev/kvm` does not exist, turn on virtualization in the BIOS or UEFI settings and load the KVM module for your CPU (`kvm_intel` or `kvm_amd`). `wsm doctor` reports whether KVM is available.
 
+## For GPU acceleration (reims-vgpu)
+
+These apply only with [`reims-vgpu`](../gpu.md) installed:
+
+- **Linux 7.2 or newer.** On an older kernel, `[gpu] backend = "auto"` starts macOS with basic graphics.
+- **`/dev/udmabuf`** open for your user, on every GPU. `wsm doctor`, `wsm gpu info` and `wsm gpu install` warn when it is not. If the device is missing, load its module, now and at each boot:
+
+  ```bash
+  sudo modprobe udmabuf
+  echo udmabuf | sudo tee /etc/modules-load.d/udmabuf.conf
+  ```
+
+  If it exists but you cannot open it, add yourself to the group that owns it (`ls -l /dev/udmabuf`, usually `kvm`), then sign out and in again. A desktop session may get access that an SSH session does not.
+
 ## Display: Wayland and X11
 
 `wsm` picks Wayland when `WAYLAND_DISPLAY` is set and X11 when `DISPLAY` is set. Each macOS app window is a normal top-level window, so it moves, stacks and appears in the task switcher like any other app.

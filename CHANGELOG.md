@@ -3,6 +3,43 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+None of these changes was tried with a running macOS yet. Each line says what was tested instead.
+
+### Added
+- Shutting down or restarting the PC, or signing out, first shuts macOS down (after WSM and reims-vgpu). Before, macOS lost its power. It gets about 30 seconds; Windows shows `Shutting macOS down safely` meanwhile, and `docker compose stop` now waits 60 seconds. When nothing can ask macOS, QEMU is closed. Tested with the messages Windows sends, a stand-in for QEMU on Linux, and a real QEMU that got Linux's signals; no PC was shut down.
+- A message on your desktop when macOS stands still because the drive is full or the hypervisor failed. Its windows only showed a frozen picture. When to show it is tested, not the message itself.
+- `wsm` says when little memory is free as macOS starts, and counts up to 2.5 GB for its graphics on integrated GPUs (after reims-vgpu). The rule is tested, not on such a PC.
+- `wsm status` says when a newer Orchard release is out and how to update. It asks GitHub at most once a day; turn it off with `[updates] check = false` or `WSM_NO_UPDATE_CHECK=1`. Tested without the network and with one real request.
+- Your PC's Desktop, Documents and Downloads folders are linked into your macOS home folder, when macOS can see them (after WSM). There are no Finder sidebar entries. The guest script was run with zsh on Linux.
+- When an app opens no window, Orchard says why: menu bar app, still loading, crashed, Apple silicon only, needs a newer macOS, or damaged (after WSM). Tested with stand-ins for macOS's tools.
+- When macOS is at the login window, app launches say so and how to sign in (after WSM). Tested with a stand-in for the agent port, not with a real login window.
+- Apps built only for Apple silicon are marked in `wsm apps` and get no launcher on Intel macOS (after WSM). The architecture check was not run.
+- Linux with reims-vgpu: `wsm doctor`, `wsm gpu info` and `wsm gpu install` warn when `/dev/udmabuf` cannot be opened, and say how to fix it (after reims-vgpu). Not tried with a real device or in Docker.
+- Installing macOS 13 or later on a CPU without AVX2 fails the preflight, and `wsm doctor` warns (after reims-vgpu). Not tried on such a CPU.
+- Windows: `wsm diagnostics` lists the GPU hangs Windows recorded (after reims-vgpu). The list is tested, not a whole diagnostics run.
+
+### Changed
+- On macOS 26 and earlier, Orchard once turns on **Install macOS updates**, to stop a repeating update screen (after WSM), and turns off automatic downloads, so that macOS does not update and restart by itself. Only the script text is tested.
+- Mac app windows no longer need `wsm trim` to behave: Orchard hides the Dock and desktop icons by itself, and once turns off widgets, click-to-reveal-desktop, Stage Manager, edge tiling, hot corners and window animations (after WSM). The script was run with stand-ins for macOS's commands.
+- Orchard turns off automatic App Store app updates once, and reduces transparency. Security data updates are left as they are. Only the script text is tested.
+- macOS 26 windows and menus get rounded corners shaped like macOS's own, on Windows and Linux (after WSM). Pixel tests only.
+- `wsm self uninstall` also removes Orchard's shortcuts and file associations, and syncing launchers on Linux removes those an earlier sync of the same instance made for apps you deleted. Tested with temporary folders and registry keys, not a full uninstall.
+- Newly set up Macs get their own network card address, matching their ROM, instead of the one every VM shared (after quickemu). Existing installs keep theirs. No new install was run.
+- The virtual USB controller has 7 USB 2 and 7 USB 3 ports instead of 8 and 8, because macOS does not see a 16th (after reims-vgpu). The QEMU command is tested.
+
+### Fixed
+- Closing the terminal in which you ran `wsm`, or pressing Ctrl+C there later, no longer ends Orchard's daemon and macOS with it. Tested on Windows by closing a terminal: 0.1.31's daemon ended, this one stays.
+- Wide Safari address bar suggestion lists stay in the Safari window (after WSM). Run `wsm agent bootstrap` so that tiling leaves them alone too. The viewer's rule is tested; the agent change was not compiled.
+- Linux with reims-vgpu on a kernel older than 7.2: `[gpu] backend = "auto"` starts macOS with basic graphics and says why, as reims-vgpu's QEMU refuses such a kernel. `reims` still forces the GPU.
+- Linux: launchers made for a named instance, or with `--config`, open that instance and carry its name. Before, they opened the default one, and two instances overwrote each other's. Sync once more with `wsm --instance <name> apps --sync-shortcuts`. The files are tested, not a click in a desktop.
+- `Last exit` in `wsm status` no longer shows reims-vgpu's notes about the guest clock.
+- An Owly that is too old for AirDrop is now reported as such. No released Owly works yet, and the docs say which source to build.
+
+### Documentation
+- Warnings about installing UsbDk (reports of Windows failing to boot), USB audio on Windows, two Liberator problems on macOS 27, shutting the PC down while macOS runs, changing the account's password inside macOS, and macOS updates possibly not being offered without reims-vgpu.
+
 ## [0.1.33] - 2026-12-30
 
 Neither change was tried with a running macOS.

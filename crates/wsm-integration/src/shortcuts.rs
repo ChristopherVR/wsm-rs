@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -6,6 +8,7 @@ use sha2::{Digest, Sha256};
 use wsm_core::config::write_file_atomically;
 use wsm_proto::MacAppInfo;
 
+use crate::agent::{AgentClient, InstalledGuestApp};
 use crate::apple_bundle::wrap_png_as_ico;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,7 +109,7 @@ pub fn sync_app_shortcuts(
 
 /// Keep existing IDs for ordinary ASCII names. Use a stable, bounded ASCII key for
 /// names that would otherwise collapse to the same ID after filtering.
-fn hashed_id(app: &str) -> String {
+pub(crate) fn hashed_id(app: &str) -> String {
     format!("u{:x}", Sha256::digest(app.as_bytes()))
 }
 
@@ -123,6 +126,52 @@ pub fn app_user_model_id(app: &str) -> String {
         "Orchard.macOS.App".to_string()
     } else {
         format!("Orchard.macOS.App.{clean}")
+    }
+}
+
+/// Whether `id` is an AppUserModelID Orchard gives to macOS apps.
+pub fn is_orchard_app_id(id: &str) -> bool {
+    id == "Orchard.macOS.App" || id.starts_with("Orchard.macOS.App.")
+}
+
+/// Whether a launcher that runs `exe` goes with the install in `install_dir`: it runs a program
+/// from there, one found on PATH by its bare name, or one that no longer exists. A launcher of
+/// another copy of `wsm` is left alone.
+pub fn launcher_goes_with(exe: &str, install_dir: &Path) -> bool {
+    let fold = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    // The same folder by another name: a relative path, or a home folder behind a link.
+    let same = |dir: &Path| {
+        fold(dir).trim_end_matches('/') == fold(install_dir).trim_end_matches('/')
+            || matches!((dir.canonicalize(), install_dir.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    };
+    let path = Path::new(exe);
+    !exe.contains(['/', '\\']) || path.parent().is_some_and(same) || !path.exists()
+}
+
+/// The `zsh` script behind [`apple_silicon_only`]: prints the apps in `$ORCHARD_APPS` whose
+/// executable has arm64 code and no x86_64 code. macOS 27 translates those, so it prints none.
+const ARCH_SCRIPT: &str = r#"
+[[ "$(uname -m)" == x86_64 && "$(sw_vers -productVersion | cut -d. -f1)" -lt 27 ]] || exit 0
+while IFS= read -r p; do
+  e=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$p/Contents/Info.plist" 2>/dev/null) || continue
+  [[ -n "$e" ]] || continue
+  a=$(file -b "$p/Contents/MacOS/$e" 2>/dev/null)
+  if [[ "$a" == *arm64* && "$a" != *x86_64* ]]; then print -r -- "$p"; fi
+done <<< "$ORCHARD_APPS"
+"#;
+
+/// The paths of the apps this macOS cannot run because they are built only for Apple silicon.
+/// Empty when macOS cannot be asked, so that no app is left out by mistake.
+pub fn apple_silicon_only(agent: &AgentClient, apps: &[InstalledGuestApp]) -> HashSet<String> {
+    let paths: Vec<&str> = apps.iter().map(|a| a.path.as_str()).collect();
+    let env = [("ORCHARD_APPS", paths.join("\n"))];
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    match agent.exec_shell_env(ARCH_SCRIPT, &env, Duration::from_secs(60)) {
+        Ok(r) if r.exit_code == 0 && !r.timed_out => r.stdout.lines().map(str::to_string).collect(),
+        _ => HashSet::new(),
     }
 }
 
@@ -205,6 +254,23 @@ mod identity_tests {
         }
         assert_ne!(app_icon_ico_path("A B"), app_icon_ico_path("A_B"));
         assert!(app_user_model_id(&"A".repeat(200)).len() <= 128);
+    }
+
+    #[test]
+    fn only_launchers_of_this_install_or_of_a_missing_one_go_with_it() {
+        let dir = std::env::temp_dir().join(format!("wsm-goes-{}", std::process::id()));
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("wsm"), "").unwrap();
+        let exe = |p: PathBuf| p.display().to_string();
+        assert!(launcher_goes_with("wsm", &dir));
+        assert!(launcher_goes_with(&exe(dir.join("wsm")), &dir));
+        assert!(launcher_goes_with(&exe(dir.join("gone").join("wsm")), &dir));
+        assert!(!launcher_goes_with(&exe(other.join("wsm")), &dir));
+        assert!(launcher_goes_with(&exe(other.join("wsm")), &dir.join("other").join("..").join("other")));
+        assert!(is_orchard_app_id(&app_user_model_id("Safari")));
+        assert!(!is_orchard_app_id("Orchard.macOS.Application"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
