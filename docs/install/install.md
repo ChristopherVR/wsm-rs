@@ -222,7 +222,7 @@ When the macOS Recovery for your release has no command-line installer, Orchard 
 
 macOS starts through the OpenCore boot loader. Orchard builds its boot image on your machine; nothing from Apple is included:
 
-1. It downloads the official OpenCorePkg 1.0.8 RELEASE zip from acidanthera's GitHub releases (BSD-3-Clause), checks its pinned SHA-256, and caches it in `runtime/opencore/` in the data folder.
+1. It downloads the official OpenCorePkg 1.0.9 RELEASE zip from acidanthera's GitHub releases (BSD-3-Clause), checks its pinned SHA-256, and caches it in `runtime/opencore/` in the data folder.
 2. It generates `config.plist` for the VM and checks it with OpenCore's own `ocvalidate`.
 3. It writes a GPT disk image with a FAT32 EFI partition to `runtime/firmware/OpenCore.img` in the data folder.
 

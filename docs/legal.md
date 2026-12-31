@@ -24,7 +24,7 @@ Since v0.1.3, every release download (`orchard-windows-x64.zip`, `orchard-linux-
 |---|---|---|
 | QEMU | GPL-2.0 (some parts LGPL-2.1 and others) | On Windows, the installer installs the official QEMU for Windows build (<https://qemu.weilnetz.de/w64/>) with `winget`; its publisher provides its source. On Linux and inside WSL 2, your distribution's package. |
 | OVMF / EDK2 UEFI firmware | BSD-2-Clause-Patent | Comes with QEMU for Windows (its `share` folder), or your distribution's OVMF package. |
-| [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) 1.0.8 | BSD-3-Clause | `wsm install-os` and `wsm setup` download the official release from acidanthera's GitHub (SHA-256 pinned) and build the OpenCore boot image on your machine. The OpenCorePkg license text is written into the image (`LICENSE-OpenCorePkg.txt`). You can also bring your own image (`wsm setup --opencore`). |
+| [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) 1.0.9 | BSD-3-Clause | `wsm install-os` and `wsm setup` download the official release from acidanthera's GitHub (SHA-256 pinned) and build the OpenCore boot image on your machine. The OpenCorePkg license text is written into the image (`LICENSE-OpenCorePkg.txt`). You can also bring your own image (`wsm setup --opencore`). |
 | `reims-vgpu` | See its project | Optional QEMU build with a vGPU device for Metal acceleration, installed separately. |
 | macOS | Apple's software license agreement | You download it from Apple's recovery servers (`wsm install-os`). Not included in Orchard. |
 
