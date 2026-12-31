@@ -43,7 +43,7 @@ release tag. This offer is valid for anyone who received the binaries.
 | Apple macOS 27.2 Kernel Debug Kit and macOS 27 IPSW | Apple software license agreement | Used only by `wsm macos27 build`: the user downloads the KDK from developer.apple.com and passes it with `--kdk`; Liberator downloads the IPSW inside the user's macOS. Not included in Orchard. |
 | `reims-vgpu` | See its project | Optional QEMU build with a vGPU device that provides Metal acceleration. Installed separately by the user. |
 | QEMU, OVMF / EDK2 | GPL-2.0 / BSD-2-Clause-Patent | Installed from their publishers (see above). |
-| [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) 1.0.8 (acidanthera) | BSD-3-Clause | Downloaded by `wsm setup` / `wsm install-os` at setup time from the official acidanthera GitHub release (SHA-256 pinned) to build the local OpenCore boot image. You can also bring your own image (`wsm setup --opencore`). Orchard does not redistribute it. The OpenCorePkg license text is written into the boot image (`LICENSE-OpenCorePkg.txt`) and the download cache. |
+| [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg) 1.0.9 (acidanthera) | BSD-3-Clause | Downloaded by `wsm setup` / `wsm install-os` at setup time from the official acidanthera GitHub release (SHA-256 pinned) to build the local OpenCore boot image. You can also bring your own image (`wsm setup --opencore`). Orchard does not redistribute it. The OpenCorePkg license text is written into the boot image (`LICENSE-OpenCorePkg.txt`) and the download cache. |
 
 ## Embedded data
 

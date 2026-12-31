@@ -18,21 +18,21 @@ use crate::guest_kexts::GuestKext;
 use crate::{efi_image, mac_serial};
 
 /// Pinned OpenCorePkg release.
-pub const OPENCORE_VERSION: &str = "1.0.8";
+pub const OPENCORE_VERSION: &str = "1.0.9";
 /// Official release archive of [`OPENCORE_VERSION`].
 pub const OPENCORE_RELEASE_URL: &str =
-    "https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-RELEASE.zip";
+    "https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.9/OpenCore-1.0.9-RELEASE.zip";
 /// SHA-256 of [`OPENCORE_RELEASE_URL`]; any other archive is refused.
 pub const OPENCORE_RELEASE_SHA256: &str =
-    "2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b";
+    "ea38bceaadd1cb15e492b521aa09d1cc26203f700216cba073907aa25302a52b";
 /// File name of the cached release archive.
-pub const OPENCORE_RELEASE_FILE: &str = "OpenCore-1.0.8-RELEASE.zip";
+pub const OPENCORE_RELEASE_FILE: &str = "OpenCore-1.0.9-RELEASE.zip";
 /// Size of the generated boot disk.
 pub const OPENCORE_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// Name of the OpenCorePkg license file written into the image and the cache.
 pub const OPENCORE_LICENSE_FILE: &str = "LICENSE-OpenCorePkg.txt";
 
-/// OpenCorePkg's license (BSD-3-Clause, `LICENSE.txt` of the 1.0.8 source tree). The release
+/// OpenCorePkg's license (BSD-3-Clause, `LICENSE.txt` of the 1.0.9 source tree). The release
 /// archive does not include it, so Orchard writes it next to the binaries it extracts.
 pub const OPENCORE_LICENSE: &str = "\
 OpenCorePkg (https://github.com/acidanthera/OpenCorePkg), BSD 3-Clause License
