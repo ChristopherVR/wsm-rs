@@ -3,7 +3,7 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
-## [Unreleased]
+## [0.1.36] - 2026-12-31
 
 ### Changed
 - New OpenCore boot images are built from OpenCorePkg 1.0.9 instead of 1.0.8. Existing images stay as they are; `wsm setup --rebuild-opencore` rebuilds one and keeps the Mac's identity. The image was built from the real release, but macOS was not started with it.
