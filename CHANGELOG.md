@@ -9,6 +9,7 @@ None of these changes was tried with a running macOS yet. Each line says what wa
 
 ### Added
 - Shutting down or restarting the PC, or signing out, first shuts macOS down (after WSM and reims-vgpu). Before, macOS lost its power. It gets about 30 seconds; Windows shows `Shutting macOS down safely` meanwhile, and `docker compose stop` now waits 60 seconds. When nothing can ask macOS, QEMU is closed. Tested with the messages Windows sends, a stand-in for QEMU on Linux, and a real QEMU that got Linux's signals; no PC was shut down.
+- Linux desktops with systemd: macOS gets 50 seconds to shut down even where the distribution allows only 10 (CachyOS), after reims-vgpu. Tested with systemd and a stand-in for QEMU.
 - A message on your desktop when macOS stands still because the drive is full or the hypervisor failed. Its windows only showed a frozen picture. When to show it is tested, not the message itself.
 - `wsm` says when little memory is free as macOS starts, and counts up to 2.5 GB for its graphics on integrated GPUs (after reims-vgpu). The rule is tested, not on such a PC.
 - `wsm status` says when a newer Orchard release is out and how to update. It asks GitHub at most once a day; turn it off with `[updates] check = false` or `WSM_NO_UPDATE_CHECK=1`. Tested without the network and with one real request.

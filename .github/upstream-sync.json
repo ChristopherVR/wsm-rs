@@ -31,11 +31,6 @@
       "unblocked_by": "The owner's test of the option with macOS. The weekly release 2026-12-28.5b25cbd has it."
     },
     {
-      "link": "https://github.com/steelbrain/reims-vgpu/commit/f55c84c1e",
-      "reason": "wsmd now shuts macOS down when the session ends, within about 40 s. reims-ctl also holds a Linux shutdown back with a logind lock while macOS runs, and gives its processes systemd limits of their own (d1fc2ab0f), which helps where systemd waits only 10 s (CachyOS). Orchard documents that case (docs/troubleshooting.md).",
-      "unblocked_by": "The owner's decision whether Orchard may refuse a Linux shutdown, and a test on desktops with systemd."
-    },
-    {
       "link": "https://github.com/quickemu-project/quickemu/commit/fd8dec1",
       "reason": "quickemu installs Cuprum, a Metal driver for macOS on virtio-gpu and Venus, on Linux 6.13 and later. It relaxes System Integrity Protection and breaks the system seal, and it would be a new dependency with a kext and boot changes.",
       "unblocked_by": "The owner's decision whether Orchard wants a second Metal driver for Linux hosts older than reims-vgpu's Linux 7.2."
@@ -109,11 +104,6 @@
       "link": "https://github.com/mxhm11cr/WSM/releases/tag/v0.2.9#back-to-tahoe",
       "reason": "WSM can boot macOS 26 again before `remove-26`. It changes which boot image starts, which cannot be tested without macOS 27.",
       "unblocked_by": "A working macOS 27 in Orchard."
-    },
-    {
-      "link": "https://github.com/steelbrain/reims-vgpu/issues/271",
-      "reason": "One report: reims-vgpu's QEMU on WHPX with vmware-svga hangs in the firmware. Orchard's automatic GPU fallback builds that configuration.",
-      "unblocked_by": "A boot with `[gpu] backend = \"basic\"` on Windows that reaches OpenCore."
     },
     {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/e2fb7b344",

@@ -1100,6 +1100,11 @@ impl WsmDaemon {
     /// Run the TCP control server accepting CLI requests concurrently, plus the idle
     /// auto-pause watchdog (`config.vm.idle_pause_secs > 0`) and localhost forwarding.
     pub async fn serve_control_plane(self: Arc<Self>) -> Result<()> {
+        // Before QEMU starts, which then ends up in the same scope.
+        #[cfg(target_os = "linux")]
+        if !self.simulator_mode {
+            crate::session_end::take_time_to_end().await;
+        }
         let idle_pause_secs = self.config.vm.idle_pause_secs;
         let idle_shutdown_secs = self.config.vm.idle_shutdown_secs;
         if idle_pause_secs > 0 && !self.simulator_mode {

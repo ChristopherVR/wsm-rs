@@ -204,7 +204,7 @@ KVM (Linux, WSL 2) or the Windows Hypervisor Platform can fail to run macOS any 
 When you shut down or restart the PC, or sign out, Orchard first asks macOS to shut down and gives it about 30 seconds. An unsaved document can hold macOS up, and is lost when the time is over, so save your work in Mac apps first. `wsm --shutdown` beforehand waits longer.
 
 - **Windows** shows `Shutting macOS down safely` meanwhile. **Shut down anyway** cuts macOS's power.
-- **Linux**: systemd ends everything that is left after a time of its own. Most distributions wait 45 seconds or more; with only 10 (CachyOS), macOS can still lose its power. Run `wsm --shutdown` first there.
+- **Linux**: started from a desktop with systemd, `wsmd` asks systemd for 50 seconds. Started from a text console or over SSH, it gets the distribution's own limit: mostly 45 seconds or more, but only 10 on CachyOS, where macOS can still lose its power. Run `wsm --shutdown` first there.
 - **Docker** waits 10 seconds by default. The `docker-compose.yml` in the repository sets 60 (`stop_grace_period`); with `docker stop`, use `docker stop -t 60`.
 
 A `wsmd` that you started by hand with `wsm daemon` does the same when you press Ctrl+C. Do not close its window on Windows instead: Windows then ends `wsmd` after 5 seconds, and macOS only shuts down if orchard-agent answers in that time. When nothing can ask macOS to shut down, for example during its installation, its power is cut.

@@ -26,6 +26,48 @@ pub async fn wait(_why: String, _busy: impl Fn() -> bool + Send + 'static) -> an
     Ok(SessionEnd { at_once: false })
 }
 
+/// Give `wsmd`, and the QEMU it starts, a systemd scope of their own. systemd kills what is left
+/// of a scope after a time that some distributions cut to 10 seconds, too few for macOS.
+/// Without systemd, or where it refuses, nothing changes.
+#[cfg(target_os = "linux")]
+pub async fn take_time_to_end() {
+    let group = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    if !wants_scope(&group) {
+        return;
+    }
+    let pid = std::process::id().to_string();
+    let scope = format!("orchard-{pid}.scope");
+    // macOS gets up to about 40 seconds (`end_session`), and Fedora's systemd gives the whole
+    // user session 60.
+    let limit = std::time::Duration::from_secs(50).as_micros().to_string();
+    let mut call = tokio::process::Command::new("busctl");
+    call.args(["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1"])
+        .args(["org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))"])
+        .args([scope.as_str(), "fail", "3"])
+        .args(["Description", "s", "Orchard (macOS)"])
+        .args(["PIDs", "au", "1", pid.as_str()])
+        .args(["TimeoutStopUSec", "t", limit.as_str(), "0"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(1), call.output()).await {
+        Ok(Ok(out)) if out.status.success() => tracing::info!(scope, "systemd gives macOS time to shut down"),
+        Ok(Ok(out)) => tracing::debug!("no systemd scope: {}", String::from_utf8_lossy(&out.stderr).trim()),
+        Ok(Err(e)) => tracing::debug!("no systemd scope: {e}"),
+        Err(_) => tracing::debug!("no systemd scope: systemd did not answer"),
+    }
+}
+
+/// Whether the process in `cgroup` (`/proc/self/cgroup`) should get a scope. Only one that the
+/// user's own systemd runs: moving one from an SSH login there would end macOS at the logout.
+/// Not one the user made a service, which has a limit of its own. Desktops start apps as `app-`
+/// services.
+#[cfg(target_os = "linux")]
+fn wants_scope(cgroup: &str) -> bool {
+    let Some(path) = cgroup.lines().find_map(|l| l.strip_prefix("0::")) else { return false };
+    let unit = path.rsplit('/').find(|part| part.ends_with(".scope") || part.ends_with(".service"));
+    path.contains("/user@") && unit.is_some_and(|u| u.ends_with(".scope") || u.starts_with("app-"))
+}
+
 /// Whether whoever started `wsmd` made it ignore `signal`.
 #[cfg(unix)]
 fn ignored(signal: i32) -> bool {
@@ -156,6 +198,25 @@ mod unix_tests {
         unsafe { libc::signal(libc::SIGWINCH, libc::SIG_IGN) };
         assert!(super::ignored(libc::SIGWINCH));
         unsafe { libc::signal(libc::SIGWINCH, libc::SIG_DFL) };
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_what_the_users_systemd_runs_gets_a_scope() {
+        let user = "0::/user.slice/user-1000.slice/user@1000.service";
+        for (group, wanted) in [
+            (format!("{user}/app.slice/app-org.gnome.Terminal.slice/vte-spawn-1.scope\n"), true),
+            (format!("{user}/app.slice/app-org.kde.konsole-1.scope/tab(2).scope"), true),
+            (format!("{user}/app.slice/app-Orchard.macOS.App.Safari@1.service"), true),
+            (format!("{user}/app.slice/my-wsmd.service"), false),
+            (user.to_string(), false),
+            ("0::/user.slice/user-1000.slice/session-3.scope".into(), false),
+            ("0::/system.slice/wsmd.service".into(), false),
+            ("0::/".into(), false),
+            ("4:memory:/user@1000.service/a.scope".into(), false),
+        ] {
+            assert_eq!(super::wants_scope(&group), wanted, "{group}");
+        }
     }
 }
 
