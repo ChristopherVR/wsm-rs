@@ -172,9 +172,9 @@ Dropped files are copies, not links: editing the copy in macOS does not change t
 
 ## Clipboard
 
-While at least one Orchard window (an app window or `wsm view`) is open, text you copy on either side can be pasted on the other. On Windows, Orchard checks for changes about every 350 ms and also syncs immediately when you press Ctrl+C, Ctrl+X or Ctrl+V in a macOS window. Files copied in Finder are offered to the host clipboard as well. Orchard remembers the last text it synced in each direction, so the two clipboards do not bounce the same text back and forth.
+While at least one Orchard window (an app window or `wsm view`) is open, text you copy on either side can be pasted on the other. On Windows, Orchard checks for changes about every 350 ms and also syncs immediately when you press Ctrl+C, Ctrl+X or Ctrl+V in a macOS window. Text you copy in a Windows app is read once the clipboard has been left alone for a second, or as soon as a macOS window is in front, so that pasting between Windows apps is not disturbed. Text that a password manager marks as private only goes to macOS when you press Ctrl+V in a macOS window. Files copied in Finder are offered to the host clipboard as well. Orchard remembers the last text it synced in each direction, so the two clipboards do not bounce the same text back and forth.
 
-On Linux the clipboard goes through Wayland data-control or X11 and can be turned off with `compositor.clipboard_sync = false` in `wsm.toml`. The Windows viewer currently syncs regardless of that setting.
+On Linux the clipboard goes through Wayland data-control or X11. `compositor.clipboard_sync = false` in `wsm.toml` turns the sync off on both systems.
 
 ## Linux differences
 

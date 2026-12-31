@@ -7,6 +7,8 @@ mod apple_id;
 mod app_check;
 mod awake;
 mod browser;
+#[cfg(any(windows, test))]
+mod clip_wait;
 #[cfg(any(windows, target_os = "linux", test))]
 mod corners;
 mod wsl_store;

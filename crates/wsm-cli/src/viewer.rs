@@ -463,6 +463,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     use windows::core::HSTRING;
 
     use crate::agent_client::AgentClient;
+    use crate::clip_wait::{CopyWait, HostClip};
     use crate::corners::{Corner, Surface};
     use crate::dcomp::{DCompDevice, DCompSurface, apply_opaque_and_round_corners};
     use crate::input_steps::{SHIFT_L, Scroll, Step, TYPED_REPEAT, Wheel, cancel_drag, typed_char};
@@ -3572,13 +3573,18 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     if clipboard_enabled && !is_child_viewer && let Some(ag_exp) = agent.clone() {
         let fb_exp = Arc::clone(&fb);
         let clip_bg = Arc::clone(&clip_sync);
+        let viewer_handle = hwnd.0 as isize;
         let copy_source = tracked_owner.as_deref()
             .filter(|owner| matches!(*owner, "ChatGPT" | "Codex"))
             .map(|_| (hwnd.0 as isize, Arc::clone(&shared), clipboard_config));
         std::thread::spawn(move || {
             // Initial handshake: seed macOS clipboard if Windows has text, otherwise record baseline
-            let init_win_seq = windows_clipboard_seq();
-            if let Some(wtxt) = read_windows_clipboard_text() {
+            let mut init_win_seq = windows_clipboard_seq();
+            let init_clip = peek_windows_clipboard();
+            if init_clip == HostClip::Busy {
+                init_win_seq = 0; // the loop below reads it
+            }
+            if let HostClip::Text(wtxt) = init_clip {
                 if !wtxt.is_empty()
                     && let Ok(mc) = ag_exp.set_clipboard_text(&wtxt)
                     && let Ok(mut st) = clip_bg.lock()
@@ -3592,18 +3598,30 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             }
 
             let mut last_file_poll = Instant::now() - Duration::from_secs(5);
+            let mut copy_wait = CopyWait::default();
             while !fb_exp.lock().unwrap_or_else(|e| e.into_inner()).closed {
                 std::thread::sleep(Duration::from_millis(350));
 
-                // 1. Windows -> macOS text change detection (lock-free sequence check)
+                // 1. Windows -> macOS text change detection (lock-free sequence check). The
+                // clipboard itself is opened only when no Windows program is likely to need it.
                 let cur_win_seq = windows_clipboard_seq();
                 let (prev_win_seq, prev_mac_cnt, prev_txt) = clip_bg
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or((0, -1, String::new()));
 
-                if cur_win_seq != prev_win_seq {
-                    if let Some(wtxt) = read_windows_clipboard_text()
+                let clip = if copy_wait.ready(
+                    cur_win_seq,
+                    prev_win_seq,
+                    Instant::now(),
+                    unsafe { GetForegroundWindow() }.0 as isize == viewer_handle,
+                ) {
+                    peek_windows_clipboard()
+                } else {
+                    HostClip::Busy
+                };
+                if clip != HostClip::Busy {
+                    if let HostClip::Text(wtxt) = clip
                         && !wtxt.is_empty()
                         && wtxt != prev_txt
                         && let Ok(new_mc) = ag_exp.set_clipboard_text(&wtxt)
@@ -5014,14 +5032,45 @@ fn windows_clipboard_seq() -> u32 {
 
 #[cfg(target_os = "windows")]
 fn read_windows_clipboard_text() -> Option<String> {
+    unsafe { if open_clipboard_retry() { take_open_clipboard_text() } else { None } }
+}
+
+/// The clipboard for the background sync: one try to open it, and only when it has text that its
+/// owner did not mark as private (password managers do).
+#[cfg(target_os = "windows")]
+fn peek_windows_clipboard() -> crate::clip_wait::HostClip {
+    use crate::clip_wait::HostClip;
+    use windows::Win32::System::DataExchange::{
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    };
+    use windows::core::w;
+
+    unsafe {
+        let private = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        // CF_UNICODETEXT = 13. Neither check opens the clipboard.
+        if IsClipboardFormatAvailable(13).is_err()
+            || (private != 0 && IsClipboardFormatAvailable(private).is_ok())
+        {
+            return HostClip::Nothing;
+        }
+        if OpenClipboard(None).is_err() {
+            return HostClip::Busy;
+        }
+        take_open_clipboard_text().map_or(HostClip::Nothing, HostClip::Text)
+    }
+}
+
+/// The text of the clipboard this thread has just opened, which is closed again.
+///
+/// # Safety
+/// The calling thread must have the clipboard open.
+#[cfg(target_os = "windows")]
+unsafe fn take_open_clipboard_text() -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData};
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 
     unsafe {
-        if !open_clipboard_retry() {
-            return None;
-        }
         let result = (|| {
             // CF_UNICODETEXT = 13
             let handle = GetClipboardData(13).ok()?;

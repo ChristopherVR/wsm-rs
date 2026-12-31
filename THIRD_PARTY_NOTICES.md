@@ -82,6 +82,9 @@ modified for Orchard, carry an attribution comment and remain under Apache-2.0 t
   (WSM `window_pixels.hpp` and `window_streamer.cpp`, #288, rewritten in Rust).
 - `crates/wsm-daemon/src/session_end.rs`: shutting macOS down when Windows ends the session (WSM
   `wsmd.cpp`, rewritten in Rust).
+- `crates/wsm-cli/src/clip_wait.rs` and the background clipboard sync in `viewer.rs`: waiting
+  before a new Windows clipboard is read, and leaving private text alone (WSM `services.cpp`,
+  #338, rewritten in Rust).
 - `crates/wsm-cli/src/app_check.sh`: finding out why an app opened no window (WSM
   `wsm-app-check.sh`, #155).
 - `crates/wsm-cli/src/viewer.rs` and `scripts/orchard-agent.swift`: telling a toolbar list from

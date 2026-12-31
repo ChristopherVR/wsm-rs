@@ -1,18 +1,28 @@
 {
   "about": "What the daily upstream review has already looked at. Commits, releases and issues newer than these are new.",
   "upstreams": {
-    "mxhm11cr/WSM": {"commit": "869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8", "release": "v0.2.9", "issues_updated": "2026-12-31T03:15:00Z"},
-    "steelbrain/reims-vgpu": {"commit": "2924cecdcda1e8cf6f8cffb8f0195a68fc2cc033", "release": "2026-12-28.5b25cbd", "issues_updated": "2026-12-31T03:15:00Z"},
-    "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-31T03:15:00Z"},
-    "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-31T03:15:00Z"},
-    "acidanthera/OpenCorePkg": {"commit": "e2fbd7cce93ce63d356705e774f2ad84fb4a436d", "release": "1.0.8", "issues_updated": "2026-12-31T03:15:00Z"},
-    "quickemu-project/quickemu": {"commit": "885aed2c832a005e93a41e0c0797d85565cd28d5", "release": "4.9.10", "issues_updated": "2026-12-31T03:15:00Z"},
-    "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2026-12-31T03:15:00Z"}
+    "mxhm11cr/WSM": {"commit": "48205ae2d843dc671c8a9fc8835622d227672b55", "release": "v0.3.0", "issues_updated": "2026-12-31T20:05:00Z"},
+    "steelbrain/reims-vgpu": {"commit": "2924cecdcda1e8cf6f8cffb8f0195a68fc2cc033", "release": "2026-12-28.5b25cbd", "issues_updated": "2026-12-31T20:05:00Z"},
+    "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-31T20:05:00Z"},
+    "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-31T20:05:00Z"},
+    "acidanthera/OpenCorePkg": {"commit": "f88f1704b6690ee544f0182ebfc9a957895f1b5d", "release": "1.0.9", "issues_updated": "2026-12-31T20:05:00Z"},
+    "quickemu-project/quickemu": {"commit": "885aed2c832a005e93a41e0c0797d85565cd28d5", "release": "4.9.10", "issues_updated": "2026-12-31T20:05:00Z"},
+    "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2026-12-31T20:05:00Z"}
   },
   "deferred": [
     {
+      "link": "https://github.com/mxhm11cr/WSM/pull/366",
+      "reason": "macOS translates the names of its own programs. orchard-agent now knows Notification Center, the Dock and the like by their files, but it still finds the windows of an app by its name, so an app with a translated name (Notes in Chinese) may not be found.",
+      "unblocked_by": "A macOS that is not in English to test with. Then match apps by bundle ID in orchard-agent.swift and viewer.rs."
+    },
+    {
+      "link": "https://github.com/mxhm11cr/WSM/releases/tag/v0.3.0#more-than-one-monitor",
+      "reason": "WSM opens Mac apps on the monitor with the pointer, the main one, or the last one. Orchard's Windows viewer always opens them in the middle of the main monitor. Monitors with different scaling could get windows of the wrong size.",
+      "unblocked_by": "A test on a Windows PC with two monitors of different scaling."
+    },
+    {
       "link": "https://github.com/mxhm11cr/WSM/issues/326",
-      "reason": "iPhone over UsbDk: macOS never gets the phone into the mode Finder and Xcode use. Orchard only documents it and shows a note (IOS_ON_WINDOWS_NOTE). WSM closed the issue on 2026-12-29. Its author wrote only \"Fixing it soon\" (2026-12-22), and no commit or release has a fix.",
+      "reason": "iPhone over UsbDk: macOS never gets the phone into the mode Finder and Xcode use. Orchard only documents it and shows a note (IOS_ON_WINDOWS_NOTE). WSM closed the issue on 2026-12-29. Its author wrote only \"Fixing it soon\" (2026-12-22), and no commit or release has a fix. v0.3.0 does not mention it, and users still report it on 2026-12-31.",
       "unblocked_by": "A public fix in WSM, reims-vgpu's QEMU or UsbDk. Then remove the note and the paragraph in docs/devices.md."
     },
     {
@@ -41,14 +51,9 @@
       "unblocked_by": "Someone times cold starts of macOS with and without it, and enters the numbers in CHANGELOG.md."
     },
     {
-      "link": "https://github.com/mxhm11cr/WSM/issues/338",
-      "reason": "Ctrl+V sometimes does nothing in Windows apps, perhaps because WSM opens the clipboard right after each copy. Orchard's windows look every 350 ms and could get in the way less often. The cause is not confirmed.",
-      "unblocked_by": "A confirmed cause or a fix in WSM. Then compare read_windows_clipboard_text in viewer.rs."
-    },
-    {
       "link": "https://github.com/mxhm11cr/WSM/pull/356",
-      "reason": "Setup tries a socket on the runtime's drive before it downloads macOS, as an NTFS drive refused one. Orchard's control socket is in the user's local app data, not on the disk's drive, so it is less exposed.",
-      "unblocked_by": "WSM merges it, or an Orchard user reports such a drive."
+      "reason": "Setup tries a socket on the runtime's drive before it downloads macOS, as an NTFS drive refused one. Orchard's control socket is in the user's local app data, not on the disk's drive, so it is less exposed. WSM 0.3.0 has the check.",
+      "unblocked_by": "An Orchard user reports such a drive."
     },
     {
       "link": "https://github.com/nullmoth/liberator/issues/102",
@@ -112,8 +117,8 @@
     },
     {
       "link": "https://github.com/acidanthera/OpenCorePkg/commit/8087e27d",
-      "reason": "Unreleased OpenCore fixes (also 3b273da4). Orchard pins the 1.0.8 release.",
-      "unblocked_by": "OpenCore 1.0.9."
+      "reason": "Fixes in OpenCore 1.0.9 (also 3b273da4), released on 2026-12-31. A new pinned version needs the owner: see Orchard's pull request from the branch upstream/opencore-1.0.9.",
+      "unblocked_by": "The owner starts macOS with the OpenCore 1.0.9 image and merges the pull request."
     },
     {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/9fc34923f",

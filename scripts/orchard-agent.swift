@@ -29,7 +29,7 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--pty-exec" 
 // `ORCHARD_AGENT_PORT` overrides the listen port (used for side-by-side testing) and
 // `ORCHARD_AGENT_NO_PORT_MIRROR=1` disables host localhost port mirroring.
 
-let agentVersion = "2.2.4"
+let agentVersion = "2.2.5"
 let agentProtocol = 2
 let defaultAgentPort: UInt16 = 47901
 /// When this agent process started (Unix seconds). Reported by `ping` and `version` so the
@@ -103,12 +103,31 @@ private let ignoredWindowOwners: Set<String> = [
     "universalAccessAuthWarn", "CursorUIViewService", "KeyboardSetupAssistant",
 ]
 
+/// The same programs by the file that runs: `kCGWindowOwnerName` is translated on a macOS that is
+/// not in English, where Notification Center's window over the whole screen passed as an app's.
+private let ignoredSystemPrograms: Set<String> = [
+    "WindowServer", "Dock", "ControlCenter", "SystemUIServer", "Spotlight", "NotificationCenter",
+    "Wallpaper", "WallpaperAgent", "WindowManager", "loginwindow", "TextInputMenuAgent",
+    "TextInputSwitcher", "universalAccessAuthWarn", "CursorUIViewService", "KeyboardSetupAssistant",
+]
+
+/// Whether `pid` runs one of `ignoredSystemPrograms` from macOS's own system folder.
+func isSystemProgram(_ pid: Int32) -> Bool {
+    guard pid > 0 else { return false }
+    var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return false }
+    let path = String(cString: buf)
+    return path.hasPrefix("/System/")
+        && ignoredSystemPrograms.contains((path as NSString).lastPathComponent)
+}
+
 func listAllWindows() -> [WinInfo] {
     let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
         return []
     }
     var result: [WinInfo] = []
+    var systemPrograms: [Int32: Bool] = [:]
     for entry in list {
         let layer = (entry[kCGWindowLayer as String] as? Int) ?? -1
         // Normal app windows (0), panels/sheets (3..19), and NSMenu popups/dropdowns (101)
@@ -128,6 +147,9 @@ func listAllWindows() -> [WinInfo] {
         let wid = UInt32(clamping: (entry[kCGWindowNumber as String] as? Int) ?? 0)
         let title = (entry[kCGWindowName as String] as? String) ?? owner
         let ownerPID = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+        let isSystem = systemPrograms[ownerPID] ?? isSystemProgram(ownerPID)
+        systemPrograms[ownerPID] = isSystem
+        if isSystem { continue }
         result.append(WinInfo(id: wid, ownerPID: ownerPID, owner: owner, title: title, x: x, y: y, w: w, h: h, layer: layer))
     }
     return result

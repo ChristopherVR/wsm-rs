@@ -172,7 +172,7 @@ All keys required except `ui_scale`.
 | `high_dpi` | boolean | `true` | Not used. |
 | `keyboard_remap` | string | `"swap-cmd-ctrl"` | `swap-cmd-ctrl`: Ctrl acts as Cmd in macOS apps. `native`: the Windows/Super key is Cmd and Ctrl stays Ctrl. Read by the Linux viewer; the current Windows viewer does not read it. |
 | `remap_exempt_bundles` | list of strings | `["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable"]` | Bundle IDs where Ctrl is never swapped (terminals need a real Ctrl). Linux viewer only, as above. |
-| `clipboard_sync` | boolean | `true` | Sync the clipboard while a macOS window is open. Read by the Linux viewer; the Windows viewer always syncs. |
+| `clipboard_sync` | boolean | `true` | Sync the clipboard while a macOS window is open. |
 | `sync_desktop_shortcuts` | boolean | `true` | Not used. Create launchers with `wsm apps --sync-shortcuts`. |
 | `ui_scale` | string | `"auto"` | Detail of the macOS display on Windows with `reims-vgpu`. `auto` uses Retina (2x) when a monitor is scaled above 100%, a number above `100` always does, and `100` never does. Needs `display_resolution` 1920x1080 and applies when macOS starts. The size of the windows always follows the monitor they are on. Not used on Linux. Optional. |
 

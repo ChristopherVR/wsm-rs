@@ -3,6 +3,20 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+Neither change was tried with a running macOS.
+
+### Changed
+- Windows: text that a password manager marks as private no longer goes to macOS by itself. Ctrl+V in a macOS window still pastes it (after WSM). Not tried with a password manager.
+
+### Fixed
+- Windows: Orchard could open the clipboard right after each copy, just when another Windows app needed it, so that Ctrl+V there did nothing. It now waits until the clipboard has been left alone for a second, or reads it as soon as a macOS window is in front (after WSM). The waiting rule is tested, not pasting between real apps.
+- On a macOS that is not in English, Notification Center, the Dock and other parts of macOS could count as app windows, because Orchard knew them by their English names only (after WSM). Update the agent with `wsm agent install`. Not tested on such a macOS.
+
+### Documentation
+- `[compositor] clipboard_sync = false` also works on Windows. The docs still said it did not.
+
 ## [0.1.34] - 2026-12-31
 
 None of these changes was tried with a running macOS yet. Each line says what was tested instead.

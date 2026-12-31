@@ -198,11 +198,13 @@ The staging folders are not cleaned up automatically. See [Manage disk space](di
 
 While a macOS window (a seamless app or `wsm view`) is open, Orchard syncs the clipboard in both directions:
 
-- **Text** is synced both ways, checked about three times a second.
+- **Text** is synced both ways, checked about three times a second. On Windows, text you copy goes to macOS once the clipboard has been left alone for a second, or as soon as a macOS window is in front, so that Orchard does not get in the way of a paste between Windows apps.
 - **Files from macOS to the host**: files you copy in Finder, and files you place in `~/Orchard/Export`, are uploaded to the host (every 3 seconds) and put on the host clipboard as files, ready to paste into Explorer or a Linux file manager.
 - **Files from the host to macOS** are not synced through the clipboard. Use drag and drop or `/Volumes/Host`.
 
-`[compositor] clipboard_sync = false` in `wsm.toml` turns clipboard sync off for the Linux viewer. The current Windows viewer does not read this setting and always syncs.
+On Windows, text that a password manager marks as private is not synced by itself. Ctrl+V in a macOS window still pastes it.
+
+`[compositor] clipboard_sync = false` in `wsm.toml` turns clipboard sync off.
 
 ## Related pages
 
