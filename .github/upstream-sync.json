@@ -116,11 +116,6 @@
       "unblocked_by": "The owner tests them with macOS."
     },
     {
-      "link": "https://github.com/acidanthera/OpenCorePkg/commit/8087e27d",
-      "reason": "Fixes in OpenCore 1.0.9 (also 3b273da4), released on 2026-12-31. A new pinned version needs the owner: see Orchard's pull request from the branch upstream/opencore-1.0.9.",
-      "unblocked_by": "The owner starts macOS with the OpenCore 1.0.9 image and merges the pull request."
-    },
-    {
       "link": "https://github.com/steelbrain/reims-vgpu/commit/9fc34923f",
       "reason": "A Wayland window can wait without end for a buffer. Fixed in Orchard's own presenter (viewer_linux/wl.rs), but the fallback through softbuffer 0.4 (WSM_VIEWER_SOFTBUFFER=1, or a desktop without what the presenter needs) still waits inside softbuffer.",
       "unblocked_by": "A softbuffer release that does not wait in buffer_mut."
