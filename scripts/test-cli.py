@@ -526,7 +526,9 @@ if __name__ == "__main__":
                        XDG_RUNTIME_DIR=home, WSM_LANG="en")
             command = [sys.executable, str(Path(__file__).resolve()), binary, "--worker"]
             if sys.platform == "linux":
-                command = ["xvfb-run", "-a", "-s", "-screen 0 1440x900x24 -nolisten tcp", *command]
+                # Without -noreset, Xvfb starts over whenever its last client leaves, as each xdotool
+                # does before the viewer's window is there, and refuses connections meanwhile.
+                command = ["xvfb-run", "-a", "-s", "-screen 0 1440x900x24 -nolisten tcp -noreset", *command]
             subprocess.run(command, env=env, check=True, timeout=180)
     elif sys.argv[2:] == ["--worker"] and Path.home().name.startswith("orchard-display-"):
         run(Path(sys.argv[1]).resolve(), Path.home())

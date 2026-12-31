@@ -248,6 +248,10 @@ jobs:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
           if (-not $env:WINGET_TOKEN) { Write-Host "No WINGET_TOKEN secret: skipping submission. The manifests are in the winget-manifests artifact."; exit 0 }
+          # wingetcreate gives up when the fork is too far behind.
+          $env:GH_TOKEN = $env:WINGET_TOKEN
+          gh repo sync "$env:GITHUB_REPOSITORY_OWNER/winget-pkgs"
+          if ($LASTEXITCODE) { Write-Host "::warning::Could not sync the winget-pkgs fork. If the submission fails, run: gh repo sync $env:GITHUB_REPOSITORY_OWNER/winget-pkgs" }
           Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
           $dir = (Get-ChildItem -Recurse -Directory winget-out | Where-Object { Test-Path (Join-Path $_.FullName "ChristopherVR.Orchard.yaml") }).FullName
           .\wingetcreate.exe submit --token $env:WINGET_TOKEN $dir
