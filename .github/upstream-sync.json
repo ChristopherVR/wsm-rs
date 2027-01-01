@@ -1,13 +1,13 @@
 {
   "about": "What the daily upstream review has already looked at. Commits, releases and issues newer than these are new.",
   "upstreams": {
-    "mxhm11cr/WSM": {"commit": "48205ae2d843dc671c8a9fc8835622d227672b55", "release": "v0.3.0", "issues_updated": "2026-12-31T20:05:00Z"},
-    "steelbrain/reims-vgpu": {"commit": "2924cecdcda1e8cf6f8cffb8f0195a68fc2cc033", "release": "2026-12-28.5b25cbd", "issues_updated": "2026-12-31T20:05:00Z"},
-    "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2026-12-31T20:05:00Z"},
-    "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2026-12-31T20:05:00Z"},
-    "acidanthera/OpenCorePkg": {"commit": "f88f1704b6690ee544f0182ebfc9a957895f1b5d", "release": "1.0.9", "issues_updated": "2026-12-31T20:05:00Z"},
-    "quickemu-project/quickemu": {"commit": "885aed2c832a005e93a41e0c0797d85565cd28d5", "release": "4.9.10", "issues_updated": "2026-12-31T20:05:00Z"},
-    "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2026-12-31T20:05:00Z"}
+    "mxhm11cr/WSM": {"commit": "48205ae2d843dc671c8a9fc8835622d227672b55", "release": "v0.3.0", "issues_updated": "2027-01-01T04:50:00Z"},
+    "steelbrain/reims-vgpu": {"commit": "2924cecdcda1e8cf6f8cffb8f0195a68fc2cc033", "release": "2026-12-28.5b25cbd", "issues_updated": "2027-01-01T04:50:00Z"},
+    "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2027-01-01T04:50:00Z"},
+    "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2027-01-01T04:50:00Z"},
+    "acidanthera/OpenCorePkg": {"commit": "f88f1704b6690ee544f0182ebfc9a957895f1b5d", "release": "1.0.9", "issues_updated": "2027-01-01T04:50:00Z"},
+    "quickemu-project/quickemu": {"commit": "885aed2c832a005e93a41e0c0797d85565cd28d5", "release": "4.9.10", "issues_updated": "2027-01-01T04:50:00Z"},
+    "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2027-01-01T04:50:00Z"}
   },
   "deferred": [
     {

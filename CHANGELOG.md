@@ -10,11 +10,15 @@ None of these changes was tried with a running macOS. Each line says what was te
 ### Added
 - Windows with more than one monitor: a Mac app opens on the monitor with the mouse pointer instead of always on the main one (after WSM 0.3.0). `[compositor] open_on` can also be `"main"` or `"last"`, the monitor the app's window was last on. Tested with a simulated macOS on a PC with two monitors, not with different scaling.
 - Windows: `[compositor] keyboard_remap = "native"` now works there too, for Mac shortcuts and VoiceOver (after WSM 0.3.0): the Windows key is Command, Alt is Option and Ctrl stays Control. Orchard keeps Win and Alt+Tab from Windows while a Mac window is in front; tap the right Ctrl key to give them back. Which keys it takes is tested, not typing in a Mac app.
+- `[automount] read_only = true` lets macOS read the host drives but not change them. Each shared folder keeps its own setting, and dragging files out of macOS still works. Tested with requests to the file server on Windows, not with Finder.
 
 ### Fixed
 - On a macOS that is not in English, Orchard finds the windows of apps whose name macOS translates, such as Notes, by their files and bundle IDs (WSM pull request 366 has the same idea). Update the agent with `wsm agent install`. Compiled, not tested on such a macOS.
 - `wsm login` saves a macOS password that you changed inside macOS (after WSM 0.3.0). Sign in once with `wsm login --password <new>`, and later sign-ins and the automatic login use it. If macOS refuses the saved password, the message says what to do. Tested with stand-ins for macOS's tools.
 - Orchard puts back a part of the automatic login that macOS lost, once per macOS session and without a restart (after WSM 0.3.0). Automatic login that you turned off stays off, and nothing changes with FileVault on. Tested with stand-ins for macOS's tools, not against System Settings.
+- If copying Apple's installer or installing from it fails, Orchard checks the package again against Apple's integrity data (after WSM 0.3.0). It deletes a damaged download and says so, and the next `wsm install-os` downloads a new one and starts over on an erased virtual disk. `wsm upgrade-macos` replaces a damaged download too. A package that you give with `--installer` is never deleted or changed. Tested with a simulated VM and Apple's real integrity data, not with a real installation.
+- A read-only shared folder that is a whole drive could still be written through the drive's own path. Tested with requests to the file server on Windows.
+- Unattended setup recognizes macOS's first screens on 21:9, 32:9 and very large monitors (after WSM 0.3.0). Tested with drawn screens from 1280x720 to 7680x4320, not on such a monitor.
 
 ### Documentation
 - The README is a third of its size. What only it had is now in the docs: how Orchard works, benchmarks, audio in macOS and `wsm host-desktop`.
