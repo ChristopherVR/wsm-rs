@@ -29,3 +29,4 @@ permalink: /
 - [Manage disk space](disk-space.md)
 - [Troubleshooting](troubleshooting.md)
 - [Frequently asked questions](faq.md)
+- [How Orchard works](architecture.md)

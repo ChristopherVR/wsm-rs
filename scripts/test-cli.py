@@ -480,6 +480,72 @@ def check_browser(cli, guest, root, config, text):
     print("Windows sign-in mode, compatibility and cancelled approval checks passed")
 
 
+def check_window_places(cli, guest, root, config, text):
+    """`[compositor] open_on`, on every monitor of this PC."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-1))  # As app windows: not DPI aware.
+    monitors = []
+    each_monitor = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+
+    def add(_monitor, _dc, r, _data):
+        monitors.append((r[0].left, r[0].top, r[0].right, r[0].bottom))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, each_monitor(add), 0)
+    each_window = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def middle_of_window(pid):
+        found = []
+
+        def look(hwnd, _data):
+            owner, rect, name = wintypes.DWORD(), wintypes.RECT(), ctypes.create_unicode_buffer(64)
+            user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(owner))
+            user32.GetWindowTextW(wintypes.HWND(hwnd), name, 64)
+            if owner.value == pid and WINDOW["owner"] in name.value and user32.IsWindowVisible(wintypes.HWND(hwnd)):
+                user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect))
+                found.append(((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2))
+            return True
+
+        user32.EnumWindows(each_window(look), 0)
+        return found[0] if found else None
+
+    def opens_on(mode, expected):
+        config.write_text(text.replace('open_on = "pointer"', f'open_on = "{mode}"'), encoding="utf-8")
+        guest.calls.clear()
+        guest.mode, guest.helper = "normal", None
+        viewer = subprocess.Popen([*cli, "run", "--gui", WINDOW["owner"]], creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            wait_for(viewer, lambda: middle_of_window(viewer.pid), f"window with open_on {mode}")
+            x, y = middle_of_window(viewer.pid)
+            areas = [expected] if expected else monitors
+            assert any(a[0] <= x < a[2] and a[1] <= y < a[3] for a in areas), (mode, (x, y), areas)
+        finally:
+            guest.mode = "dismissed"
+            try:
+                viewer.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                viewer.kill()
+                viewer.wait()
+                raise
+        return x, y
+
+    assert 'open_on = "pointer"' in text
+    opens_on("pointer", None)  # The pointer is the user's: it can move meanwhile.
+    opens_on("main", next(m for m in monitors if m[:2] == (0, 0)))
+    for m in monitors + monitors[:1]:  # The first time there is nothing to remember.
+        for old in root.rglob("window-places/*.txt"):
+            old.write_text(f"{(m[0] + m[2]) // 2},{(m[1] + m[3]) // 2}")
+        place = opens_on("last", m if list(root.rglob("window-places/*.txt")) else None)
+        memory = list(root.rglob("window-places/*.txt"))
+        assert [f.read_text() for f in memory] == [f"{place[0]},{place[1]}"], (memory, place)
+    print(f"Window places on {len(monitors)} monitor(s) passed")
+
+
 def run(binary, root):
     os.chdir(root)
     guest = Guest()
@@ -513,6 +579,7 @@ def run(binary, root):
         for _ in range(3):
             check_windows_viewer(cli, guest)
         print("Windows child viewer attachment after console release passed")
+        check_window_places(cli, guest, root, config, isolated)
 
 
 if __name__ == "__main__":

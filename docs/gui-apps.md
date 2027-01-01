@@ -92,6 +92,16 @@ On **Windows** each macOS window is a top-level Win32 window drawn with Direct3D
 
 On **Linux** the windows use winit on both Wayland and X11. They follow moves and resizes in macOS, the menu bar appears as a strip at the top of the window when the pointer rests on the top edge, and Ctrl and Cmd are swapped (configurable as `compositor.keyboard_remap`; Terminal and iTerm2 are exempt by default). Typing and scrolling work as described above, but a dead key such as `^` is typed at once instead of waiting for the next key. See [Linux differences](#linux-differences) for what depends on your compositor.
 
+### Several monitors (Windows)
+
+A Mac app opens on the monitor with the mouse pointer. `open_on` under [`[compositor]`](config.md#compositor) changes that to the main monitor, or to the one where the app's window was last. macOS itself still has one screen, so a Mac window can be at most as large as that.
+
+### Mac keyboard
+
+With `keyboard_remap = "native"` under [`[compositor]`](config.md#compositor), the Windows key is Command, Alt is Option and Ctrl stays Control, as VoiceOver and many Mac shortcuts need. Open the app again after changing it.
+
+On Windows, Orchard then takes the Windows key, and Tab and Esc together with Alt or the Windows key, while a Mac window is in front. Tap the **right Ctrl** key alone to give them back to Windows, and tap it again to take them. Ctrl+Alt+Del always stays with Windows, and F5, F11, F12 and Alt+Enter keep their meaning from the list above.
+
 ## Several apps side by side
 
 Each `wsm run` opens its own host window, so you can run Safari, Notes and your own app at the same time and arrange them like native apps. Opening a second app does not close or hide the first one (this was fixed in 0.1.3). If another macOS app's window covers part of yours inside the hidden macOS desktop, Orchard masks that area with the last clean pixels of your window instead of showing the other app.

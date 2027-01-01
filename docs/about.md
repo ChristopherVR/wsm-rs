@@ -57,7 +57,7 @@ Orchard supports both hosts with the same `wsm` commands.
 | Install location (installer) | `%LOCALAPPDATA%\wsm-rs\bin` | `~/.local/bin` |
 | Launchers | Start Menu shortcuts, Explorer handlers (`wsm register-shell`) | XDG `.desktop` entries |
 
-On Linux, a few window details differ (rounded corners on X11 need a compositing manager, drag-out shows no preview image). The [Project status table in the README](https://github.com/ChristopherVR/wsm-rs#project-status) lists them. See [Install Orchard](install/install.md) and [Linux hosts](install/linux-hosts.md).
+On Linux, a few window details differ (rounded corners on X11 need a compositing manager, drag-out shows no preview image). [Linux hosts](install/linux-hosts.md#display-wayland-and-x11) lists them. See also [Install Orchard](install/install.md).
 
 ## Project status
 

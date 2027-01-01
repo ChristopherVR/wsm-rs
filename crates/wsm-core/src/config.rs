@@ -347,6 +347,22 @@ pub struct CompositorConfig {
     /// Display scaling for macOS app windows ("auto" follows Windows DPI, or "100".."300").
     #[serde(default = "default_ui_scale")]
     pub ui_scale: String,
+    /// The Windows monitor that macOS windows open on.
+    #[serde(default)]
+    pub open_on: OpenOn,
+}
+
+/// Which monitor a macOS window opens on (Windows; a Linux desktop decides by itself).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OpenOn {
+    /// The one with the mouse pointer.
+    #[default]
+    Pointer,
+    /// The main one.
+    Main,
+    /// The one the app's window was on when it was last closed.
+    Last,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -893,6 +909,7 @@ impl Default for WsmConfig {
                 clipboard_sync: true,
                 sync_desktop_shortcuts: true,
                 ui_scale: default_ui_scale(),
+                open_on: OpenOn::default(),
             },
             audio: AudioConfig {
                 enabled: true,

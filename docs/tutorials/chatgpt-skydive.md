@@ -51,6 +51,10 @@ You double-click ChatGPT and start Skydive. There is no Mac desktop to look at a
 - **Keys.** Command acts as the Windows key and Option as Alt, so ask for Ctrl+C and Ctrl+V in Windows apps.
 - **Limits.** Skydive cannot use programs that run as administrator, or Windows' own permission prompts.
 
+## Share your desktop yourself: `wsm host-desktop`
+
+Skydive does not need this. It is for a Mac app that is not in the list below. Run `wsm host-desktop`. Your main Windows display fills the hidden macOS screen, where Mac apps, including ChatGPT Skydive, can see it and use the mouse and keyboard. You keep working on your normal desktop, with no window showing macOS. Add `--all-displays` to share every display; the picture is then smaller and harder for an app to read. The app gets the same control of Windows as you, so share only while you need it. Orchard's own windows are left out of the shared picture. Mac Command becomes the Windows key and Option becomes Alt. `wsm host-desktop --stop` ends the session. It needs interop on (`[interop] enabled = true`), listens only on loopback through Orchard's relay, and uses a new random password each time. Windows hosts only for now.
+
 ## Other Mac apps
 
 Nothing here is specific to ChatGPT. Name an app and the process that operates the screen in [`wsm.toml`](../config.md#interop), and Orchard does the same for it:

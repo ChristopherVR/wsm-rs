@@ -161,6 +161,8 @@ Some things help on a software-rendered display:
 
 On Windows, if `reims-vgpu` is not installed, Orchard runs QEMU inside WSL 2 with KVM (and `reims-vgpu` is never used in that mode). Stock QEMU on Windows Hypervisor Platform does not boot macOS, so WSL 2 is the way to run macOS without `reims-vgpu`. The environment variable `WSM_HYPERVISOR=wsl` or `WSM_HYPERVISOR=whpx` overrides the choice.
 
+Without reims-vgpu, macOS in Orchard draws without a GPU, so apps that sample the screen under the pointer (Digital Color Meter, Magnifier) crash macOS's window server, which signs you out. orchard-agent quits them as soon as they start on a Mac without a GPU. With an older agent, hold Shift while you sign in if you are signed out repeatedly: macOS then skips reopening the apps from your last session.
+
 ## Check your setup
 
 ![wsm gpu info](media/gpu-info.png)
@@ -204,7 +206,7 @@ wsm gpu bench --shaders 512 --width 3840 --height 2160
 - **MSL to SPIR-V on a `rayon` worker pool, with a SHA-256 cache.** Be aware of what this step does: it reads the bindings and entry point of Metal Shading Language source and writes a valid SPIR-V 1.5 module with that entry point and those bindings, but the shader body is **not translated**. The resulting function is empty. It is scaffolding for pipeline layout, not a working Metal-to-Vulkan compiler. Metal shaders that macOS apps run are executed by `reims-vgpu`, not by this code.
 - **64x64 dirty-tile diffing plus LZ4 framing** of a synthetic frame at the chosen size, with a simulated 5% change. This is the same tile engine Orchard uses to cut host and guest bandwidth.
 
-Worker thread counts come from `[gpu]` in `wsm.toml` (`shader_worker_threads`, `tile_worker_threads`). CI runs `wsm gpu bench` on every push. The README's [Benchmarks](https://github.com/ChristopherVR/wsm-rs#benchmarks) section has reference numbers; treat them as measurements of these code paths, not of macOS app performance.
+Worker thread counts come from `[gpu]` in `wsm.toml` (`shader_worker_threads`, `tile_worker_threads`). CI runs `wsm gpu bench` on every push. [Benchmarks](benchmarks.md) has reference numbers; treat them as measurements of these code paths, not of macOS app performance.
 
 For package inspection and Orchard's frame pipeline there is also `wsm bench-apps [dir] [--frames N]`. It inspects real `.dmg`/`.pkg`/`.app` files on the host, but app launches and frames run on an in-process simulator, not in real macOS.
 

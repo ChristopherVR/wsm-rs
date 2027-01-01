@@ -3,6 +3,20 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+None of these changes was tried with a running macOS. Each line says what was tested instead.
+
+### Added
+- Windows with more than one monitor: a Mac app opens on the monitor with the mouse pointer instead of always on the main one (after WSM 0.3.0). `[compositor] open_on` can also be `"main"` or `"last"`, the monitor the app's window was last on. Tested with a simulated macOS on a PC with two monitors, not with different scaling.
+- Windows: `[compositor] keyboard_remap = "native"` now works there too, for Mac shortcuts and VoiceOver (after WSM 0.3.0): the Windows key is Command, Alt is Option and Ctrl stays Control. Orchard keeps Win and Alt+Tab from Windows while a Mac window is in front; tap the right Ctrl key to give them back. Which keys it takes is tested, not typing in a Mac app.
+
+### Fixed
+- On a macOS that is not in English, Orchard finds the windows of apps whose name macOS translates, such as Notes, by their files and bundle IDs (WSM pull request 366 has the same idea). Update the agent with `wsm agent install`. Compiled, not tested on such a macOS.
+
+### Documentation
+- The README is a third of its size. What only it had is now in the docs: how Orchard works, benchmarks, audio in macOS and `wsm host-desktop`.
+
 ## [0.1.36] - 2026-12-31
 
 ### Changed

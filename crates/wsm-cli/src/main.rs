@@ -24,6 +24,8 @@ mod host_desktop;
 mod input_steps;
 mod ios;
 mod login;
+#[cfg(any(windows, test))]
+mod mac_keys;
 mod macos27;
 #[cfg(target_os = "windows")]
 mod dcomp;
@@ -33,6 +35,8 @@ mod mcp;
 mod ole_drag;
 mod parity;
 mod paste;
+#[cfg(any(windows, test))]
+mod place;
 mod provision;
 mod setup_text;
 mod redact;

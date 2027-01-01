@@ -2452,6 +2452,8 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     // Paint callback run from wnd_proc during modal size/move loops: (hwnd, resizing).
     type ModalPaintFn = Box<dyn Fn(HWND, bool) + Send>;
     static MODAL_PAINT_FN: Mutex<Option<ModalPaintFn>> = Mutex::new(None);
+    // The app whose window place is remembered when the window goes (`open_on = "last"`).
+    static REMEMBER_PLACE_OF: Mutex<Option<(std::path::PathBuf, String)>> = Mutex::new(None);
 
     CLOSED_FLAG.store(false, Ordering::SeqCst);
     WINDOW_SHOWN_FLAG.store(false, Ordering::SeqCst);
@@ -3167,6 +3169,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             }
             WM_DESTROY => {
                 CLOSED_FLAG.store(true, Ordering::SeqCst);
+                if let Some((dir, app)) = REMEMBER_PLACE_OF.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    crate::place::remember_window(hwnd, &dir, &app);
+                }
                 let _ = unsafe { KillTimer(Some(hwnd), 1) };
                 wsm_integration::win_shell::clear_window_app_identity(hwnd);
                 if let Some(s) = &shared_opt {
@@ -3304,8 +3309,11 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
     } else {
         WINDOW_EX_STYLE(0)
     };
-    let (screen_w, screen_h) =
-        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let config = viewer_config();
+    let native_keys = config.compositor.keyboard_remap == wsm_core::KeyboardRemapMode::Native;
+    let place_name = opts.seamless_app.clone().unwrap_or_else(|| "macOS desktop".into());
+    let (monitor, monitor_dpi) = crate::place::monitor_for(&config, Some(&place_name));
+    let (screen_w, screen_h) = (monitor.2 - monitor.0, monitor.3 - monitor.1);
     let (win_w, win_h) = if let Some(c) = init_crop_rect {
         (
             (c.w as i32).clamp(240, (screen_w - 40).max(240)),
@@ -3313,11 +3321,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         )
     } else {
         // As large as a Windows app of that size would be on this monitor, if it fits.
-        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
-        compute_desktop_initial_size(init_w * dpi / 96, init_h * dpi / 96, screen_w, screen_h)
+        compute_desktop_initial_size(init_w * monitor_dpi / 96, init_h * monitor_dpi / 96, screen_w, screen_h)
     };
-    let win_x = ((screen_w - win_w) / 2).max(0);
-    let win_y = ((screen_h - win_h) / 2).max(0);
+    let (win_x, win_y) = crate::place::centered(monitor, (win_w, win_h));
 
     let hwnd = unsafe {
         CreateWindowExW(
@@ -3335,6 +3341,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
             None,
         )
     }?;
+    if config.compositor.open_on == wsm_core::config::OpenOn::Last && !is_child_viewer {
+        *REMEMBER_PLACE_OF.lock().unwrap_or_else(|e| e.into_inner()) = Some((config.data_dir(), place_name));
+    }
+    let _mac_keys = if native_keys { crate::mac_keys::take(hwnd) } else { None };
     // Taskbar identity: pinning this window pins `wsm run <App>` with the app's name and icon,
     // and the window groups with the app's Start Menu shortcut.
     if let Some(app_name) = &opts.seamless_app {
@@ -4377,7 +4387,7 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 }
                                 continue 'pump;
                             }
-                            if vk == 0x7B || (ctrl_down && shift_down && vk == b'I' as u32) {
+                            if vk == 0x7B || (!native_keys && ctrl_down && shift_down && vk == b'I' as u32) {
                                 if down && !is_repeat {
                                     send_macos_chord(&input_tx, &[0xFFEB, 0xFFE9, b'i' as u32]);
                                 }
@@ -4389,7 +4399,25 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                 }
                                 continue 'pump;
                             }
-                            if ctrl_down && (b'A' as u32..=b'Z' as u32).contains(&vk) {
+                            let cmd_held = native_keys
+                                && shared.held_keys.lock().is_ok_and(|hk| hk.contains(&0xFFEB));
+                            // A key of a shortcut, not text: macOS holds the same modifiers.
+                            if native_keys
+                                && (ctrl_down || cmd_held)
+                                && !(cmd_held && matches!(vk as u8, b'C' | b'V' | b'X'))
+                                && vk_to_x11_keysym(vk).is_none()
+                                && let Some(ks) = char_of_key(vk)
+                            {
+                                if down {
+                                    for down in [true, false] {
+                                        let _ = input_tx.send(InputEv::Key { down, keysym: ks });
+                                    }
+                                }
+                                continue 'pump;
+                            }
+                            // Ctrl is Command, or with native keys: Command with C, V or X.
+                            let command = if native_keys { cmd_held } else { ctrl_down };
+                            if command && (b'A' as u32..=b'Z' as u32).contains(&vk) {
                                 if down && !is_repeat {
                                     let lower = (vk as u8).to_ascii_lowercase() as u32;
                                     // Instant pre-paste sync on Ctrl+V so Windows clipboard is ALWAYS
@@ -4420,7 +4448,9 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
                                         }
                                     }
 
-                                    if shift_down {
+                                    if native_keys {
+                                        send_macos_chord(&input_tx, &[lower]);
+                                    } else if shift_down {
                                         send_macos_chord(&input_tx, &[0xFFEB, 0xFFE1, lower]);
                                     } else {
                                         send_macos_chord(&input_tx, &[0xFFEB, lower]);
@@ -4907,6 +4937,10 @@ pub fn run_viewer_with_options(opts: ViewerOptions) -> anyhow::Result<()> {
         }
     }
 
+    // The app quit in macOS: the window is still there. Otherwise WM_DESTROY has done this.
+    if let Some((dir, app)) = REMEMBER_PLACE_OF.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::place::remember_window(hwnd, &dir, &app);
+    }
     for ov in bar_ovs.drain(..) {
         unsafe {
             let _ = DestroyWindow(ov.hwnd);
@@ -5202,6 +5236,15 @@ fn build_fb_update_req(incremental: bool, x: u16, y: u16, w: u16, h: u16) -> [u8
     b[6..8].copy_from_slice(&w.to_be_bytes());
     b[8..10].copy_from_slice(&h.to_be_bytes());
     b
+}
+
+/// The character a key types without Shift, as an X11 keysym.
+#[cfg(target_os = "windows")]
+fn char_of_key(vk: u32) -> Option<u32> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MapVirtualKeyW};
+    // Bit 31 marks a dead key.
+    let c = char::from_u32(unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) } & 0x7FFF_FFFF)?;
+    unicode_to_keysym(c.to_lowercase().next()? as u32)
 }
 
 #[cfg(target_os = "windows")]

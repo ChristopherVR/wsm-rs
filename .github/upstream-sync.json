@@ -12,17 +12,12 @@
   "deferred": [
     {
       "link": "https://github.com/mxhm11cr/WSM/pull/366",
-      "reason": "macOS translates the names of its own programs. orchard-agent now knows Notification Center, the Dock and the like by their files, but it still finds the windows of an app by its name, so an app with a translated name (Notes in Chinese) may not be found.",
-      "unblocked_by": "A macOS that is not in English to test with. Then match apps by bundle ID in orchard-agent.swift and viewer.rs."
-    },
-    {
-      "link": "https://github.com/mxhm11cr/WSM/releases/tag/v0.3.0#more-than-one-monitor",
-      "reason": "WSM opens Mac apps on the monitor with the pointer, the main one, or the last one. Orchard's Windows viewer always opens them in the middle of the main monitor. Monitors with different scaling could get windows of the wrong size.",
-      "unblocked_by": "A test on a Windows PC with two monitors of different scaling."
+      "reason": "macOS translates the names of its own programs and apps. orchard-agent knows both by their files and bundle IDs now, but this was only compiled. Apps whose file name differs from their English name are found only by bundle ID.",
+      "unblocked_by": "A test on a macOS that is not in English. Then remove this entry."
     },
     {
       "link": "https://github.com/mxhm11cr/WSM/issues/326",
-      "reason": "iPhone over UsbDk: macOS never gets the phone into the mode Finder and Xcode use. Orchard only documents it and shows a note (IOS_ON_WINDOWS_NOTE). WSM closed the issue on 2026-12-29. Its author wrote only \"Fixing it soon\" (2026-12-22), and no commit or release has a fix. v0.3.0 does not mention it, and users still report it on 2026-12-31.",
+      "reason": "iPhone over UsbDk: macOS never gets the phone into the mode Finder and Xcode use. Orchard only documents it and shows a note (IOS_ON_WINDOWS_NOTE). WSM closed the issue on 2026-12-29 without a fix. On 2026-12-31 a user found the cause (the phone connects again after Apple's mode switch, and QEMU keeps the old Windows handle) and has a prototype that attaches it again, with a libusb-win32 driver in place of UsbDk. No code is public.",
       "unblocked_by": "A public fix in WSM, reims-vgpu's QEMU or UsbDk. Then remove the note and the paragraph in docs/devices.md."
     },
     {
@@ -149,6 +144,26 @@
       "link": "https://github.com/steelbrain/reims-vgpu/commit/cc187e721",
       "reason": "Keys and clicks beyond the 8th were lost while macOS stood still for a moment. Fixed in reims-vgpu's QEMU, after the weekly release 2026-12-28.5b25cbd. Orchard needs no change.",
       "unblocked_by": "The next weekly release of reims-vgpu. Then tell users in CHANGELOG.md to update."
+    },
+    {
+      "link": "https://github.com/mxhm11cr/WSM/pull/311",
+      "reason": "Typing Chinese, Japanese or Korean with the Windows input method in Mac windows. Open pull request, not merged. Orchard turns the Windows input method off in Mac windows, so that keys reach macOS (viewer.rs, ImmAssociateContext).",
+      "unblocked_by": "WSM merges it, and someone who types one of these languages tests it in Orchard."
+    },
+    {
+      "link": "https://github.com/mxhm11cr/WSM/issues/343",
+      "reason": "On a Ryzen 5 3500U, macOS's installer hangs on the Apple logo with WSM 0.3.0 too, although it then uses a SATA disk. Orchard always installs on SATA, so it could hang there as well.",
+      "unblocked_by": "WSM or reims-vgpu finds the cause."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/issues/459",
+      "reason": "With an RTX 4090 on Linux, video encoding can stop answering for 5 seconds, and macOS then hardly shuts down. `wsm gpu encoder` and ChatGPT Skydive use the same encoder. One report, no fix yet.",
+      "unblocked_by": "A reims-vgpu release with a fix. Then tell users in CHANGELOG.md to update."
+    },
+    {
+      "link": "https://github.com/t4t5/owly/pull/149",
+      "reason": "AirDrop with the built-in MT7922 and MT7921 Wi-Fi cards on Linux, over 5 GHz. Open pull request. Orchard runs Owly as it is and needs no change.",
+      "unblocked_by": "An Owly release with it. Then add the cards to docs/airdrop.md."
     }
   ]
 }

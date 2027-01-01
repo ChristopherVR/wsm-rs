@@ -29,7 +29,7 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--pty-exec" 
 // `ORCHARD_AGENT_PORT` overrides the listen port (used for side-by-side testing) and
 // `ORCHARD_AGENT_NO_PORT_MIRROR=1` disables host localhost port mirroring.
 
-let agentVersion = "2.2.5"
+let agentVersion = "2.2.6"
 let agentProtocol = 2
 let defaultAgentPort: UInt16 = 47901
 /// When this agent process started (Unix seconds). Reported by `ping` and `version` so the
@@ -189,12 +189,32 @@ func allowsAppleEvents(_ appName: String) -> Bool {
     return raw == "safari" || raw == "finder"
 }
 
+/// What an app is called in every language: its bundle's file name ("Notes") and its bundle ID, with
+/// and without Apple's prefix. `localizedName` and `kCGWindowOwnerName` are translated on a macOS
+/// that is not in English ("Notizen"), but the host asks for the app by its file name.
+func untranslatedNames(_ running: NSRunningApplication) -> [String] {
+    let bid = (running.bundleIdentifier ?? "").lowercased()
+    let file = running.bundleURL?.deletingPathExtension().lastPathComponent.lowercased() ?? ""
+    return [file, bid, bid.replacingOccurrences(of: "com.apple.", with: "")].filter { !$0.isEmpty }
+}
+
 func listWindowsForApp(_ appName: String) -> [WinInfo] {
     let needles = canonicalOwnerNeedles(appName)
     let wins = listAppWindows()
     let exact = wins.filter { w in needles.contains(w.owner.lowercased()) }
     if !exact.isEmpty {
         return exact
+    }
+    var asked: [Int32: Bool] = [:]
+    let byFile = wins.filter { w in
+        if let known = asked[w.ownerPID] { return known }
+        let names = NSRunningApplication(processIdentifier: w.ownerPID).map(untranslatedNames) ?? []
+        let same = names.contains(where: { needles.contains($0) })
+        asked[w.ownerPID] = same
+        return same
+    }
+    if !byFile.isEmpty {
+        return byFile
     }
     return wins.filter { w in
         let o = w.owner.lowercased()
@@ -391,8 +411,17 @@ let seamlessLock = NSLock()
 
 func appMatches(_ running: NSRunningApplication, _ needles: [String]) -> Bool {
     let name = (running.localizedName ?? "").lowercased()
-    let bid = (running.bundleIdentifier ?? "").lowercased()
-    return needles.contains(where: { name == $0 || bid == $0 || name.contains($0) })
+    let others = untranslatedNames(running)
+    return needles.contains(where: { name.contains($0) || others.contains($0) })
+}
+
+/// The running app called `needles`. One with exactly that name goes before one that contains it.
+func runningApp(_ needles: [String]) -> NSRunningApplication? {
+    let apps = NSWorkspace.shared.runningApplications
+    return apps.first(where: { app in
+        needles.contains((app.localizedName ?? "").lowercased())
+            || untranslatedNames(app).contains(where: { needles.contains($0) })
+    }) ?? apps.first(where: { appMatches($0, needles) })
 }
 
 func activateAppInProcess(_ app: String) {
@@ -402,7 +431,7 @@ func activateAppInProcess(_ app: String) {
     let keep = Array(seamlessAppNeedles)
     seamlessLock.unlock()
     var found = false
-    for running in NSWorkspace.shared.runningApplications where appMatches(running, needles) {
+    if let running = runningApp(needles) {
         running.unhide()
         running.activate(options: .activateAllWindows)
         // Since macOS 14 activation is cooperative: a background agent's activate() is ignored
@@ -412,7 +441,6 @@ func activateAppInProcess(_ app: String) {
             runProc("/usr/bin/open", ["-a", url.path])
         }
         found = true
-        break
     }
     // Hide other regular macOS apps so no background window (Finder, Terminal, etc.)
     // can ever steal the screen or bleed over the active seamless app!
@@ -435,10 +463,7 @@ func forgetSeamlessApp(_ app: String) {
 func resizeViaAX(_ app: String, x: Int, y: Int, w: Int, h: Int) -> Bool {
     guard AXIsProcessTrusted() else { return false }
     let needle = app.lowercased().replacingOccurrences(of: ".app", with: "")
-    guard let running = NSWorkspace.shared.runningApplications.first(where: {
-        let n = ($0.localizedName ?? "").lowercased()
-        return n == needle || n.contains(needle)
-    }) else { return false }
+    guard let running = runningApp([needle]) else { return false }
 
     let appEl = AXUIElementCreateApplication(running.processIdentifier)
     var winsRef: CFTypeRef?
@@ -950,15 +975,7 @@ func closeAppWindow(_ app: String) {
             return
         }
     }
-    let needles = canonicalOwnerNeedles(app)
-    for running in NSWorkspace.shared.runningApplications {
-        let name = (running.localizedName ?? "").lowercased()
-        let bid = (running.bundleIdentifier ?? "").lowercased()
-        if needles.contains(where: { name == $0 || bid == $0 || name.contains($0) }) {
-            running.terminate()
-            break
-        }
-    }
+    runningApp(canonicalOwnerNeedles(app))?.terminate()
 }
 
 var lastExportedSet: Set<String> = []

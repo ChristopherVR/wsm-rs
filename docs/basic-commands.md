@@ -5,7 +5,7 @@ nav_order: 6
 
 # Basic commands
 
-`wsm` is Orchard's command line. It has named subcommands (`wsm start`, `wsm run`, ...) and also accepts the same shapes as `wsl.exe` (`wsm -l -v`, `wsm --shutdown`, `wsm ls -la`). This page lists every command with its important options, grouped by task. `wsm --help` and `wsm <command> --help` show the full help on your machine.
+`wsm` is Orchard's command line. It has named subcommands (`wsm start`, `wsm run`, ...) and also accepts the same shapes as `wsl.exe` (`wsm -l -v`, `wsm --shutdown`, `wsm ls -la`). This page lists every command with its important options, grouped by task. `wsm --help` and `wsm <command> --help` show the full help on your machine, in [12 languages](config.md#cli-language).
 
 Commands are shown as you type them in PowerShell, Command Prompt or a Linux shell. On Windows, `wsm` and `wsm.exe` are the same.
 
@@ -96,6 +96,7 @@ Opens the inline macOS zsh shell (the same as plain `wsm`). `--gui` opens the ma
 | `wsm update` | Same as `wsm agent install`. WSL form: `wsm --update`. |
 | `wsm agent status` | Shows the agent's version and what is keeping macOS busy. |
 | `wsm upgrade-macos [--version <VERSION>] [--fetch] [--list]` | Upgrades macOS in place to the newest macOS 26 Tahoe (downloads Apple's full installer, about 17.5 GB, and starts it). `--list` only lists installers, `--fetch` only downloads. macOS 27 and later are refused. |
+| `wsm macos27 status\|startup` | The experimental macOS 27 build, and how long macOS takes to start. See [macOS 27](install/macos-27.md). |
 | `wsm trim [--password <PW>] [--force]` | Turns off background macOS services (Spotlight indexing, Siri, tips, widgets and others) to lower idle CPU use. |
 
 `--macos` takes `tahoe` (default), `sequoia`, `sonoma`, `ventura` or `monterey`, or the numbers 26, 15, 14, 13, 12. See [macOS versions](install/macos-versions.md).
@@ -206,6 +207,8 @@ The iOS Simulator needs full Xcode and has not been verified end to end yet. See
 | `wsm doctor` | Host readiness check (see above). |
 | `wsm diagnostics` | Writes a redacted report (host capabilities, `wsm.toml`, QEMU and serial logs, a GPU check with `reims-vgpu`) to your Desktop for bug reports. |
 | `wsm gpu info` | Probes the Vulkan loader and host GPU. |
+| `wsm gpu install [--download] [--remove]` | Gives macOS a Metal GPU on the host graphics card with `reims-vgpu`. See [GPU acceleration](gpu.md#install). |
+| `wsm gpu encoder` | Tests the low-latency video encoder that ChatGPT Skydive and video calls need. |
 | `wsm gpu bench [--shaders <N>] [--width <W>] [--height <H>]` | Benchmarks Orchard's shader translation and dirty-tile compositor on the host (defaults: 256 shaders, 1920x1080). |
 | `wsm bench-apps [DIR] [--frames <N>]` | Inspects real `.dmg`, `.pkg` and `.app` files in `DIR` (default `bench-apps`) and benchmarks the frame pipeline on a built-in simulator, not real macOS. |
 

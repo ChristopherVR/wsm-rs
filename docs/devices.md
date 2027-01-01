@@ -61,6 +61,8 @@ Both are on by default. What QEMU gets:
 | With `reims-vgpu` | `virtio-sound-pci` |
 | Without it | Intel HDA (`ich9-intel-hda`) with an output-only codec, or a duplex codec when the microphone is enabled |
 
+**In macOS:** QEMU's sound cards have no macOS driver, so without Orchard Audio macOS has no audio devices at all. `wsm agent install` (or `wsm update`) installs it: a Core Audio plug-in, with no kernel extension and no SIP change. Check it with `wsm exec -- system_profiler SPAudioDataType`, which should list **Orchard Audio** as the default input and output. wsmd opens the host microphone only while a Mac app records, and plays Mac audio on the host's default speakers. The first time an app records, allow the microphone when macOS asks.
+
 `enable mic` turns on `[audio] enable_microphone` and `[devices] audio_input`. `disable audio` turns off audio output only; the audio device is removed entirely when both output and input are off, or when `[audio] enabled = false`.
 
 **USB audio interfaces and headsets on Windows:** do not pass them through to macOS, as their sound may break up or stop. reims-vgpu traced one cause to QEMU for Windows picking up finished audio transfers as rarely as once a second ([commit 5a2f959d](https://github.com/steelbrain/reims-vgpu/commit/5a2f959dedf7550b2ccef72606c08e77bd1db9f6)). From the source, upstream QEMU has the same timing, and reims-vgpu's release `2026-12-28.5b25cbd` predates the fix. Neither project has confirmed the fix with a real device, and Orchard has not tested one. Instead, leave the device on Windows (`wsm devices detach <ID>` if you attached it), choose it as Windows' default sound output or input, and use macOS's virtual sound device.

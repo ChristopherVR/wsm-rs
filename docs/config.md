@@ -164,17 +164,18 @@ All keys required.
 
 ### `[compositor]`
 
-All keys required except `ui_scale`.
+All keys required except `ui_scale` and `open_on`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `seamless_mode` | boolean | `true` | Not used. |
 | `high_dpi` | boolean | `true` | Not used. |
-| `keyboard_remap` | string | `"swap-cmd-ctrl"` | `swap-cmd-ctrl`: Ctrl acts as Cmd in macOS apps. `native`: the Windows/Super key is Cmd and Ctrl stays Ctrl. Read by the Linux viewer; the current Windows viewer does not read it. |
-| `remap_exempt_bundles` | list of strings | `["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable"]` | Bundle IDs where Ctrl is never swapped (terminals need a real Ctrl). Linux viewer only, as above. |
+| `keyboard_remap` | string | `"swap-cmd-ctrl"` | `swap-cmd-ctrl`: Ctrl acts as Cmd in macOS apps. `native`: the Windows/Super key is Cmd, Alt is Option and Ctrl stays Ctrl. See [Mac keyboard](gui-apps.md#mac-keyboard). |
+| `remap_exempt_bundles` | list of strings | `["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable"]` | Bundle IDs where Ctrl is never swapped (terminals need a real Ctrl). Linux only. |
 | `clipboard_sync` | boolean | `true` | Sync the clipboard while a macOS window is open. |
 | `sync_desktop_shortcuts` | boolean | `true` | Not used. Create launchers with `wsm apps --sync-shortcuts`. |
 | `ui_scale` | string | `"auto"` | Detail of the macOS display on Windows with `reims-vgpu`. `auto` uses Retina (2x) when a monitor is scaled above 100%, a number above `100` always does, and `100` never does. Needs `display_resolution` 1920x1080 and applies when macOS starts. The size of the windows always follows the monitor they are on. Not used on Linux. Optional. |
+| `open_on` | string | `"pointer"` | Windows: the monitor that Mac windows open on. `pointer`: the one with the mouse pointer. `main`: the main one. `last`: the one the app's window was on when it was last closed. On Linux the desktop decides. Optional. |
 
 ### `[audio]`
 

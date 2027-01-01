@@ -8,11 +8,11 @@ use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DeleteObject, FW_NORMAL, OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetSystemMetrics, LWA_ALPHA, MB_ICONERROR, MB_ICONINFORMATION, MB_SETFOREGROUND, MSG,
-    MessageBoxW, PM_REMOVE, PeekMessageW, SM_CXSCREEN, SM_CYSCREEN, SendMessageW, SetLayeredWindowAttributes,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, LWA_ALPHA, MB_ICONERROR, MB_ICONINFORMATION, MB_SETFOREGROUND, MSG,
+    MessageBoxW, PM_REMOVE, PeekMessageW, SendMessageW, SetLayeredWindowAttributes,
     TranslateMessage, WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -67,9 +67,10 @@ unsafe fn show(text: &HSTRING) {
     const CENTERED: WINDOW_STYLE = WINDOW_STYLE(0x0001 | 0x0200);
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let scale = |v: i32| v * GetDpiForSystem() as i32 / 96;
+        let (monitor, dpi) = crate::place::monitor_for(&crate::viewer::viewer_config(), None);
+        let scale = |v: i32| v * dpi as i32 / 96;
         let (w, h) = (scale(620), scale(64));
-        let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
+        let (x, y) = crate::place::centered(monitor, (w, h));
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             w!("STATIC"),
