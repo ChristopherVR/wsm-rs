@@ -31,6 +31,9 @@ pub struct BridgeRoot {
     /// shares, so the bridge must also refuse writes that land inside a read-only root's
     /// `host_path` through any other root (see [`host_path_within`]).
     pub read_only: bool,
+    /// A whole drive (or `/`) from `[automount]`, not a `[[shared_folders]]` entry. Inside a
+    /// shared folder the folder's own `read_only` counts, not the drive's.
+    pub drive: bool,
 }
 
 /// True if host path `path` is `base` or lies below it, comparing whole components
@@ -57,8 +60,9 @@ pub fn host_path_within(path: &Path, base: &Path, case_insensitive: bool) -> boo
 }
 
 /// Bridge roots for this machine: existing drives (Windows) or `/` (Linux), then valid shares.
-pub fn bridge_roots(host_os: HostOs, shares: &[SharedFolderConfig]) -> Vec<BridgeRoot> {
-    bridge_roots_with_drives(host_os, shares, &existing_drive_letters())
+/// `drives_read_only` is `[automount] read_only`.
+pub fn bridge_roots(host_os: HostOs, shares: &[SharedFolderConfig], drives_read_only: bool) -> Vec<BridgeRoot> {
+    bridge_roots_with_drives(host_os, shares, &existing_drive_letters(), drives_read_only)
 }
 
 /// Like [`bridge_roots`] but with an explicit list of Windows drive letters (ignored for
@@ -67,6 +71,7 @@ pub fn bridge_roots_with_drives(
     host_os: HostOs,
     shares: &[SharedFolderConfig],
     drives: &[char],
+    drives_read_only: bool,
 ) -> Vec<BridgeRoot> {
     let mut roots = Vec::new();
     match host_os {
@@ -82,14 +87,16 @@ pub fn bridge_roots_with_drives(
                 roots.push(BridgeRoot {
                     name: letter.to_string(),
                     host_path: PathBuf::from(format!("{letter}:\\")),
-                    read_only: false,
+                    read_only: drives_read_only,
+                    drive: true,
                 });
             }
         }
         _ => roots.push(BridgeRoot {
             name: UNIX_ROOT_NAME.to_string(),
             host_path: PathBuf::from("/"),
-            read_only: false,
+            read_only: drives_read_only,
+            drive: true,
         }),
     }
     roots.extend(share_roots(host_os, shares));
@@ -104,6 +111,7 @@ pub fn share_roots(host_os: HostOs, shares: &[SharedFolderConfig]) -> Vec<Bridge
         name,
         host_path: share.host_path.clone(),
         read_only: share.read_only,
+        drive: false,
     };
     shares.map(root).collect()
 }
@@ -473,12 +481,29 @@ mod tests {
             share("/srv/data", "/Volumes/Host/Data", true),
         ];
         for os in [HostOs::Windows, HostOs::Linux] {
-            let all = bridge_roots_with_drives(os, &shares, &['C', 'D']);
+            let all = bridge_roots_with_drives(os, &shares, &['C', 'D'], false);
             let only = share_roots(os, &shares);
             assert!(all.ends_with(&only) && all.len() > only.len());
         }
         let names: Vec<_> = share_roots(HostOs::Windows, &shares).into_iter().map(|r| (r.name, r.read_only)).collect();
         assert_eq!(names, [("Home".to_string(), false), ("Data".to_string(), true)]);
+    }
+
+    #[test]
+    fn read_only_drives_leave_the_shares_as_they_are() {
+        let shares = [
+            share("/data/rw", "/Volumes/Host/Work", false),
+            share("/data/ro", "/Volumes/Host/Archive", true),
+        ];
+        for os in [HostOs::Windows, HostOs::Linux] {
+            for read_only in [false, true] {
+                let roots = bridge_roots_with_drives(os, &shares, &['C', 'D'], read_only);
+                let (drives, shared): (Vec<_>, Vec<_>) = roots.into_iter().partition(|r| r.drive);
+                assert_eq!(drives.len(), if os == HostOs::Windows { 2 } else { 1 });
+                assert!(drives.iter().all(|r| r.read_only == read_only));
+                assert_eq!(shared, share_roots(os, &shares));
+            }
+        }
     }
 
     #[test]
@@ -492,6 +517,7 @@ mod tests {
                 share(r"F:\z", "/Volumes/Host/..", false), // unusable
             ],
             &['d', 'C', 'C'],
+            false,
         );
         let names: Vec<_> = roots.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["C", "D", "Home"]);
@@ -508,6 +534,7 @@ mod tests {
                 share("/srv", "/Volumes/Host/root", false), // collides with root
             ],
             &['C'],
+            false,
         );
         assert_eq!(
             roots,
@@ -515,12 +542,14 @@ mod tests {
                 BridgeRoot {
                     name: "root".into(),
                     host_path: PathBuf::from("/"),
-                    read_only: false
+                    read_only: false,
+                    drive: true,
                 },
                 BridgeRoot {
                     name: "Home".into(),
                     host_path: PathBuf::from("/home/alice"),
-                    read_only: true
+                    read_only: true,
+                    drive: false,
                 },
             ]
         );
@@ -530,14 +559,14 @@ mod tests {
     fn translator_agrees_with_bridge_roots() {
         let shares = vec![share("/home/alice", "/Volumes/Host/Home", false)];
         let tr = PathTranslator::new(HostOs::Linux, shares.clone());
-        for root in bridge_roots_with_drives(HostOs::Linux, &shares, &[]) {
+        for root in bridge_roots_with_drives(HostOs::Linux, &shares, &[], false) {
             let guest = tr.host_to_guest(&root.host_path.to_string_lossy());
             assert_eq!(guest, format!("{GUEST_HOST_MOUNT}/{}", root.name));
             assert_eq!(tr.guest_to_host(&guest), root.host_path);
         }
         let shares = vec![share(r"C:\Users\Alice", "/Volumes/Host/Home", false)];
         let tr = PathTranslator::new(HostOs::Windows, shares.clone());
-        for root in bridge_roots_with_drives(HostOs::Windows, &shares, &['C', 'D']) {
+        for root in bridge_roots_with_drives(HostOs::Windows, &shares, &['C', 'D'], false) {
             let guest = tr.host_to_guest(&root.host_path.to_string_lossy());
             assert_eq!(guest, format!("{GUEST_HOST_MOUNT}/{}", root.name));
             assert_eq!(tr.guest_to_host(&guest), root.host_path);

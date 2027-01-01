@@ -1125,5 +1125,11 @@
   "{} opened no window and Orchard could not find out why. Showing the whole macOS desktop.": "{}이(가) 윈도우를 열지 않았으며 Orchard가 이유를 확인할 수 없습니다. macOS 데스크탑 전체를 표시합니다.",
   "Shutting macOS down safely": "macOS를 안전하게 종료하는 중",
   "Note: macOS takes {} MB of memory, and only {} MB are free. Your PC may get slow. Close some programs, or give macOS less with `wsm resources --memory`.": "참고: macOS는 메모리 {} MB를 사용하지만 남은 메모리는 {} MB뿐입니다. PC가 느려질 수 있습니다. 프로그램을 몇 개 닫거나 `wsm resources --memory`로 macOS의 메모리를 줄이세요.",
-  "Note: macOS takes {} MB of memory and up to {} MB more for its graphics, and only {} MB are free. Your PC may get slow. Close some programs, or give macOS less with `wsm resources --memory`.": "참고: macOS는 메모리 {} MB와 그래픽용으로 최대 {} MB를 더 사용하지만 남은 메모리는 {} MB뿐입니다. PC가 느려질 수 있습니다. 프로그램을 몇 개 닫거나 `wsm resources --memory`로 macOS의 메모리를 줄이세요."
+  "Note: macOS takes {} MB of memory and up to {} MB more for its graphics, and only {} MB are free. Your PC may get slow. Close some programs, or give macOS less with `wsm resources --memory`.": "참고: macOS는 메모리 {} MB와 그래픽용으로 최대 {} MB를 더 사용하지만 남은 메모리는 {} MB뿐입니다. PC가 느려질 수 있습니다. 프로그램을 몇 개 닫거나 `wsm resources --memory`로 macOS의 메모리를 줄이세요.",
+  "checking Apple's installer for damage": "Apple 설치 프로그램이 손상되었는지 확인하는 중",
+  "Apple's installer in Orchard's cache was damaged and has been deleted ({}). The next try downloads a new one": "Orchard 캐시에 있는 Apple 설치 프로그램이 손상되어 삭제했습니다({}). 다음 시도에서 새로 다운로드합니다",
+  "Apple's installer {} is damaged, but it could not be deleted ({}). Delete it by hand, so that the next try downloads a new one": "Apple 설치 프로그램 {}이(가) 손상되었지만 삭제하지 못했습니다({}). 다음 시도에서 새로 다운로드하도록 직접 삭제하세요",
+  "Apple's installer in Orchard's cache is damaged ({}). Recovery downloads macOS instead, and the next install gets a new copy": "Orchard 캐시에 있는 Apple 설치 프로그램이 손상되었습니다({}). 대신 Recovery가 macOS를 다운로드하며, 다음 설치에서는 새 사본을 받습니다",
+  "your own installer {} is damaged. Orchard has not changed it. Get a new copy, or leave out --installer to let Orchard download one": "직접 지정한 설치 프로그램 {}이(가) 손상되었습니다. Orchard는 이 파일을 변경하지 않았습니다. 새 사본을 구하거나 --installer 옵션을 빼서 Orchard가 다운로드하게 하세요",
+  "Apple's installer could not be checked for damage ({})": "Apple 설치 프로그램이 손상되었는지 확인하지 못했습니다({})"
 }

@@ -545,6 +545,23 @@ installer() {
         }
     }
 
+    /// Only the host's "erase" gets past an existing APFS volume. (The volume's own check looks at
+    /// /Volumes/Macintosh HD, which is not on the machine that runs the tests.)
+    #[cfg(unix)]
+    #[test]
+    fn prep_disk_erases_only_when_told() {
+        let stubs = r#"
+orchard_find_target_disk() { echo /dev/disk0; }
+diskutil() { case "$1" in list) echo APFS ;; *) echo "$@" >> "$V/../flags" ;; esac; }
+[() { case "$*" in *'/Volumes/Macintosh HD ]'*) return 0 ;; *) builtin [ "$@" ;; esac; }"#;
+        for (call, erased) in [("orchard_prep_disk 80", 0), ("orchard_prep_disk 80 erase", 1)] {
+            let (code, dir, lines) = run_setup_script("prep", stubs, call);
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(code, Some(0), "{call}");
+            assert_eq!(lines.iter().filter(|l| l.starts_with("eraseDisk")).count(), erased, "{call}: {lines:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn repair_clears_the_restricted_flag_on_macos_13_only() {

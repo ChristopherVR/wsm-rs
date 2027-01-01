@@ -251,6 +251,7 @@ Optional section.
 |---|---|---|---|
 | `enabled` | boolean | `true` | Mount the host drives at `/Volumes/Host` whenever macOS starts, and [link your Desktop, Documents and Downloads](filesystems.md#desktop-documents-and-downloads) into the macOS home folder. With `false`, mount on demand with `wsm mount-host`. |
 | `drives` | boolean | `true` | Give macOS every host drive (`/` on Linux). With `false`, `/Volumes/Host` holds only your `[[shared_folders]]`. See [Share only some folders](filesystems.md#share-only-some-folders). |
+| `read_only` | boolean | `false` | Refuse every write from macOS to the host drives. Each `[[shared_folders]]` entry keeps its own `read_only`, also the `host-home` entry that `wsm init` writes. See [Read-only drives](filesystems.md#read-only-drives). |
 
 ### `[input]`
 

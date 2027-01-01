@@ -33,11 +33,13 @@ impl Fixture {
                 name: "rw".into(),
                 host_path: dir.join("rw"),
                 read_only: false,
+                drive: false,
             },
             BridgeRoot {
                 name: "ro".into(),
                 host_path: dir.join("ro"),
                 read_only: true,
+                drive: false,
             },
         ];
         let cfg = HostBridgeConfig {
@@ -859,6 +861,7 @@ async fn interop_runs_host_programs_in_the_mapped_folder() {
         name: "rw".into(),
         host_path: f.dir.join("rw"),
         read_only: false,
+        drive: false,
     }];
     assert!(super::interop::host_cwd(&roots, "/Volumes/Host/rw/../..").is_none());
     assert!(super::interop::host_cwd(&roots, "/Volumes/Host/RW/.").is_some());
@@ -917,6 +920,7 @@ async fn new_roots_appear_without_restart() {
         name: name.into(),
         host_path: dir.join(name),
         read_only: false,
+        drive: false,
     };
     let current = Arc::new(Mutex::new(vec![root("first")]));
     let provider = {
@@ -1242,16 +1246,19 @@ async fn read_only_share_cannot_be_written_through_another_root() {
             name: "all".into(),
             host_path: dir.clone(),
             read_only: false,
+            drive: false,
         },
         BridgeRoot {
             name: "ro".into(),
             host_path: ro.clone(),
             read_only: true,
+            drive: false,
         },
         BridgeRoot {
             name: "rwin".into(),
             host_path: inner.clone(),
             read_only: false,
+            drive: false,
         },
     ];
     let mut cfg = HostBridgeConfig::new(TOKEN, roots, dir.join("drops"));
@@ -1342,6 +1349,119 @@ async fn read_only_share_cannot_be_written_through_another_root() {
     assert_eq!(std::fs::read(dir.join("copy.txt")).unwrap(), b"read me");
     bridge.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `[automount] read_only = true`: macOS can write nowhere on a drive, except in a shared folder
+/// that is writable itself, and there only by the folder's own name. What does not go through the
+/// share (drag out of macOS) still works.
+#[tokio::test]
+async fn read_only_drive_refuses_writes_outside_writable_shares() {
+    let dir = std::env::temp_dir().join(format!(
+        "wsm-host-bridge-drive-{}",
+        wsm_integration::random_token_hex(8).unwrap()
+    ));
+    let (work, archive) = (dir.join("work"), dir.join("work").join("archive"));
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(dir.join("doc.txt"), b"doc").unwrap();
+    std::fs::write(archive.join("old.txt"), b"old").unwrap();
+    let root = |name: &str, path: &Path, read_only: bool, drive: bool| BridgeRoot {
+        name: name.into(),
+        host_path: path.to_path_buf(),
+        read_only,
+        drive,
+    };
+    let start = |roots: Vec<BridgeRoot>| {
+        let mut cfg = HostBridgeConfig::new(TOKEN, roots, dir.join("drops"));
+        cfg.drops_port = 0;
+        cfg.webdav_port = 0;
+        start_host_bridge(cfg)
+    };
+    let client = reqwest::Client::new();
+    let send = |port: u16, method: &str, p: &str, dest: Option<&str>| {
+        let url = |p: &str| format!("http://127.0.0.1:{port}/{DAV}/Host{p}");
+        let mut r = client.request(Method::from_bytes(method.as_bytes()).unwrap(), url(p));
+        if let Some(d) = dest {
+            r = r.header("Destination", url(d));
+        }
+        let r = r.body(if method == "PUT" { "x" } else { "" });
+        async move { r.send().await.unwrap().status() }
+    };
+
+    let bridge = start(vec![
+        root("D", &dir, true, true),
+        root("Work", &work, false, false),
+        root("Archive", &archive, true, false),
+    ])
+    .await
+    .unwrap();
+    let port = bridge.webdav_addr().port();
+    let (no, created, done) = (StatusCode::FORBIDDEN, StatusCode::CREATED, StatusCode::NO_CONTENT);
+    for (method, p, dest, want) in [
+        ("GET", "/D/doc.txt", None, StatusCode::OK),
+        ("PUT", "/D/new.txt", None, no),
+        ("PUT", "/D/doc.txt", None, no),
+        ("MKCOL", "/D/dir", None, no),
+        ("DELETE", "/D/doc.txt", None, no),
+        ("LOCK", "/D/doc.txt", None, no),
+        ("MOVE", "/D/doc.txt", Some("/D/moved.txt"), no),
+        ("MOVE", "/D/doc.txt", Some("/Work/moved.txt"), no),
+        // The writable folder, by its own name only.
+        ("PUT", "/D/work/a.txt", None, no),
+        ("DELETE", "/D/work", None, no),
+        ("PUT", "/Work/a.txt", None, created),
+        ("LOCK", "/Work/a.txt", None, StatusCode::OK),
+        ("MKCOL", "/Work/dir", None, created),
+        ("MOVE", "/Work/a.txt", Some("/Work/b.txt"), created),
+        ("COPY", "/D/doc.txt", Some("/Work/doc.txt"), created),
+        ("COPY", "/Work/b.txt", Some("/D/b.txt"), no),
+        ("MOVE", "/Work/b.txt", Some("/D/b.txt"), no),
+        ("DELETE", "/Work/dir", None, done),
+        // A read-only folder inside the writable one.
+        ("PUT", "/Work/archive/new.txt", None, no),
+        ("DELETE", "/Work/archive", None, no),
+        ("PUT", "/Archive/new.txt", None, no),
+    ] {
+        assert_eq!(send(port, method, p, dest).await, want, "{method} {p} -> {dest:?}");
+    }
+    assert_eq!(dir_names(&dir), ["doc.txt", "drops", "work"]);
+    assert_eq!(dir_names(&work), ["archive", "b.txt", "doc.txt"]);
+    assert_eq!(dir_names(&archive), ["old.txt"]);
+    assert_eq!(std::fs::read(dir.join("doc.txt")).unwrap(), b"doc");
+
+    // Files dragged or copied out of macOS are uploaded to the drops server, on this same drive.
+    let drop = format!("http://127.0.0.1:{}/{TOKEN}/from-macos/note.txt", bridge.drops_addr().port());
+    assert!(client.put(drop).body("dropped").send().await.unwrap().status().is_success());
+    assert_eq!(std::fs::read(dir.join("drops").join("from-macos").join("note.txt")).unwrap(), b"dropped");
+    bridge.shutdown().await;
+
+    // A shared folder that is the whole drive keeps its own setting too, in both directions.
+    for (drive_ro, share_ro) in [(true, false), (false, true)] {
+        let bridge = start(vec![root("D", &dir, drive_ro, true), root("All", &dir, share_ro, false)]).await.unwrap();
+        let port = bridge.webdav_addr().port();
+        assert_eq!(send(port, "PUT", "/D/x.txt", None).await, no, "drive {drive_ro}, share {share_ro}");
+        assert_eq!(send(port, "PUT", "/All/x.txt", None).await, if share_ro { no } else { created });
+        bridge.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn automount_read_only_reaches_the_drives_of_this_host() {
+    let share = wsm_core::SharedFolderConfig {
+        tag: "t".into(),
+        host_path: std::env::temp_dir(),
+        guest_mount: "/Volumes/Host/Temp".into(),
+        read_only: false,
+    };
+    for read_only in [false, true] {
+        let automount = wsm_core::AutomountConfig { read_only, ..Default::default() };
+        let cfg = HostBridgeConfig::for_this_host(TOKEN, std::slice::from_ref(&share), &automount);
+        let drives: Vec<_> = cfg.roots.iter().filter(|r| r.drive).collect();
+        assert!(!drives.is_empty() && drives.iter().all(|r| r.read_only == read_only));
+        assert!(cfg.roots.iter().any(|r| r.name == "Temp" && !r.read_only));
+        // The list that is made again while wsmd runs (a USB stick) follows it too.
+        assert_eq!((cfg.roots_provider.unwrap().0)(), cfg.roots);
+    }
 }
 
 #[test]

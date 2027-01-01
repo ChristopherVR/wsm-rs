@@ -44,10 +44,12 @@ orchard_find_target_disk() {
 }
 
 # Erase the target disk as APFS "Macintosh HD", unless it already carries one (an earlier,
-# interrupted run): an existing install is never erased.
+# interrupted run): an existing install is never erased. A second argument "erase" erases that too:
+# the host gives it only when an installation broke off on a damaged installer, before anybody used
+# this macOS.
 orchard_prep_disk() {
     T=$(orchard_find_target_disk "${1:?disk size in GiB}") || return 1
-    if diskutil list "$T" | grep -q 'APFS' && [ -d '/Volumes/Macintosh HD' ]; then
+    if [ "${2:-}" != erase ] && diskutil list "$T" | grep -q 'APFS' && [ -d '/Volumes/Macintosh HD' ]; then
         orchard_log "keeping the existing Macintosh HD on $T"
         return 0
     fi

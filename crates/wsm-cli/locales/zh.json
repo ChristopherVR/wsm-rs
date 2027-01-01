@@ -1125,5 +1125,11 @@
   "{} opened no window and Orchard could not find out why. Showing the whole macOS desktop.": "{} 未打开任何窗口，Orchard 无法查明原因。现在显示整个 macOS 桌面。",
   "Shutting macOS down safely": "正在安全地关闭 macOS",
   "Note: macOS takes {} MB of memory, and only {} MB are free. Your PC may get slow. Close some programs, or give macOS less with `wsm resources --memory`.": "注意：macOS 占用 {} MB 内存，而可用内存只有 {} MB。电脑可能会变慢。请关闭一些程序，或用 `wsm resources --memory` 减少分给 macOS 的内存。",
-  "Note: macOS takes {} MB of memory and up to {} MB more for its graphics, and only {} MB are free. Your PC may get slow. Close some programs, or give macOS less with `wsm resources --memory`.": "注意：macOS 占用 {} MB 内存，其图形最多还要 {} MB，而可用内存只有 {} MB。电脑可能会变慢。请关闭一些程序，或用 `wsm resources --memory` 减少分给 macOS 的内存。"
+  "Note: macOS takes {} MB of memory and up to {} MB more for its graphics, and only {} MB are free. Your PC may get slow. Close some programs, or give macOS less with `wsm resources --memory`.": "注意：macOS 占用 {} MB 内存，其图形最多还要 {} MB，而可用内存只有 {} MB。电脑可能会变慢。请关闭一些程序，或用 `wsm resources --memory` 减少分给 macOS 的内存。",
+  "checking Apple's installer for damage": "正在检查 Apple 安装程序是否损坏",
+  "Apple's installer in Orchard's cache was damaged and has been deleted ({}). The next try downloads a new one": "Orchard 缓存中的 Apple 安装程序已损坏，现已删除（{}）。下次尝试时会重新下载",
+  "Apple's installer {} is damaged, but it could not be deleted ({}). Delete it by hand, so that the next try downloads a new one": "Apple 安装程序 {} 已损坏，但无法删除（{}）。请手动删除，以便下次尝试时重新下载",
+  "Apple's installer in Orchard's cache is damaged ({}). Recovery downloads macOS instead, and the next install gets a new copy": "Orchard 缓存中的 Apple 安装程序已损坏（{}）。将改由 Recovery 下载 macOS，下次安装时会获取新的副本",
+  "your own installer {} is damaged. Orchard has not changed it. Get a new copy, or leave out --installer to let Orchard download one": "您自己的安装程序 {} 已损坏。Orchard 没有更改它。请获取新的副本，或去掉 --installer 让 Orchard 下载",
+  "Apple's installer could not be checked for damage ({})": "无法检查 Apple 安装程序是否损坏（{}）"
 }

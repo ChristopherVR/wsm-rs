@@ -101,6 +101,27 @@ drives = false
 - Opening or dropping a file, `wsm install <file>` and `--cd` work only for files inside a shared folder.
 - This guards against mistakes, not against hostile software: while [interop](interop.md) is on, a program in macOS can run programs on your PC, which reach every file. Set `[interop] enabled = false` as well for that.
 
+### Read-only drives
+
+To let Mac apps open the files on your drives but not change or delete them, make all drives read-only:
+
+```toml
+[automount]
+read_only = true   # default: false
+```
+
+`wsmd` then refuses every write to `/Volumes/Host/C`, `/Volumes/Host/D` and so on (`/Volumes/Host/root` on Linux), also on a drive you plug in later. Finder may not show that a drive is read-only: saving or copying to it then fails with an error.
+
+**A `[[shared_folders]]` entry keeps its own `read_only`**, so you can leave single folders writable:
+
+- `wsm init` writes a `host-home` entry with `read_only = false`. Your home folder, with your Desktop and Documents, stays writable at `/Volumes/Host/Home` until you set that to `true` or remove the entry. In a `wsm.toml` without any `[[shared_folders]]`, the home folder is shared too, and follows `[automount] read_only`.
+- A writable folder is writable by its own name only: with `D:\projects` shared as `Projects`, macOS can write to `/Volumes/Host/Projects` but not to `/Volumes/Host/D/projects`. `wsm path`, `--cd` and files you open from the host use the name of the shared folder.
+- The links to your [Desktop, Documents and Downloads](#desktop-documents-and-downloads) go through a shared folder where one contains them, and through the drive otherwise. So they are writable or not like that folder.
+
+What does not go through `/Volumes/Host` works as before, also with read-only drives: dragging files out of macOS and copying them in Finder (both arrive in `drops/from-macos` in the host data folder), `wsm install`, and screenshots that `wsm` saves on the host. A Mac app that saves its own screenshots or files to a host drive needs a writable shared folder.
+
+As with `drives = false`, this guards against mistakes, not against hostile software: while [interop](interop.md) is on, a program in macOS can run programs on your PC, which can write anywhere you can.
+
 Shared folders are read when `wsmd` starts. See [Applying changes](config.md#applying-changes) for how to restart it.
 
 ## Performance and freshness

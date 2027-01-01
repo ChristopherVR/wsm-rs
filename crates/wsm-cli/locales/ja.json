@@ -1125,5 +1125,11 @@
   "{} opened no window and Orchard could not find out why. Showing the whole macOS desktop.": "{} はウインドウを開きませんでした。Orchard は原因を特定できませんでした。macOS のデスクトップ全体を表示します。",
   "Shutting macOS down safely": "macOS を安全にシステム終了しています",
   "Note: macOS takes {} MB of memory, and only {} MB are free. Your PC may get slow. Close some programs, or give macOS less with `wsm resources --memory`.": "注意: macOS は {} MB のメモリを使いますが、空きは {} MB しかありません。PC が遅くなることがあります。プログラムをいくつか閉じるか、`wsm resources --memory` で macOS のメモリを減らしてください。",
-  "Note: macOS takes {} MB of memory and up to {} MB more for its graphics, and only {} MB are free. Your PC may get slow. Close some programs, or give macOS less with `wsm resources --memory`.": "注意: macOS は {} MB のメモリと、グラフィックス用に最大 {} MB を追加で使いますが、空きは {} MB しかありません。PC が遅くなることがあります。プログラムをいくつか閉じるか、`wsm resources --memory` で macOS のメモリを減らしてください。"
+  "Note: macOS takes {} MB of memory and up to {} MB more for its graphics, and only {} MB are free. Your PC may get slow. Close some programs, or give macOS less with `wsm resources --memory`.": "注意: macOS は {} MB のメモリと、グラフィックス用に最大 {} MB を追加で使いますが、空きは {} MB しかありません。PC が遅くなることがあります。プログラムをいくつか閉じるか、`wsm resources --memory` で macOS のメモリを減らしてください。",
+  "checking Apple's installer for damage": "Apple のインストーラが破損していないか確認しています",
+  "Apple's installer in Orchard's cache was damaged and has been deleted ({}). The next try downloads a new one": "Orchard のキャッシュにある Apple のインストーラが破損していたため削除しました ({})。次回の実行時に新しいものをダウンロードします",
+  "Apple's installer {} is damaged, but it could not be deleted ({}). Delete it by hand, so that the next try downloads a new one": "Apple のインストーラ {} は破損していますが、削除できませんでした ({})。次回の実行時に新しいものをダウンロードできるよう、手動で削除してください",
+  "Apple's installer in Orchard's cache is damaged ({}). Recovery downloads macOS instead, and the next install gets a new copy": "Orchard のキャッシュにある Apple のインストーラが破損しています ({})。代わりに Recovery が macOS をダウンロードし、次回のインストールでは新しいコピーを取得します",
+  "your own installer {} is damaged. Orchard has not changed it. Get a new copy, or leave out --installer to let Orchard download one": "指定されたインストーラ {} は破損しています。Orchard はこのファイルを変更していません。新しいコピーを入手するか、 --installer を指定せずに実行して Orchard にダウンロードさせてください",
+  "Apple's installer could not be checked for damage ({})": "Apple のインストーラが破損していないか確認できませんでした ({})"
 }

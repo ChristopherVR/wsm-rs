@@ -48,11 +48,14 @@ impl Frame {
 
     /// Paint a rectangle (tests and synthetic frames).
     pub fn fill(&mut self, x: u32, y: u32, w: u32, h: u32, c: [u8; 3]) {
+        let end = (x + w).min(self.width);
+        if x >= end {
+            return;
+        }
+        let row = c.repeat((end - x) as usize);
         for yy in y..(y + h).min(self.height) {
-            for xx in x..(x + w).min(self.width) {
-                let i = (yy as usize * self.width as usize + xx as usize) * 3;
-                self.rgb[i..i + 3].copy_from_slice(&c);
-            }
+            let i = (yy as usize * self.width as usize + x as usize) * 3;
+            self.rgb[i..i + row.len()].copy_from_slice(&row);
         }
     }
 
@@ -105,6 +108,9 @@ fn is_blue([r, g, b]: [u8; 3]) -> bool {
 
 /// Share of the screen a verdict colour must cover.
 const VERDICT_MIN_SHARE: f64 = 0.04;
+/// ... or this many pixels. Terminal's window keeps its size on a larger screen: the 585x405 one of
+/// macOS 15.4's Recovery is 11 % of 1920x1080, but 3 % of 5120x1440.
+const VERDICT_MIN_PX: usize = 150_000;
 
 /// Classify the colour verdict on `frame`.
 pub fn read_verdict(frame: &Frame) -> Verdict {
@@ -137,7 +143,8 @@ pub fn read_verdict(frame: &Frame) -> Verdict {
     .into_iter()
     .max_by_key(|(_, c)| *c)
     .expect("non-empty");
-    if share(best.1) > VERDICT_MIN_SHARE {
+    // Every third pixel in both directions was looked at.
+    if share(best.1) > VERDICT_MIN_SHARE || best.1 * 9 >= VERDICT_MIN_PX {
         best.0
     } else {
         Verdict::None
@@ -159,7 +166,11 @@ pub fn lit_fraction(frame: &Frame) -> f64 {
     if n == 0 { 0.0 } else { lit as f64 / n as f64 }
 }
 
-/// Recovery's Terminal window: its background over more than 5 % of the screen. That is a
+/// 5 % of 2560x1440. The smallest Terminal window seen, 585x405, is larger.
+const TERMINAL_MIN_PX: usize = 180_000;
+
+/// Recovery's Terminal window: its background over more than 5 % of the screen, or over
+/// `TERMINAL_MIN_PX` on a screen so large that the window is less than that. That is a
 /// dark slate (about 38,44,56), as in macOS 26 Tahoe's Recovery, or the flat dark grey 30,30,30
 /// of macOS 15.4's Recovery. Tahoe's own Recovery windows (language list, Time Machine) use
 /// that grey too, over 20 % of the screen, so it only counts in the top-left area where
@@ -185,7 +196,7 @@ pub fn terminal_visible(frame: &Frame) -> bool {
             }
         }
     }
-    n > 0 && hit * 20 > n
+    n > 0 && (hit * 20 > n || hit * 36 >= TERMINAL_MIN_PX)
 }
 
 /// Coarse fingerprint of a frame: equal for frames that look the same (used to tell a settled
@@ -230,13 +241,30 @@ fn is_card_white([r, g, b]: [u8; 3]) -> bool {
     lo >= 228 && hi - lo <= 8
 }
 
+/// Setup Assistant's card in points: it has this size on every screen. macOS draws a point as one
+/// pixel, or as 2x2 on a screen it treats as Retina.
+const CARD_POINTS: (u32, u32) = (800, 600);
+/// The smallest card worth looking at on a large screen, a little under [`CARD_POINTS`]: its
+/// bottom 63 points can be a darker bar (WSM `setup_assistant.cpp`, Reduce Transparency).
+const CARD_MIN_PX: (u32, u32) = (720, 500);
+
+/// The least width and height of a card: a share of the screen, but never more than
+/// [`CARD_MIN_PX`]. The card is 42 % of a 1920x1080 screen's width, 23 % of 3440x1440, 16 % of
+/// 5120x1440 and 10 % of 7680x2160, so a share alone misses it on wide and on very large screens.
+fn least_card(screen_w: u32, screen_h: u32, height_share: u32) -> (u32, u32) {
+    ((screen_w / 5).min(CARD_MIN_PX.0), (screen_h / height_share).min(CARD_MIN_PX.1))
+}
+
 /// Locate the centered light card, if one is on screen.
 pub fn detect_card(frame: &Frame) -> Option<Card> {
     if !frame.valid() || frame.width < 320 || frame.height < 200 {
         return None;
     }
     let (w, h) = (frame.width, frame.height);
-    let min_run = (w / 5).max(40);
+    let (min_run, min_height) = least_card(w, h, 6);
+    // Shares of the width up to 16:9. A wider screen of the same height gets no more room.
+    let off_center = (w * 15 / 100).min(h * 27 / 100);
+    let tol = (w / 40).min(h / 22).max(4);
     // Per scanned row: the longest run of white pixels, if it is wide and centered.
     let mut rows: Vec<(u32, u32, u32)> = Vec::new();
     for y in (h / 12..h * 11 / 12).step_by(2) {
@@ -257,7 +285,7 @@ pub fn detect_card(frame: &Frame) -> Option<Card> {
         let (lx, rx) = best;
         let run = rx - lx;
         let mid = (lx + rx) / 2;
-        if run >= min_run && run <= w * 85 / 100 && mid.abs_diff(w / 2) <= w * 15 / 100 {
+        if run >= min_run && run <= w * 85 / 100 && mid.abs_diff(w / 2) <= off_center {
             rows.push((y, lx, rx));
         }
     }
@@ -270,7 +298,6 @@ pub fn detect_card(frame: &Frame) -> Option<Card> {
     };
     let lx = median(rows.iter().map(|r| r.1).collect());
     let rx = median(rows.iter().map(|r| r.2).collect());
-    let tol = (w / 40).max(4);
     let kept: Vec<u32> = rows
         .iter()
         .filter(|r| r.1.abs_diff(lx) <= tol && r.2.abs_diff(rx) <= tol)
@@ -282,7 +309,7 @@ pub fn detect_card(frame: &Frame) -> Option<Card> {
     let top = *kept.iter().min()?;
     let bottom = *kept.iter().max()? + 1;
     let (cw, ch) = (rx - lx, bottom - top);
-    if ch < h / 6 {
+    if ch < min_height {
         return None;
     }
     let aspect = cw as f64 / ch as f64;
@@ -327,8 +354,13 @@ pub fn card_means_finished(
     }
     // Setup Assistant's card is 800x600 at any resolution: 62 % by 75 % of the 1280x800
     // screen the install runs at, so up to four fifths counts (a maximised window is larger).
-    let w_ok = c.width >= screen_w / 5 && c.width <= screen_w * 4 / 5;
-    let h_ok = c.height >= screen_h / 5 && c.height <= screen_h * 4 / 5;
+    // A card of exactly its size may be taller: it is 83 % of a screen that is 720 points high.
+    let (min_w, min_h) = least_card(screen_w, screen_h, 5);
+    let own_size = [1, 2].into_iter().any(|dpi| {
+        c.width.abs_diff(CARD_POINTS.0 * dpi) <= 24 * dpi && c.height.abs_diff(CARD_POINTS.1 * dpi) <= 24 * dpi
+    });
+    let w_ok = c.width >= min_w && c.width <= screen_w * 4 / 5;
+    let h_ok = c.height >= min_h && (own_size || c.height <= screen_h * 4 / 5);
     w_ok && h_ok && stable_secs >= 60 && quiet_secs >= 300
 }
 
@@ -607,6 +639,115 @@ mod tests {
             assert!(card_means_finished(Some(c), w, h, 60, 300));
             assert!(!card_means_finished(Some(c), w, h, 59, 300));
             assert!(!card_means_finished(Some(c), w, h, 60, 299));
+        }
+    }
+
+    /// Screens from 16:9 to 32:9 and up to 8K, with the scale macOS may use on them.
+    const SCREENS: [(u32, u32, u32); 17] = [
+        // 16:9 and 16:10
+        (1280, 720, 1),
+        (1280, 800, 1),
+        (1920, 1080, 1),
+        (2560, 1440, 1),
+        (3840, 2160, 1),
+        (3840, 2160, 2),
+        (5120, 2880, 1),
+        (7680, 4320, 1),
+        // 21:9
+        (2560, 1080, 1),
+        (3440, 1440, 1),
+        (3440, 1440, 2),
+        (3840, 1600, 1),
+        (5120, 2160, 1),
+        // 32:9
+        (3840, 1080, 1),
+        (5120, 1440, 1),
+        (5120, 1440, 2),
+        (7680, 2160, 1),
+    ];
+
+    /// Setup Assistant's card at its real size, 800x600 points.
+    #[test]
+    fn detects_the_real_card_on_wide_and_large_screens() {
+        for (w, h, dpi) in SCREENS {
+            for white in [[250, 250, 250], [236, 236, 236]] {
+                let mut f = setup_frame(w, h, 800 * dpi);
+                let (x, y) = ((w - 800 * dpi) / 2, (h - 600 * dpi) / 2);
+                f.fill(x, y, 800 * dpi, 600 * dpi, white);
+                f.fill(x + 40 * dpi, y + 60 * dpi, 400 * dpi, 12 * dpi, [30, 30, 30]);
+                let c = detect_card(&f).unwrap_or_else(|| panic!("{w}x{h} @{dpi}"));
+                assert!(c.width.abs_diff(800 * dpi) <= 4 && c.height.abs_diff(600 * dpi) <= 6, "{w}x{h}: {c:?}");
+                assert!(card_means_finished(Some(c), w, h, 60, 300), "{w}x{h} @{dpi}");
+                assert!(!card_means_finished(Some(c), w, h, 59, 300));
+                assert!(!card_means_finished(Some(c), w, h, 60, 299));
+                // A darker bar over its bottom 63 points.
+                f.fill(x, y + 537 * dpi, 800 * dpi, 63 * dpi, [128; 3]);
+                let c = detect_card(&f).unwrap_or_else(|| panic!("{w}x{h} @{dpi} with a bar"));
+                assert!(card_means_finished(Some(c), w, h, 60, 300), "{w}x{h} @{dpi} with a bar");
+            }
+        }
+    }
+
+    #[test]
+    fn other_light_areas_are_no_card_on_any_screen() {
+        // The limits no longer change above 3600 pixels of width and 3000 of height.
+        for (w, h, _) in SCREENS.into_iter().filter(|s| s.2 == 1 && s.1 <= 1600) {
+            let dark = || Frame::solid(w, h, [40, 60, 90]);
+            let finished = |f: &Frame| card_means_finished(detect_card(f), w, h, 999, 999);
+            let centered = |cw: u32, ch: u32| {
+                let mut f = dark();
+                f.fill((w - cw) / 2, (h - ch) / 2, cw, ch, [250; 3]);
+                f
+            };
+            assert_eq!(detect_card(&dark()), None);
+            assert!(!finished(&Frame::solid(w, h, [255; 3])), "{w}x{h} white");
+            // Maximised, or all but a narrow frame.
+            assert!(!finished(&centered(w * 19 / 20, h * 19 / 20)), "{w}x{h} maximised");
+            // A square panel and a low strip.
+            assert_eq!(detect_card(&centered(h * 7 / 10, h * 7 / 10)), None, "{w}x{h} square");
+            assert_eq!(detect_card(&centered(h * 7 / 10, h / 4)), None, "{w}x{h} strip");
+            // An alert or an installer's progress window.
+            if w >= 2560 {
+                assert_eq!(detect_card(&centered(480, 340)), None, "{w}x{h} alert");
+            }
+            // A card-sized window left of the middle, as Finder opens it. On a 16:9 screen and on a
+            // wider one of the same height it may be off by the same number of pixels.
+            let off = h * 30 / 100;
+            if w / 2 > 400 + off {
+                let mut f = dark();
+                f.fill(w / 2 - 400 - off, (h - 600) / 2, 800, 600, [250; 3]);
+                assert_eq!(detect_card(&f), None, "{w}x{h} off center");
+            }
+            // Tinted, so not the card.
+            let mut f = dark();
+            f.fill((w - 800) / 2, (h - 600) / 2, 800, 600, [236, 236, 200]);
+            assert_eq!(detect_card(&f), None, "{w}x{h} tinted");
+        }
+    }
+
+    /// Recovery comes before the card: its Terminal has the same size on every screen too.
+    #[test]
+    fn finds_terminal_and_its_verdicts_on_wide_and_large_screens() {
+        for (w, h, dpi) in SCREENS {
+            let mut f = Frame::solid(w, h, [20, 20, 20]);
+            assert!(!terminal_visible(&f));
+            // Recovery's own windows are in the middle and use Terminal's grey.
+            let mut own = f.clone();
+            own.fill(w / 2 - 398 * dpi, h / 2 - 313 * dpi, 796 * dpi, 626 * dpi, [30, 30, 30]);
+            if w >= 1920 * dpi {
+                assert!(!terminal_visible(&own), "{w}x{h} @{dpi}");
+            }
+            f.fill(42 * dpi, 57 * dpi, 585 * dpi, 405 * dpi, [30, 30, 30]);
+            if w >= 1920 * dpi {
+                assert!(terminal_visible(&f), "{w}x{h} @{dpi}");
+            }
+            assert_eq!(read_verdict(&f), Verdict::None);
+            f.fill(42 * dpi, 85 * dpi, 585 * dpi, 377 * dpi, [0, 187, 0]);
+            assert_eq!(read_verdict(&f), Verdict::Green, "{w}x{h} @{dpi}");
+            // An icon is none, however large the screen.
+            let mut icon = Frame::solid(w, h, [20, 20, 20]);
+            icon.fill(10, 10, 128, 128, [0, 200, 0]);
+            assert_eq!(read_verdict(&icon), Verdict::None);
         }
     }
 

@@ -3,6 +3,7 @@
 //! switch languages and old records remain usable. Leave unknown details alone.
 use std::fmt::Display;
 use wsm_core::setup_state::SetupState;
+use wsm_integration::apple_installer::DamagedInstaller;
 
 use crate::i18n;
 
@@ -21,6 +22,11 @@ pub(crate) const MESSAGES: &[&str] = &[
     "this Recovery has no command-line installer (startosinstall)",
     "startosinstall refused to install (see the log on the saved screen)",
     "copying Apple's installer ({} GiB) from the host",
+    "checking Apple's installer for damage",
+    "Apple's installer in Orchard's cache was damaged and has been deleted ({}). The next try downloads a new one",
+    "Apple's installer {} is damaged, but it could not be deleted ({}). Delete it by hand, so that the next try downloads a new one",
+    "Apple's installer in Orchard's cache is damaged ({}). Recovery downloads macOS instead, and the next install gets a new copy",
+    "your own installer {} is damaged. Orchard has not changed it. Get a new copy, or leave out --installer to let Orchard download one",
     "{}, and the installer window could not be opened. Run `wsm install-os --manual` to install by hand",
     "starting the installed disk's Recovery (attempt {})",
     "could not start the installed disk's Recovery (Cmd+R) with the setup stick",
@@ -41,6 +47,23 @@ pub(crate) const MESSAGES: &[&str] = &[
     "signing in ({} min), orchard-agent online, expected session={}, Finder={}, Setup Assistant={}",
     "waiting for the macOS desktop ({} min), awaiting orchard-agent",
 ];
+
+/// What to say about a damaged installer after `discarded`, the attempt to delete it. A file of the
+/// user's own is never deleted.
+pub(crate) fn damaged_installer(d: &DamagedInstaller, discarded: anyhow::Result<()>) -> String {
+    let path = d.path().display();
+    match discarded {
+        _ if !d.is_own() => format!(
+            "your own installer {path} is damaged. Orchard has not changed it. Get a new copy, or leave out --installer to let Orchard download one"
+        ),
+        Ok(()) => format!(
+            "Apple's installer in Orchard's cache was damaged and has been deleted ({path}). The next try downloads a new one"
+        ),
+        Err(e) => format!(
+            "Apple's installer {path} is damaged, but it could not be deleted ({e:#}). Delete it by hand, so that the next try downloads a new one"
+        ),
+    }
+}
 
 pub(crate) fn progress(state: &SetupState, now: u64) -> String {
     state.progress_line_with_detail(now, &display(&state.detail))

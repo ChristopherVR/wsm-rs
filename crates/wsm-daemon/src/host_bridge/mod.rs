@@ -54,7 +54,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use wsm_core::{DaemonConfig, HostOs, SharedFolderConfig};
+use wsm_core::{AutomountConfig, DaemonConfig, HostOs, SharedFolderConfig};
 use wsm_integration::path_bridge::{BridgeRoot, bridge_roots, share_roots};
 
 pub use wsm_integration::agent::webdav_secret;
@@ -149,15 +149,16 @@ impl HostBridgeConfig {
 
     /// Defaults for this machine: roots from [`bridge_roots`] for the running host OS plus
     /// `shares` (re-enumerated while running, so new drive letters appear), drops under
-    /// `wsm_core::default_data_dir()/drops`. Without `drives` only `shares` are served.
-    pub fn for_this_host(token: impl Into<String>, shares: &[SharedFolderConfig], drives: bool) -> Self {
+    /// `wsm_core::default_data_dir()/drops`. Without `automount.drives` only `shares` are served.
+    pub fn for_this_host(token: impl Into<String>, shares: &[SharedFolderConfig], automount: &AutomountConfig) -> Self {
         let host_os = if cfg!(windows) {
             HostOs::Windows
         } else {
             HostOs::Linux
         };
+        let (drives, read_only) = (automount.drives, automount.read_only);
         let roots = move |shares: &[SharedFolderConfig]| {
-            if drives { bridge_roots(host_os, shares) } else { share_roots(host_os, shares) }
+            if drives { bridge_roots(host_os, shares, read_only) } else { share_roots(host_os, shares) }
         };
         let mut cfg = Self::new(
             token,

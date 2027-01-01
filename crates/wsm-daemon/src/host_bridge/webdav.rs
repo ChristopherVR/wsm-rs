@@ -232,15 +232,15 @@ enum Reach {
 /// request came through: drive roots (`C`, `root`) overlap the shares, so a share's
 /// `read_only` flag alone would protect only its alias.
 ///
-/// `roots` are every bridge root's `(host_path, read_only)`. The closest root folder strictly
-/// enclosing the target decides (a writable share nested in a read-only one stays writable,
-/// a read-only share nested in a writable one or in a drive stays read-only; a root folder
-/// itself is an entry of its parent, so creating, deleting or renaming it is decided by the
-/// root above it). With [`Reach::Tree`] a target that contains a read-only root is refused too
-/// (deleting or moving `C:\Users` must not take a read-only `C:\Users\me\code` with it).
-/// Blocking.
+/// `roots` are all bridge roots. The closest shared folder strictly enclosing the target decides,
+/// or the closest drive when no shared folder does (a writable share nested in a read-only one
+/// or in a read-only drive stays writable, a read-only share nested in a writable one or in a
+/// drive stays read-only, also one that shares the whole drive; a root folder itself is an entry
+/// of its parent, so creating, deleting or renaming it is decided by the root above it). With
+/// [`Reach::Tree`] a target that contains a read-only root is refused too (deleting or moving
+/// `C:\Users` must not take a read-only `C:\Users\me\code` with it). Blocking.
 fn writable_blocking(
-    roots: &[(PathBuf, bool)],
+    roots: &[BridgeRoot],
     path: &Path,
     last: Last,
     reach: Reach,
@@ -248,10 +248,11 @@ fn writable_blocking(
     let target = canonical_location(path, last);
     let ci = cfg!(windows);
     let depth = |p: &Path| p.components().count();
-    let mut closest: Option<(usize, bool, PathBuf)> = None;
-    for (host_path, read_only) in roots {
-        let root = canonical_location(host_path, Last::Follow);
-        if reach == Reach::Tree && *read_only && host_path_within(&root, &target, ci) {
+    // The closest enclosing shared folder, and the closest enclosing drive.
+    let (mut share, mut drive): (Option<(usize, bool, PathBuf)>, _) = (None, None);
+    for r in roots {
+        let root = canonical_location(&r.host_path, Last::Follow);
+        if reach == Reach::Tree && r.read_only && host_path_within(&root, &target, ci) {
             tracing::debug!(
                 "host bridge refused {} (contains read-only {})",
                 path.display(),
@@ -259,12 +260,13 @@ fn writable_blocking(
             );
             return Err(StatusCode::FORBIDDEN);
         }
+        let closest = if r.drive { &mut drive } else { &mut share };
         let encloses = host_path_within(&target, &root, ci) && depth(&target) > depth(&root);
         if encloses && closest.as_ref().is_none_or(|(d, _, _)| depth(&root) > *d) {
-            closest = Some((depth(&root), *read_only, root));
+            *closest = Some((depth(&root), r.read_only, root));
         }
     }
-    match closest {
+    match share.or(drive) {
         Some((_, true, root)) => {
             tracing::debug!(
                 "host bridge refused write to {} (read-only {})",
@@ -284,14 +286,10 @@ async fn writable(
     last: Last,
     reach: Reach,
 ) -> Result<(), StatusCode> {
-    let snapshot = state.roots.snapshot();
-    if !snapshot.iter().any(|r| r.read_only) {
+    let roots = state.roots.snapshot();
+    if !roots.iter().any(|r| r.read_only) {
         return Ok(());
     }
-    let roots: Vec<(PathBuf, bool)> = snapshot
-        .iter()
-        .map(|r| (r.host_path.clone(), r.read_only))
-        .collect();
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || writable_blocking(&roots, &path, last, reach))
         .await

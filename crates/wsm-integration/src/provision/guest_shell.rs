@@ -65,8 +65,9 @@ pub enum Step {
     Probe,
     /// The setup stick is mounted.
     StickPresent,
-    /// Erase the target disk (by size, in GiB) unless it already has Macintosh HD.
-    PrepDisk { disk_gb: u32 },
+    /// Erase the target disk (by size, in GiB) unless it already has Macintosh HD. `erase`: also
+    /// then, when what is on it cannot be used and nobody has used it.
+    PrepDisk { disk_gb: u32, erase: bool },
     /// Macintosh HD is mounted and writable.
     PickTarget,
     /// Copy and expand Apple's full installer from the attached package disk of `bytes` bytes
@@ -96,15 +97,18 @@ pub fn step_command(step: Step, on_stick: bool) -> Option<String> {
             "ls /Volumes/*/{STEPS_FILE}||{{ d=$(diskutil list external|grep {STICK_LABEL}|grep -o 'disk[0-9]*s[0-9]*'|head -1);\
 [ -n \"$d\" ]&&mkdir -p /Volumes/{STICK_LABEL}&&mount -t msdos -o rdonly /dev/$d /Volumes/{STICK_LABEL};ls /Volumes/*/{STEPS_FILE};}}"
         ),
-        (Step::PrepDisk { disk_gb }, true) => from_stick(&format!("orchard_prep_disk {disk_gb}")),
-        (Step::PrepDisk { disk_gb }, false) => {
+        (Step::PrepDisk { disk_gb, erase }, true) => {
+            from_stick(&format!("orchard_prep_disk {disk_gb}{}", if erase { " erase" } else { "" }))
+        }
+        (Step::PrepDisk { disk_gb, erase }, false) => {
+            let keep = if erase { "" } else { "[ -d '/Volumes/Macintosh HD' ]||" };
             let want = u64::from(disk_gb) * 1_073_741_824;
             let (lo, hi) = (want - want / 33, want + want / 33);
             format!(
                 "T=;for d in $(diskutil list internal physical|grep '^/dev/disk'|cut -d' ' -f1);do \
 b=$(diskutil info $d|sed -n 's/.*Disk Size:.*(\\([0-9]*\\) Bytes).*/\\1/p');\
 [ \"${{b:-0}}\" -ge {lo} ]&&[ \"${{b:-0}}\" -le {hi} ]&&T=$d;done;[ -n \"$T\" ]&&\
-{{ [ -d '/Volumes/Macintosh HD' ]||diskutil eraseDisk APFS 'Macintosh HD' GPT $T;}}"
+{{ {keep}diskutil eraseDisk APFS 'Macintosh HD' GPT $T;}}"
             )
         }
         (Step::PickTarget, true) => from_stick("orchard_pick_target"),
@@ -147,7 +151,8 @@ mod tests {
         for step in [
             Step::Probe,
             Step::StickPresent,
-            Step::PrepDisk { disk_gb: 80 },
+            Step::PrepDisk { disk_gb: 80, erase: false },
+            Step::PrepDisk { disk_gb: 80, erase: true },
             Step::PickTarget,
             Step::StageInstaller { bytes: 15_667_278_673 },
             Step::StartInstall,
@@ -215,7 +220,7 @@ mod tests {
     #[test]
     fn stick_lines_stay_short() {
         for step in [
-            Step::PrepDisk { disk_gb: 80 },
+            Step::PrepDisk { disk_gb: 80, erase: true },
             Step::PickTarget,
             Step::StartInstall,
             Step::OfflineSetup,
@@ -244,7 +249,7 @@ mod tests {
     fn typed_fallbacks_cover_the_install_but_never_the_secrets() {
         assert!(step_command(Step::OfflineSetup, false).is_none());
         assert!(step_command(Step::OpenInstaller, false).is_none());
-        let prep = step_command(Step::PrepDisk { disk_gb: 80 }, false).unwrap();
+        let prep = step_command(Step::PrepDisk { disk_gb: 80, erase: false }, false).unwrap();
         // 80 GiB +- 3 %.
         let want = 80u64 * 1_073_741_824;
         let (lo, hi) = (want - want / 33, want + want / 33);
@@ -252,7 +257,10 @@ mod tests {
             prep.contains(&format!("-ge {lo} ]")) && prep.contains(&format!("-le {hi} ]")),
             "{prep}"
         );
-        assert!(prep.contains("diskutil eraseDisk APFS 'Macintosh HD' GPT $T"));
+        assert!(prep.contains("[ -d '/Volumes/Macintosh HD' ]||diskutil eraseDisk APFS 'Macintosh HD' GPT $T"));
+        let erase = |on_stick| step_command(Step::PrepDisk { disk_gb: 80, erase: true }, on_stick).unwrap();
+        assert!(erase(false).contains("&&{ diskutil eraseDisk APFS 'Macintosh HD' GPT $T"), "{}", erase(false));
+        assert!(erase(true).ends_with("orchard_prep_disk 80 erase"));
         let start = step_command(Step::StartInstall, false).unwrap();
         assert!(start.contains("--agreetolicense") && start.contains("exit 3"));
     }

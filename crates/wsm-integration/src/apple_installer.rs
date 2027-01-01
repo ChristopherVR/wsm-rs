@@ -248,16 +248,168 @@ pub async fn verify_local(path: &Path, release: MacOsRelease) -> Result<(PathBuf
     bail!("no {} InstallAssistant.pkg of this size in Apple's current catalog", release.display_name())
 }
 
-fn verify_reader(mut source: impl std::io::Read, chunks: &Chunklist) -> Result<()> {
+fn verify_reader(source: impl std::io::Read, chunks: &Chunklist) -> Result<()> {
+    mismatch(source, chunks)?.map_or(Ok(()), Err)
+}
+
+/// Where `source` first differs from what Apple published, if it does. `Err`: it could not be
+/// read, which says nothing about its content.
+fn mismatch(mut source: impl std::io::Read, chunks: &Chunklist) -> std::io::Result<Option<anyhow::Error>> {
     let mut buffer = vec![0; 1024 * 1024];
     let mut verifier = chunks.verifier();
     loop {
         let n = source.read(&mut buffer)?;
-        if n == 0 {
-            return verifier.finish();
+        let checked = if n == 0 { verifier.finish() } else { verifier.update(&buffer[..n]) };
+        if n == 0 || checked.is_err() {
+            return Ok(checked.err());
         }
-        verifier.update(&buffer[..n])?;
     }
+}
+
+/// An installer package whose content is not what Apple published.
+///
+/// Checking for damage only after an installation failed, and never deleting a file the user
+/// chose, follow WSM 0.3.0 (`provisioner.cpp`, `discard_damaged_installer`, Apache-2.0, Copyright
+/// 2026 mxhm11cr and WSM contributors). This is an independent implementation.
+#[derive(Debug)]
+pub struct DamagedInstaller {
+    path: PathBuf,
+    /// What is wrong with it.
+    pub reason: String,
+    /// Orchard downloaded it into its own cache: [`DamagedInstaller::discard`] may delete it.
+    own: bool,
+    stamp: Stamp,
+}
+
+/// Size and time of a file, to notice that it is another one by now.
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp(path: &Path) -> std::io::Result<Stamp> {
+    std::fs::metadata(path).map(|m| (m.len(), m.modified().ok()))
+}
+
+/// Check `pkg` again against Apple's integrity data, after a failure that a damaged package
+/// explains. This reads the whole file (about 15 GB). `supplied`: the user named it with
+/// `--installer`. `Err` when it cannot be told, for example offline.
+pub async fn find_damage(
+    pkg: &Path,
+    release: MacOsRelease,
+    cache_dir: &Path,
+    supplied: bool,
+) -> Result<Option<DamagedInstaller>> {
+    let client = client()?;
+    let downloaded = own_download(pkg, cache_dir).filter(|_| !supplied);
+    let urls = match &downloaded {
+        Some(meta) => vec![meta.installer.integrity_url.clone()],
+        None => {
+            let size = std::fs::metadata(pkg).with_context(|| format!("opening {}", pkg.display()))?.len();
+            let catalog = get_small(&client, CATALOG_URL, CATALOG_MAX_BYTES).await?;
+            let same_size = candidates(&catalog, release)?.into_iter().filter(|c| c.size == size);
+            same_size.map(|c| c.integrity_url).collect()
+        }
+    };
+    let mut lists = Vec::new();
+    for url in urls {
+        ensure!(apple_https(&url), "{url} is not on Apple's servers");
+        lists.push(Chunklist::parse(&get_small(&client, &url, SMALL_MAX_BYTES).await?)?);
+    }
+    let (pkg, cache_dir) = (pkg.to_path_buf(), cache_dir.to_path_buf());
+    tokio::task::spawn_blocking(move || compare(&pkg, &lists, &cache_dir, supplied)).await?
+}
+
+/// [`find_damage`] with Apple's integrity data at hand: `pkg` is fine when it matches one of
+/// `lists`. Blocking.
+pub fn compare(pkg: &Path, lists: &[Chunklist], cache_dir: &Path, supplied: bool) -> Result<Option<DamagedInstaller>> {
+    let before = stamp(pkg)?;
+    let mut reason = None;
+    for list in lists {
+        match mismatch(std::fs::File::open(pkg)?, list)? {
+            None => return Ok(None),
+            Some(e) => reason = Some(format!("{e:#}")),
+        }
+    }
+    let reason = reason.context("Apple's catalog has no installer to compare it with")?;
+    ensure!(stamp(pkg)? == before, "{} changed while it was checked", pkg.display());
+    Ok(Some(DamagedInstaller {
+        path: pkg.to_path_buf(),
+        reason,
+        own: !supplied && own_download(pkg, cache_dir).is_some(),
+        stamp: before,
+    }))
+}
+
+impl DamagedInstaller {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether Orchard downloaded it. Otherwise it is the user's file, and stays as it is.
+    pub fn is_own(&self) -> bool {
+        self.own
+    }
+
+    /// Delete the package and the files next to it, so that the next install downloads it again.
+    /// The description goes first: without it, [`cached`] no longer offers the package even if the
+    /// package itself cannot be deleted yet (on Windows, while QEMU has it open).
+    pub fn discard(&self) -> Result<()> {
+        ensure!(self.own, "{} is not Orchard's own download", self.path.display());
+        ensure!(
+            sole_file(&self.path) && stamp(&self.path)? == self.stamp,
+            "{} is another file by now",
+            self.path.display()
+        );
+        let with = |end: &str| {
+            let mut name = self.path.clone().into_os_string();
+            name.push(end);
+            PathBuf::from(name)
+        };
+        for file in [sidecar(&self.path), with(".part"), with(".done"), self.path.clone()] {
+            match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("could not delete {}", file.display()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The description of `pkg` when it is a file that [`download`] put into `cache_dir`: in that very
+/// folder, under the name it gives, with its description, and under no other name. A link, a copy
+/// that somebody placed there, and a file that also has a name elsewhere are the user's.
+fn own_download(pkg: &Path, cache_dir: &Path) -> Option<CachedInstaller> {
+    let folder = std::fs::canonicalize(pkg.parent()?).ok()?;
+    if folder != std::fs::canonicalize(cache_dir).ok()? || !sole_file(pkg) {
+        return None;
+    }
+    let meta: CachedInstaller = serde_json::from_slice(&std::fs::read(sidecar(pkg)).ok()?).ok()?;
+    (pkg.file_name()?.to_str()? == meta.installer.file_name()).then_some(meta)
+}
+
+/// Whether `path` is a regular file, no link, and the only name of its content.
+fn sole_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) && names_of(path).is_ok_and(|n| n == 1)
+}
+
+/// How many names (hard links) a file has.
+#[cfg(unix)]
+fn names_of(path: &Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).map(|m| m.nlink())
+}
+
+/// How many names (hard links) a file has.
+#[cfg(windows)]
+fn names_of(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let file = std::fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for the whole call, and `info` is a valid buffer.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+    Ok(u64::from(info.nNumberOfLinks))
 }
 
 /// Metadata kept next to a complete cached installer.
@@ -609,6 +761,154 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Integrity data in Apple's format for `data`, in chunks of 4 bytes.
+    fn chunklist(data: &[u8]) -> Chunklist {
+        let chunks: Vec<&[u8]> = data.chunks(4).collect();
+        let mut raw = b"CNKL".to_vec();
+        raw.extend_from_slice(&36u32.to_le_bytes());
+        raw.extend_from_slice(&[1, 1, 2, 0]);
+        raw.extend_from_slice(&(chunks.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&36u64.to_le_bytes());
+        raw.extend_from_slice(&(36 + 36 * chunks.len() as u64).to_le_bytes());
+        for c in chunks {
+            raw.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&Sha256::digest(c));
+        }
+        let digest = Sha256::digest(&raw);
+        raw.extend_from_slice(&digest);
+        Chunklist::parse(&raw).unwrap()
+    }
+
+    const GOOD: &[u8] = b"InstallAssistant";
+    const BAD: &[u8] = b"InstallAsXistant";
+
+    /// A cache folder with one download of Orchard's that holds `content`, and the package's path.
+    fn cache_with(name: &str, content: &[u8]) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("wsm-inst-damage-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        let installer = FullInstaller {
+            product_id: "142-1".into(),
+            version: "15.8.3".into(),
+            build: "24H241".into(),
+            url: String::new(),
+            size: GOOD.len() as u64,
+            integrity_url: String::new(),
+            post_date: String::new(),
+        };
+        let pkg = dir.join(installer.file_name());
+        std::fs::write(&pkg, content).unwrap();
+        let meta = CachedInstaller { release: MacOsRelease::Sequoia, installer };
+        std::fs::write(sidecar(&pkg), serde_json::to_vec(&meta).unwrap()).unwrap();
+        (root, pkg)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_damaged_download_is_deleted_with_its_files() {
+        let (root, pkg) = cache_with("own", BAD);
+        let dir = pkg.parent().unwrap();
+        for other in ["InstallAssistant-15.8.3-24H241.pkg.part", "InstallAssistant-15.8.3-24H241.pkg.done", "keep.txt"] {
+            std::fs::write(dir.join(other), b"x").unwrap();
+        }
+        // It has the right size, so the cache offers it.
+        assert_eq!(cached(dir, MacOsRelease::Sequoia).len(), 1);
+        let d = compare(&pkg, &[chunklist(GOOD)], dir, false).unwrap().expect("damaged");
+        assert!(d.is_own() && d.path() == pkg && d.reason.contains("chunk 3 of 4"), "{d:?}");
+        assert!(pkg.exists(), "only discard() deletes");
+        d.discard().unwrap();
+        assert_eq!(names(dir), ["keep.txt"]);
+        assert!(cached(dir, MacOsRelease::Sequoia).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_intact_or_unknown_package_is_not_damaged() {
+        let (root, pkg) = cache_with("intact", GOOD);
+        let dir = pkg.parent().unwrap();
+        assert!(compare(&pkg, &[chunklist(GOOD)], dir, false).unwrap().is_none());
+        // Two products of the same size: one match is enough.
+        assert!(compare(&pkg, &[chunklist(BAD), chunklist(GOOD)], dir, false).unwrap().is_none());
+        // Nothing to compare with, or no file: not known, which is not "damaged".
+        assert!(compare(&pkg, &[], dir, false).is_err());
+        assert!(compare(&dir.join("gone.pkg"), &[chunklist(GOOD)], dir, false).is_err());
+        assert_eq!(names(dir).len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Whatever way the user's own package takes to get here, it stays as it is.
+    #[test]
+    fn a_users_damaged_package_is_never_deleted() {
+        let list = [chunklist(GOOD)];
+        let kept = |pkg: &Path, dir: &Path, supplied: bool, what: &str| {
+            let before = names(dir);
+            let d = compare(pkg, &list, dir, supplied).unwrap().expect(what);
+            assert!(!d.is_own(), "{what}");
+            assert!(d.discard().is_err(), "{what}");
+            assert_eq!(std::fs::read(pkg).unwrap(), BAD, "{what}");
+            assert_eq!(names(dir), before, "{what}");
+        };
+        let (root, pkg) = cache_with("user", BAD);
+        let dir = pkg.parent().unwrap().to_path_buf();
+        kept(&pkg, &dir, true, "named with --installer, although in the cache");
+
+        // Outside the cache, also with a description next to it.
+        let elsewhere = root.join("Downloads");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mine = elsewhere.join(pkg.file_name().unwrap());
+        std::fs::copy(&pkg, &mine).unwrap();
+        std::fs::copy(sidecar(&pkg), sidecar(&mine)).unwrap();
+        kept(&mine, &dir, false, "another folder");
+        kept(&dir.join("..").join("Downloads").join(pkg.file_name().unwrap()), &dir, false, "a path through the cache");
+
+        // In the cache, but not put there by Orchard.
+        let copied = dir.join("InstallAssistant-mine.pkg");
+        std::fs::copy(&mine, &copied).unwrap();
+        kept(&copied, &dir, false, "no description");
+        std::fs::copy(sidecar(&pkg), sidecar(&copied)).unwrap();
+        kept(&copied, &dir, false, "a description of another file");
+
+        // The cached name is a hard link to the user's file.
+        std::fs::remove_file(&pkg).unwrap();
+        std::fs::hard_link(&mine, &pkg).unwrap();
+        kept(&pkg, &dir, false, "a hard link in the cache");
+        kept(&mine, &dir, false, "the other name of that file");
+
+        // ... or a symbolic link (on Windows this needs Developer Mode).
+        std::fs::remove_file(&pkg).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&mine, &pkg).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&mine, &pkg).is_ok();
+        if linked {
+            kept(&pkg, &dir, false, "a symbolic link in the cache");
+        }
+        assert_eq!(std::fs::read(&mine).unwrap(), BAD);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_package_replaced_after_the_check_is_kept() {
+        let (root, pkg) = cache_with("replaced", BAD);
+        let dir = pkg.parent().unwrap();
+        let d = compare(&pkg, &[chunklist(GOOD)], dir, false).unwrap().unwrap();
+        // Another `wsm install-os` downloaded it again in the meantime.
+        std::fs::write(&pkg, GOOD).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&pkg).unwrap().set_modified(later).unwrap();
+        assert!(d.discard().is_err());
+        assert_eq!(cached(dir, MacOsRelease::Sequoia).len(), 1);
+        assert_eq!(std::fs::read(&pkg).unwrap(), GOOD);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Live: `cargo test -p wsm-integration latest_sequoia -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
@@ -617,5 +917,27 @@ mod tests {
         println!("{i:?}");
         assert!(i.version.starts_with("15."));
         assert!(i.size > 10_000_000_000);
+    }
+
+    /// Live, with Apple's catalog and integrity data, and an empty file of the right size (it needs
+    /// that much free space): `cargo test -p wsm-integration damage_from_apple -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn finds_damage_from_apple() {
+        let installer = latest(MacOsRelease::Sequoia).await.unwrap();
+        let (root, old) = cache_with("live", BAD);
+        let dir = old.parent().unwrap();
+        let pkg = dir.join(installer.file_name());
+        std::fs::File::create(&pkg).unwrap().set_len(installer.size).unwrap();
+        // The user's: compared with the catalog's packages of that size, and kept.
+        let d = find_damage(&pkg, MacOsRelease::Sequoia, dir, true).await.unwrap().expect("damaged");
+        assert!(!d.is_own() && d.discard().is_err() && pkg.exists());
+        // Orchard's: compared with the integrity data of its description, and deleted.
+        let meta = CachedInstaller { release: MacOsRelease::Sequoia, installer };
+        std::fs::write(sidecar(&pkg), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let d = find_damage(&pkg, MacOsRelease::Sequoia, dir, false).await.unwrap().expect("damaged");
+        d.discard().unwrap();
+        assert!(!pkg.exists() && !sidecar(&pkg).exists() && old.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

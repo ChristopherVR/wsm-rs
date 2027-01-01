@@ -135,6 +135,11 @@ pub struct SetupState {
     /// never prepared (erased) again.
     #[serde(default)]
     pub installer_launched: bool,
+    /// The installation failed because of a damaged installer package, whose copy is on the disk.
+    /// Nobody has used that disk, so the next run erases it and installs again. Stays set until the
+    /// installer runs again, so a run that stops before that does not take the disk for a used one.
+    #[serde(default)]
+    pub erase_disk: bool,
     /// The installer had to be opened as a window for the user (no usable `startosinstall`).
     #[serde(default)]
     pub guided_installer: bool,
@@ -179,6 +184,7 @@ impl SetupState {
             stage_started_at: now,
             updated_at: now,
             installer_launched: false,
+            erase_disk: false,
             guided_installer: false,
             cold_restart_done: false,
             welcome_restart_done: false,
@@ -247,8 +253,12 @@ impl SetupState {
     /// - Before the installer was launched, a run restarts at booting Recovery (the disk
     ///   preparation script keeps an existing "Macintosh HD", so this never loses an install).
     /// - Once `startosinstall` ran, never go back before `Installing`.
+    /// - A disk that has to be erased first (`erase_disk`) starts at booting Recovery.
     /// - First-boot setup and sign-in resume where they were.
     pub fn resume_stage(&self) -> SetupStage {
+        if self.erase_disk && self.stage.needs_install_media() {
+            return SetupStage::BootingRecovery;
+        }
         match self.stage {
             SetupStage::Ready => SetupStage::Ready,
             SetupStage::Preparing | SetupStage::Downloading | SetupStage::CreatingDisk => {
@@ -367,13 +377,22 @@ pub fn installer_link(data_dir: &Path) -> Option<(PathBuf, u64)> {
     (len == link.size && link.size > 0).then_some((link.path, link.size))
 }
 
-/// Record (or with `None`, forget) the full installer for the next install.
-pub fn set_installer_link(data_dir: &Path, pkg: Option<(&Path, u64)>) -> std::io::Result<()> {
+/// Whether the linked package is the user's own file (`--installer`), which Orchard never changes.
+/// A link that does not say so, or cannot be read, may be one.
+pub fn installer_link_is_supplied(data_dir: &Path) -> bool {
+    let link = std::fs::read(installer_link_path(data_dir)).ok();
+    let link: Option<serde_json::Value> = link.and_then(|l| serde_json::from_slice(&l).ok());
+    link.and_then(|l| l.get("supplied")?.as_bool()).unwrap_or(true)
+}
+
+/// Record (or with `None`, forget) the full installer for the next install. `supplied`: the user
+/// named it with `--installer`.
+pub fn set_installer_link(data_dir: &Path, pkg: Option<(&Path, u64)>, supplied: bool) -> std::io::Result<()> {
     let path = installer_link_path(data_dir);
     match pkg {
         Some((p, size)) => {
             std::fs::create_dir_all(path.parent().unwrap_or(data_dir))?;
-            std::fs::write(&path, serde_json::json!({ "path": p, "size": size }).to_string())
+            std::fs::write(&path, serde_json::json!({ "path": p, "size": size, "supplied": supplied }).to_string())
         }
         None => match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -542,6 +561,45 @@ mod tests {
         assert_eq!(s.resume_stage(), SetupStage::FirstBootSetup);
         s.enter(SetupStage::Ready, 4);
         assert_eq!(s.resume_stage(), SetupStage::Ready);
+    }
+
+    #[test]
+    fn a_disk_with_a_damaged_installer_is_prepared_again() {
+        let mut s = SetupState::new(SetupMode::Automatic, "sequoia", 80, 0);
+        for stage in [SetupStage::StartingInstaller, SetupStage::Installing] {
+            s.enter(stage, 1);
+            s.erase_disk = true;
+            assert_eq!(s.resume_stage(), SetupStage::BootingRecovery);
+            s.erase_disk = false;
+        }
+        assert_eq!(s.resume_stage(), SetupStage::Installing);
+        // Never once macOS is installed.
+        s.erase_disk = true;
+        for stage in [SetupStage::FirstBootSetup, SetupStage::FirstSignIn, SetupStage::Ready] {
+            s.enter(stage, 2);
+            assert_eq!(s.resume_stage(), stage);
+        }
+        // A state written by an older version has no such field.
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("erase_disk");
+        assert!(!serde_json::from_value::<SetupState>(old).unwrap().erase_disk);
+    }
+
+    #[test]
+    fn installer_link_knows_whose_file_it_is() {
+        let dir = tmp("link-owner");
+        let pkg = dir.join("InstallAssistant.pkg");
+        std::fs::write(&pkg, b"12345").unwrap();
+        assert!(installer_link_is_supplied(&dir), "no link");
+        for supplied in [true, false] {
+            set_installer_link(&dir, Some((&pkg, 5)), supplied).unwrap();
+            assert_eq!(installer_link(&dir), Some((pkg.clone(), 5)));
+            assert_eq!(installer_link_is_supplied(&dir), supplied);
+        }
+        // Written by an older version: unknown, so treated as the user's.
+        std::fs::write(installer_link_path(&dir), serde_json::json!({"path": pkg, "size": 5}).to_string()).unwrap();
+        assert!(installer_link(&dir).is_some() && installer_link_is_supplied(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

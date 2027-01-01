@@ -914,6 +914,7 @@ pub fn cmd_autologin(
 /// macOS major version Orchard upgrades to by default: 26 Tahoe, the newest release an Intel
 /// (x86_64) Mac runs.
 const UPGRADE_MAJOR: u32 = 26;
+const UPGRADE_RELEASE: wsm_integration::apple_recovery::MacOsRelease = wsm_integration::apple_recovery::MacOsRelease::Tahoe;
 
 /// The newest version of `major` in `softwareupdate --list-full-installers` output, whose
 /// lines read `* Title: macOS Tahoe, Version: 26.2, Size: 17021340KiB, Build: 25C56, ...`.
@@ -1007,16 +1008,16 @@ echo ready"#
 /// Get Apple's newest macOS 26 installer on the host (downloaded over several connections,
 /// checked against Apple's integrity data and kept for later, like `wsm install-os`), plug it
 /// into the running VM as a read-only USB disk and expand it into `app` inside macOS. This
-/// avoids downloading 17 GB through the VM's slower network. Returns the installer's version.
+/// avoids downloading 17 GB through the VM's slower network. Returns the installer's version and
+/// the package on the host.
 async fn stage_host_installer(
     config: &WsmConfig,
     agent: &AgentClient,
     sudo: &str,
     env: &[(&str, &str)],
     app: &str,
-) -> Result<String> {
-    use wsm_integration::apple_recovery::MacOsRelease;
-    let release = MacOsRelease::Tahoe;
+) -> Result<(String, PathBuf)> {
+    let release = UPGRADE_RELEASE;
     let (pkg, size) = crate::prepare_full_installer(release)
         .await
         .ok_or_else(|| anyhow::anyhow!("{}", tr!("Apple's installer could not be downloaded on this PC")))?;
@@ -1059,11 +1060,34 @@ async fn stage_host_installer(
     }
     let (code, stdout, stderr) = result?;
     if code != 0 {
+        // 3: the disk did not appear, which says nothing about the package.
+        if code != 3 {
+            discard_if_damaged(&pkg).await;
+        }
         bail!("{} {}", stdout.trim(), stderr.trim());
     }
     println!(
         "{}", tr!("      {} is ready ({} GiB in {} s).", app, format_args!("{:.1}", size as f64 / (1u64 << 30) as f64), started.elapsed().as_secs()));
-    Ok(version)
+    Ok((version, pkg))
+}
+
+/// After a failure in macOS: check the package on the host again. A damaged download is deleted, so
+/// that the next `wsm upgrade-macos` gets a new one. Returns whether it is damaged.
+async fn discard_if_damaged(pkg: &Path) -> bool {
+    println!("{}", crate::setup_text::display("checking Apple's installer for damage"));
+    let cache = crate::installer_cache_dir();
+    match wsm_integration::apple_installer::find_damage(pkg, UPGRADE_RELEASE, &cache, false).await {
+        Ok(Some(damaged)) => {
+            let text = crate::setup_text::damaged_installer(&damaged, damaged.discard());
+            println!("{}", crate::setup_text::display(&text));
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            println!("{}", tr!("Apple's installer could not be checked for damage ({})", format_args!("{:#}", e)));
+            false
+        }
+    }
 }
 
 /// `wsm upgrade-macos`: put Apple's full installer for the newest macOS 26 (or `--version`) into
@@ -1125,6 +1149,7 @@ pub async fn cmd_upgrade_macos(
     // Default: the newest macOS 26, fetched on the host and handed to macOS as a disk. A chosen
     // --version, or a failure on that path, uses Software Update inside macOS instead.
     let mut ready: Option<(String, String)> = None; // (version, app)
+    let mut staged = None; // the package on the host that `app` was made from in this run
     if version.is_none() {
         let app = format!("/Applications/Install macOS {}.app", installer_app_name(UPGRADE_MAJOR).unwrap_or("Tahoe"));
         if has_app(&app)? {
@@ -1132,7 +1157,10 @@ pub async fn cmd_upgrade_macos(
             ready = Some((UPGRADE_MAJOR.to_string(), app));
         } else {
             match stage_host_installer(config, &agent, sudo, &env, &app).await {
-                Ok(v) => ready = Some((v, app)),
+                Ok((v, pkg)) => {
+                    ready = Some((v, app));
+                    staged = Some(pkg);
+                }
                 Err(e) => println!("{}", tr!("      Could not hand the installer to macOS ({}); downloading it inside macOS instead.", format_args!("{:#}", e))),
             }
         }
@@ -1191,6 +1219,12 @@ pub async fn cmd_upgrade_macos(
     );
     let (code, stdout, stderr) = exec_agent_long_env(&agent, &script, &env, Duration::from_secs(120))?;
     if code != 0 {
+        if let Some(pkg) = staged
+            && discard_if_damaged(&pkg).await
+        {
+            // macOS holds a copy of it in the app this run made.
+            let _ = exec_agent_long_env(&agent, &format!("{sudo} rm -rf '{app}'"), &env, Duration::from_secs(120));
+        }
         bail!(
             "{}", tr!("the macOS installer did not start (exit {}):\n{}{}", code, stdout.trim(), stderr.trim()));
     }

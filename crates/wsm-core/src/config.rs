@@ -152,11 +152,15 @@ pub struct AutomountConfig {
     /// `[[shared_folders]]`.
     #[serde(default = "default_true")]
     pub drives: bool,
+    /// Refuse every write from macOS to the host drives (off by default). A `[[shared_folders]]`
+    /// entry keeps its own `read_only`, also inside a read-only drive.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl Default for AutomountConfig {
     fn default() -> Self {
-        Self { enabled: true, drives: true }
+        Self { enabled: true, drives: true, read_only: false }
     }
 }
 
@@ -974,13 +978,25 @@ impl WsmConfig {
         if path.exists() {
             let content = std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read config file {}", path.display()))?;
-            let mut cfg: Self = toml::from_str(&content)
+            let mut cfg = Self::parse(&content)
                 .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
             cfg.vm.forget_missing_runtime(&Self::default().vm);
             Ok(cfg)
         } else {
             Ok(Self::default())
         }
+    }
+
+    /// Read the TOML. The home folder that is shared when the file has no `[[shared_folders]]` is
+    /// not the user's choice, so it follows `[automount] read_only`.
+    fn parse(content: &str) -> Result<Self, toml::de::Error> {
+        let mut cfg: Self = toml::from_str(content)?;
+        if cfg.automount.read_only && !toml::from_str::<toml::Table>(content)?.contains_key("shared_folders") {
+            for share in &mut cfg.shared_folders {
+                share.read_only = true;
+            }
+        }
+        Ok(cfg)
     }
 
     /// Write the config atomically: the TOML goes to a temporary file next to `path`, is
@@ -1155,6 +1171,27 @@ mod interop_default_tests {
         let vm_only = full.split("\n[").next().unwrap();
         let cfg: WsmConfig = toml::from_str(vm_only).unwrap();
         assert_eq!(cfg.daemon.control_addr, WsmConfig::default().daemon.control_addr);
+    }
+
+    #[test]
+    fn read_only_drives_are_a_choice_and_shares_keep_theirs() {
+        // Files written before the setting existed.
+        for old in ["", "[automount]\nenabled = true\ndrives = true\n"] {
+            let cfg = WsmConfig::parse(old).unwrap();
+            assert!(!cfg.automount.read_only && cfg.automount.drives && cfg.automount.enabled);
+            assert!(cfg.shared_folders.iter().all(|s| !s.read_only));
+        }
+        // The home folder nobody asked to share follows the drives.
+        let on = "[automount]\nread_only = true\n";
+        let cfg = WsmConfig::parse(on).unwrap();
+        assert!(cfg.automount.read_only && cfg.automount.drives && cfg.automount.enabled);
+        assert!(cfg.shared_folders.iter().all(|s| s.read_only));
+        // An entry in the file keeps its own setting, also after the file is written again.
+        let entry = "[[shared_folders]]\ntag = \"p\"\nhost_path = '/p'\nguest_mount = \"/Volumes/Host/P\"\nread_only = false\n";
+        let cfg = WsmConfig::parse(&format!("{on}{entry}")).unwrap();
+        assert!(!cfg.shared_folders[0].read_only);
+        let again = WsmConfig::parse(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(again.automount.read_only && !again.shared_folders[0].read_only);
     }
 
     #[test]

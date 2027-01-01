@@ -35,6 +35,9 @@ impl ScreenFacts {
     }
 }
 
+/// Why the wait fails when `startosinstall` painted red. A damaged package is one cause.
+pub const INSTALLER_ERROR: &str = "the macOS installer reported an error";
+
 /// Disk growth smaller than this does not count as the installer still writing.
 const QUIET_SLACK: u64 = 64 * 1024 * 1024;
 
@@ -213,7 +216,7 @@ impl InstallWatch {
             // A red verdict while Recovery's Terminal is still up (no restart yet) is the
             // installer failing. After a restart a red picture is not ours.
             if !self.saw_dark && s.verdict == Verdict::Red {
-                return InstallAction::Failed("the macOS installer reported an error".into());
+                return InstallAction::Failed(INSTALLER_ERROR.into());
             }
             match self.recovery_since {
                 _ if !s.recovery => self.recovery_since = None,

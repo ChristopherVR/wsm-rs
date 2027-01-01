@@ -18,11 +18,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use wsm_core::setup_state::{self, SetupStage, SetupState};
+use wsm_integration::apple_installer::{self, DamagedInstaller};
+use wsm_integration::apple_recovery::MacOsRelease;
 use wsm_integration::provision::guest_shell::{self, Step};
 use wsm_integration::provision::payload::{self, FirstBootPayload};
 use wsm_integration::provision::policy::{
-    AgentObservation, InstallAction, InstallLimits, InstallWatch, ScreenFacts, SignInAction,
-    SignInLimits, SignInWatch,
+    AgentObservation, INSTALLER_ERROR, InstallAction, InstallLimits, InstallWatch, ScreenFacts,
+    SignInAction, SignInLimits, SignInWatch,
 };
 pub use wsm_integration::provision::account::{AccountFile, load_account, save_account};
 use wsm_integration::provision::screen::{
@@ -62,6 +64,9 @@ pub trait GuestIo {
     fn reskip(&mut self) -> Result<()>;
     /// Open a window on the VM's screen for the user (guided fallback).
     fn show_screen(&mut self);
+    /// Check Apple's full installer on the host again. Takes a minute or more, and needs Apple's
+    /// servers. `supplied`: it is the user's own file.
+    fn installer_damage(&mut self, pkg: &Path, release: MacOsRelease, supplied: bool) -> Result<Option<DamagedInstaller>>;
 }
 
 /// Inputs of a run.
@@ -102,6 +107,10 @@ pub struct Provisioner<G: GuestIo> {
     on_stick: bool,
     /// Keystroke pacing multiplier (raised after a garbled line).
     slow: u32,
+    /// The installer package was checked for damage in this run: its content does not change.
+    installer_checked: bool,
+    /// A damaged download that could not be deleted while the VM had it open.
+    leftover: Option<DamagedInstaller>,
     last_print: f64,
     last_printed_percent: f32,
 }
@@ -125,6 +134,8 @@ impl<G: GuestIo> Provisioner<G> {
             opts,
             on_stick: false,
             slow: 1,
+            installer_checked: false,
+            leftover: None,
             last_print: f64::NEG_INFINITY,
             last_printed_percent: -1.0,
         }
@@ -188,6 +199,10 @@ impl<G: GuestIo> Provisioner<G> {
     /// Record a failure with the current screen and return the error to propagate.
     pub fn fail(&mut self, why: &str) -> anyhow::Error {
         let screen = self.save_screen("failure-screen");
+        self.fail_with(why, screen)
+    }
+
+    fn fail_with(&mut self, why: &str, screen: Option<PathBuf>) -> anyhow::Error {
         self.log(&format!("[failed] {why}"));
         let now = self.unix_now();
         self.state.fail(why, screen.clone(), now);
@@ -473,6 +488,7 @@ impl<G: GuestIo> Provisioner<G> {
         match self.run_step(
             Step::PrepDisk {
                 disk_gb: self.opts.disk_gb,
+                erase: self.state.erase_disk,
             },
             300.0,
         )? {
@@ -504,6 +520,7 @@ impl<G: GuestIo> Provisioner<G> {
             match v {
                 Verdict::None | Verdict::Green => {
                     self.state.installer_launched = true;
+                    self.state.erase_disk = false;
                     self.save();
                     return Ok(());
                 }
@@ -515,6 +532,11 @@ impl<G: GuestIo> Provisioner<G> {
                     return Err(self.fail("typing into Recovery kept arriving garbled"));
                 }
                 Verdict::Blue | Verdict::Red => {
+                    if v == Verdict::Red
+                        && let Some(damaged) = self.check_installer()
+                    {
+                        return Err(self.fail_damaged(damaged));
+                    }
                     let why = if v == Verdict::Blue {
                         "this Recovery has no command-line installer (startosinstall)"
                     } else {
@@ -547,8 +569,108 @@ impl<G: GuestIo> Provisioner<G> {
                 self.log(&format!(
                     "  copying the full installer failed ({v:?}, screen {screen:?}); Recovery downloads macOS instead"
                 ));
+                if v == Verdict::Red
+                    && let Some(damaged) = self.check_installer()
+                {
+                    self.leave_out_damaged(damaged);
+                }
             }
             Err(e) => self.log(&format!("  copying the full installer failed ({e:#}); Recovery downloads macOS instead")),
+        }
+    }
+
+    /// After a failure that a damaged package explains: check the one this install used, once per
+    /// run. `None` when it is intact, was not used, or cannot be checked.
+    fn check_installer(&mut self) -> Option<DamagedInstaller> {
+        if self.installer_checked || self.state.guided_installer {
+            return None;
+        }
+        let (pkg, _) = setup_state::installer_link(&self.opts.data_dir)?;
+        let release = MacOsRelease::parse(&self.state.macos).ok()?;
+        self.installer_checked = true;
+        self.progress(0.0, "checking Apple's installer for damage");
+        self.print_progress(true);
+        let supplied = setup_state::installer_link_is_supplied(&self.opts.data_dir);
+        match self.io.installer_damage(&pkg, release, supplied) {
+            Ok(Some(damaged)) => {
+                self.log(&format!("  {} is damaged: {}", pkg.display(), damaged.reason));
+                Some(damaged)
+            }
+            Ok(None) => {
+                self.log(&format!("  {} is intact", pkg.display()));
+                None
+            }
+            Err(e) => {
+                self.log(&format!("  could not check {}: {e:#}", pkg.display()));
+                None
+            }
+        }
+    }
+
+    /// Stop an installation that used a damaged package. macOS holds a copy of it, so the next run
+    /// starts over on an erased disk.
+    fn fail_damaged(&mut self, damaged: DamagedInstaller) -> anyhow::Error {
+        let screen = self.save_screen("failure-screen");
+        // On Windows nobody can delete the package while QEMU has it open.
+        if let Err(e) = self.io.stop_vm(true) {
+            self.log(&format!("  could not stop the VM: {e:#}"));
+        }
+        let mut discarded = Ok(());
+        if damaged.is_own() {
+            for attempt in 0..5 {
+                if attempt > 0 {
+                    self.io.sleep(2.0);
+                }
+                discarded = damaged.discard();
+                if discarded.is_ok() {
+                    break;
+                }
+            }
+        }
+        self.forget_installer_link();
+        self.state.installer_launched = false;
+        self.state.erase_disk = true;
+        self.fail_with(&crate::setup_text::damaged_installer(&damaged, discarded), screen)
+    }
+
+    /// Go on without a damaged package: Recovery downloads macOS.
+    fn leave_out_damaged(&mut self, damaged: DamagedInstaller) {
+        self.forget_installer_link();
+        let text = if damaged.is_own() {
+            format!(
+                "Apple's installer in Orchard's cache is damaged ({}). Recovery downloads macOS instead, and the next install gets a new copy",
+                damaged.path().display()
+            )
+        } else {
+            crate::setup_text::damaged_installer(&damaged, Ok(()))
+        };
+        self.log(&format!("  {text}"));
+        if self.opts.verbose {
+            println!("{}", crate::setup_text::display(&text));
+        }
+        if damaged.is_own() {
+            self.leftover = Some(damaged);
+            self.discard_leftover();
+        }
+    }
+
+    /// Delete a damaged download. On Windows that works only once the VM has stopped.
+    fn discard_leftover(&mut self) {
+        let Some(damaged) = self.leftover.take() else {
+            return;
+        };
+        match damaged.discard() {
+            Ok(()) => self.log(&format!("  deleted {}", damaged.path().display())),
+            Err(e) => {
+                self.log(&format!("  damaged installer not deleted: {e:#}"));
+                self.leftover = Some(damaged);
+            }
+        }
+    }
+
+    fn forget_installer_link(&self) {
+        if let Err(e) = setup_state::set_installer_link(&self.opts.data_dir, None, false) {
+            self.log(&format!("  could not forget the installer: {e}"));
         }
     }
 
@@ -562,6 +684,7 @@ impl<G: GuestIo> Provisioner<G> {
         }
         self.state.guided_installer = true;
         self.state.installer_launched = true;
+        self.state.erase_disk = false;
         self.save();
         if self.opts.verbose {
             println!(
@@ -613,9 +736,19 @@ impl<G: GuestIo> Provisioner<G> {
                 InstallAction::BackInRecovery => {
                     let screen = self.save_screen("back-in-recovery-screen");
                     self.log(&format!("  the installation stopped: macOS restarted into Recovery (screen {screen:?})"));
+                    if let Some(damaged) = self.check_installer() {
+                        return Err(self.fail_damaged(damaged));
+                    }
                     return Ok(false);
                 }
-                InstallAction::Failed(why) => return Err(self.fail(&why)),
+                InstallAction::Failed(why) => {
+                    if why == INSTALLER_ERROR
+                        && let Some(damaged) = self.check_installer()
+                    {
+                        return Err(self.fail_damaged(damaged));
+                    }
+                    return Err(self.fail(&why));
+                }
             }
             self.io.sleep(if t < 180 { 5.0 } else { 10.0 });
         }
@@ -631,6 +764,7 @@ impl<G: GuestIo> Provisioner<G> {
         // ignore the power button, so those are paused and QEMU quits.
         let answers = matches!(self.io.agent(), AgentObservation::Answering { .. });
         self.ensure_stopped(!answers)?;
+        self.discard_leftover();
         let payload = FirstBootPayload {
             user: account.user.clone(),
             password: account.password.clone(),
@@ -1053,6 +1187,10 @@ impl GuestIo for LiveGuest {
                 .spawn();
         }
     }
+    fn installer_damage(&mut self, pkg: &Path, release: MacOsRelease, supplied: bool) -> Result<Option<DamagedInstaller>> {
+        let cache = crate::installer_cache_dir();
+        self.rt.block_on(apple_installer::find_damage(pkg, release, &cache, supplied))
+    }
 }
 
 /// Bytes written to the macOS disk in QEMU's `query-blockstats` answer.
@@ -1211,6 +1349,11 @@ mod tests {
         recovery_boot_broken: bool,
         shown: bool,
         has_startosinstall: bool,
+        /// Colour that `startosinstall` paints at once, or after this many seconds.
+        start_fails: Option<f64>,
+        /// The cache folder and Apple's integrity data for `installer_damage`. `None`: offline.
+        integrity: Option<(PathBuf, wsm_integration::apple_recovery::Chunklist)>,
+        damage_checks: u32,
     }
 
     impl Fake {
@@ -1238,6 +1381,9 @@ mod tests {
                 recovery_boot_broken: false,
                 shown: false,
                 has_startosinstall: true,
+                start_fails: None,
+                integrity: None,
+                damage_checks: 0,
             }
         }
         fn reply(mut self, key: &'static str, colours: &[[u8; 3]]) -> Self {
@@ -1261,6 +1407,12 @@ mod tests {
                     Show::Recovery
                 };
                 self.in_installed_recovery = self.after_install && self.cmd_r;
+            }
+            if let (Some(s), Some(after)) = (self.installing_since, self.start_fails)
+                && self.t - s >= after
+            {
+                self.installing_since = None;
+                self.show = Show::Verdict(RED);
             }
             if let Some(s) = self.installing_since {
                 let p = ((self.t - s) / self.install_secs).min(1.0);
@@ -1333,6 +1485,7 @@ mod tests {
                 }
                 self.show = Show::Installing;
                 self.installing_since = Some(self.t);
+                self.tick();
                 return Ok(());
             }
             for (key, q) in &mut self.replies {
@@ -1400,6 +1553,11 @@ mod tests {
         }
         fn show_screen(&mut self) {
             self.shown = true;
+        }
+        fn installer_damage(&mut self, pkg: &Path, _: MacOsRelease, supplied: bool) -> Result<Option<DamagedInstaller>> {
+            self.damage_checks += 1;
+            let Some((cache, list)) = &self.integrity else { bail!("offline") };
+            apple_installer::compare(pkg, std::slice::from_ref(list), cache, supplied)
         }
     }
 
@@ -1582,7 +1740,7 @@ mod tests {
         let dir = tmp("cached-installer");
         let pkg = dir.join("InstallAssistant.pkg");
         std::fs::write(&pkg, b"pkg-bytes").unwrap();
-        setup_state::set_installer_link(&dir, Some((&pkg, 9))).unwrap();
+        setup_state::set_installer_link(&dir, Some((&pkg, 9)), false).unwrap();
         let mut fake = Fake::new();
         let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
         p.run(SetupStage::Preparing).unwrap();
@@ -1597,7 +1755,7 @@ mod tests {
         let dir = tmp("cached-installer-fails");
         let pkg = dir.join("InstallAssistant.pkg");
         std::fs::write(&pkg, b"pkg-bytes").unwrap();
-        setup_state::set_installer_link(&dir, Some((&pkg, 9))).unwrap();
+        setup_state::set_installer_link(&dir, Some((&pkg, 9)), false).unwrap();
         let mut fake = Fake::new().reply("orchard_stage_installer", &[RED]);
         let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
         p.run(SetupStage::Preparing).unwrap();
@@ -1607,6 +1765,160 @@ mod tests {
         let mut fake = Fake::new();
         Provisioner::new(&mut fake, state(), opts(&dir, true)).run(SetupStage::Preparing).unwrap();
         assert!(!fake.typed.iter().any(|(t, _)| t.contains("orchard_stage_installer")));
+    }
+
+    const PKG: &[u8] = b"pkg-bytes";
+
+    /// An install that uses Orchard's own download, which holds `content` where Apple published
+    /// [`PKG`]. Returns the instance's folder, the package and the fake VM.
+    fn with_download(name: &str, content: &[u8]) -> (PathBuf, PathBuf, Fake) {
+        use sha2::{Digest, Sha256};
+        let dir = tmp(name);
+        let cache = dir.join("macos-installers");
+        std::fs::create_dir_all(&cache).unwrap();
+        let installer = apple_installer::FullInstaller {
+            product_id: "1".into(),
+            version: "15.8.3".into(),
+            build: "24H241".into(),
+            url: String::new(),
+            size: PKG.len() as u64,
+            integrity_url: String::new(),
+            post_date: String::new(),
+        };
+        let pkg = cache.join(installer.file_name());
+        std::fs::write(&pkg, content).unwrap();
+        let meta = apple_installer::CachedInstaller { release: MacOsRelease::Sequoia, installer };
+        std::fs::write(pkg.with_extension("json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        setup_state::set_installer_link(&dir, Some((&pkg, PKG.len() as u64)), false).unwrap();
+        // Apple's integrity data, with one chunk.
+        let mut raw = b"CNKL".to_vec();
+        raw.extend_from_slice(&36u32.to_le_bytes());
+        raw.extend_from_slice(&[1, 1, 2, 0]);
+        for n in [1u64, 36, 72] {
+            raw.extend_from_slice(&n.to_le_bytes());
+        }
+        raw.extend_from_slice(&(PKG.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&Sha256::digest(PKG));
+        let digest = Sha256::digest(&raw);
+        raw.extend_from_slice(&digest);
+        let mut fake = Fake::new();
+        fake.integrity = Some((cache, wsm_integration::apple_recovery::Chunklist::parse(&raw).unwrap()));
+        (dir, pkg, fake)
+    }
+
+    #[test]
+    fn a_damaged_download_is_deleted_and_the_next_run_starts_over() {
+        // `startosinstall` refuses it at once, or only after it has read the image.
+        for after in [0.0, 300.0] {
+            let (dir, pkg, mut fake) = with_download("damaged-own", b"pkg-bytez");
+            fake.start_fails = Some(after);
+            let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+            let err = p.run(SetupStage::Preparing).unwrap_err().to_string();
+            drop(p);
+            let saved = setup_state::load(&dir).unwrap().unwrap();
+            let why = saved.error.clone().unwrap();
+            assert!(why.contains("was damaged and has been deleted"), "{why}");
+            assert!(err.contains(&crate::setup_text::display(&why)), "{err}");
+            assert!(saved.error_screen.as_ref().is_some_and(|s| s.is_file()));
+            assert!(!pkg.exists() && !pkg.with_extension("json").exists());
+            assert!(!fake.running && !fake.shown, "nobody has to click through an installer");
+            assert_eq!(fake.damage_checks, 1);
+
+            // The next run downloads a new one, and erases the disk with the damaged copy.
+            assert_eq!(saved.resume_stage(), SetupStage::BootingRecovery);
+            assert!(saved.erase_disk && !saved.installer_launched);
+            fake.start_fails = None;
+            fake.typed.clear();
+            let mut p = Provisioner::new(&mut fake, saved.clone(), opts(&dir, true));
+            assert!(p.run(saved.resume_stage()).unwrap());
+            assert!(!p.state.erase_disk);
+            drop(p);
+            let prepared: Vec<_> = fake.typed.iter().filter(|(t, _)| t.contains("orchard_prep_disk")).collect();
+            assert!(prepared.len() == 1 && prepared[0].0.contains("orchard_prep_disk 80 erase"), "{prepared:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_damaged_installer_of_the_users_is_kept() {
+        let (dir, pkg, mut fake) = with_download("damaged-user", b"pkg-bytez");
+        setup_state::set_installer_link(&dir, Some((&pkg, PKG.len() as u64)), true).unwrap();
+        fake.start_fails = Some(0.0);
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        p.run(SetupStage::Preparing).unwrap_err();
+        drop(p);
+        let why = setup_state::load(&dir).unwrap().unwrap().error.unwrap();
+        assert!(why.starts_with("your own installer ") && why.contains(&pkg.display().to_string()), "{why}");
+        assert_eq!(std::fs::read(&pkg).unwrap(), b"pkg-bytez");
+        assert!(pkg.with_extension("json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_intact_or_unchecked_installer_changes_nothing() {
+        for offline in [false, true] {
+            let (dir, pkg, mut fake) = with_download("intact", PKG);
+            if offline {
+                std::fs::write(&pkg, b"pkg-bytez").unwrap();
+                fake.integrity = None;
+            }
+            fake.start_fails = Some(0.0);
+            fake.running = true;
+            fake.show = Show::Terminal;
+            let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+            p.on_stick = true;
+            // As before: the user clicks through Recovery's own installer.
+            p.stage_start_installer().unwrap();
+            assert!(p.state.guided_installer && !p.state.erase_disk);
+            assert!(p.check_installer().is_none());
+            drop(p);
+            assert!(fake.shown && fake.running && pkg.exists());
+            assert_eq!(fake.damage_checks, 1, "15 GB are read once, and only after the failure");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // A successful install never checks it.
+        let (dir, _, mut fake) = with_download("unchecked", b"pkg-bytez");
+        Provisioner::new(&mut fake, state(), opts(&dir, true)).run(SetupStage::Preparing).unwrap();
+        assert_eq!(fake.damage_checks, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_copy_of_a_damaged_download_goes_on_without_it() {
+        for supplied in [false, true] {
+            let (dir, pkg, fake) = with_download("damaged-copy", b"pkg-bytez");
+            setup_state::set_installer_link(&dir, Some((&pkg, PKG.len() as u64)), supplied).unwrap();
+            let mut fake = fake.reply("orchard_stage_installer", &[RED]);
+            let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+            assert!(p.run(SetupStage::Preparing).unwrap());
+            drop(p);
+            assert_eq!(pkg.exists(), supplied);
+            assert!(setup_state::installer_link(&dir).is_none());
+            let log = std::fs::read_to_string(setup_state::provision_log_path(&dir)).unwrap();
+            assert!(log.contains(if supplied { "your own installer" } else { "Recovery downloads macOS instead, and" }), "{log}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_return_to_recovery_checks_the_installer() {
+        let (dir, pkg, mut fake) = with_download("damaged-recovery", b"pkg-bytez");
+        fake.broken_installs = 9;
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir, true));
+        p.run(SetupStage::Preparing).unwrap_err();
+        drop(p);
+        assert!(!pkg.exists());
+        // An intact one is checked once, in the first of the three attempts.
+        let (dir2, pkg, mut fake) = with_download("intact-recovery", PKG);
+        fake.broken_installs = 2;
+        let mut p = Provisioner::new(&mut fake, state(), opts(&dir2, true));
+        assert!(p.run(SetupStage::Preparing).unwrap());
+        drop(p);
+        assert!(pkg.exists());
+        assert_eq!(fake.damage_checks, 1);
+        for d in [dir, dir2] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[test]

@@ -2726,7 +2726,8 @@ async fn cmd_install_os(
     let from = state.resume_stage();
     // Never erase a disk that already holds a system this run did not start installing.
     let used = std::fs::metadata(disk_path).map(|m| m.len()).unwrap_or(0);
-    if from == SetupStage::Preparing && used >= INSTALLED_DISK_BYTES {
+    let may_erase = from > SetupStage::Preparing && !(state.erase_disk && written_since(disk_path, state.updated_at));
+    if !may_erase && used >= INSTALLED_DISK_BYTES {
         anyhow::bail!(
             "{}", tr!("{} already holds data ({} GiB), so `wsm install-os` will not erase it.\n- macOS is installed and only the account or agent is broken: run `wsm repair`.\n- To install from scratch, move or delete that file and run `wsm install-os` again.", disk_path.display(), format_args!("{:.1}", used as f64 / (1u64 << 30) as f64)));
     }
@@ -2736,6 +2737,7 @@ async fn cmd_install_os(
     // 4. Apple's full installer on the host, so Recovery copies it instead of downloading
     //    macOS through the VM's slower network.
     if from <= SetupStage::StartingInstaller {
+        let own_file = supplied.is_some();
         let pkg = match supplied {
             Some(pkg) => Some(pkg),
             None if opts.no_installer_cache => None,
@@ -2744,7 +2746,7 @@ async fn cmd_install_os(
                 prepare_full_installer(release).await
             }
         };
-        setup_state::set_installer_link(&data_dir, pkg.as_ref().map(|(p, n)| (p.as_path(), *n)))?;
+        setup_state::set_installer_link(&data_dir, pkg.as_ref().map(|(p, n)| (p.as_path(), *n)), own_file)?;
     }
     state.enter(from.max(SetupStage::CreatingDisk), now);
     setup_state::save(&data_dir, &state)?;
@@ -2754,6 +2756,14 @@ async fn cmd_install_os(
 /// A disk image this large already holds a system (an empty qcow2 is under 1 MiB; Recovery's
 /// erase writes a few MiB).
 const INSTALLED_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Whether `disk` was written more than 5 minutes after `then` (Unix seconds), when setup last had
+/// it: somebody may have installed macOS by hand since. Also when that cannot be told.
+fn written_since(disk: &Path, then: u64) -> bool {
+    let written = std::fs::metadata(disk).and_then(|m| m.modified()).ok();
+    let secs = written.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    secs.is_none_or(|s| s > then + 300)
+}
 
 /// The virtual size of a disk image in GiB, from `qemu-img info`.
 fn qemu_img_virtual_gb(qemu_img: &Path, image: &Path) -> Option<u32> {
@@ -3895,6 +3905,17 @@ mod tests {
             assert!(super::Cli::try_parse_from(["wsm", "install-os", "--installer", "local.pkg", flag]).is_err());
         }
         assert!(super::Cli::try_parse_from(["wsm", "install-os", "--installer", "local.pkg"]).is_ok());
+    }
+
+    #[test]
+    fn a_disk_written_after_setup_stopped_counts_as_used() {
+        let disk = std::env::temp_dir().join(format!("wsm-used-disk-{}.qcow2", std::process::id()));
+        std::fs::write(&disk, b"x").unwrap();
+        let now = wsm_core::setup_state::unix_now();
+        assert!(!super::written_since(&disk, now));
+        assert!(super::written_since(&disk, now - 3600));
+        std::fs::remove_file(&disk).unwrap();
+        assert!(super::written_since(&disk, now), "unknown");
     }
 
     #[test]
