@@ -3,6 +3,11 @@
 All notable changes to Orchard. The release workflow copies the section for each version
 into its GitHub release notes.
 
+## [Unreleased]
+
+### Documentation
+- Troubleshooting says how to see in `qemu.log` whether a slow disk makes Mac windows stand still. It needs reims-vgpu's nightly build of 2027-01-01 or later, and was not tried with a running macOS.
+
 ## [0.1.37] - 2027-01-01
 
 None of these changes was tried with a running macOS. Each line says what was tested instead.

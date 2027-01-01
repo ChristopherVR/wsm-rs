@@ -2,10 +2,10 @@
   "about": "What the daily upstream review has already looked at. Commits, releases and issues newer than these are new.",
   "upstreams": {
     "mxhm11cr/WSM": {"commit": "48205ae2d843dc671c8a9fc8835622d227672b55", "release": "v0.3.0", "issues_updated": "2027-01-01T04:50:00Z"},
-    "steelbrain/reims-vgpu": {"commit": "2924cecdcda1e8cf6f8cffb8f0195a68fc2cc033", "release": "2026-12-28.5b25cbd", "issues_updated": "2027-01-01T04:50:00Z"},
+    "steelbrain/reims-vgpu": {"commit": "cd64805a4a181109b32d9e041ceca3f028cf63de", "release": "2026-12-28.5b25cbd", "issues_updated": "2027-01-01T04:50:00Z"},
     "nullmoth/liberator": {"commit": "3c1fa1ea494ca7741d9ece97d4ffa7e58b7acce8", "release": "v3.0.0-beta.12", "issues_updated": "2027-01-01T04:50:00Z"},
     "t4t5/owly": {"commit": "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", "release": "v0.5.0", "issues_updated": "2027-01-01T04:50:00Z"},
-    "acidanthera/OpenCorePkg": {"commit": "f88f1704b6690ee544f0182ebfc9a957895f1b5d", "release": "1.0.9", "issues_updated": "2027-01-01T04:50:00Z"},
+    "acidanthera/OpenCorePkg": {"commit": "c4fbe000a7c3c0f5799515ebcc9f81dfa73834ba", "release": "1.0.9", "issues_updated": "2027-01-01T04:50:00Z"},
     "quickemu-project/quickemu": {"commit": "885aed2c832a005e93a41e0c0797d85565cd28d5", "release": "4.9.10", "issues_updated": "2027-01-01T04:50:00Z"},
     "daynix/UsbDk": {"commit": "af46b7ee3302413d2533c492fac2aa154cfd3d70", "release": "v1.00-22", "issues_updated": "2027-01-01T04:50:00Z"}
   },
@@ -164,6 +164,16 @@
       "link": "https://github.com/t4t5/owly/pull/149",
       "reason": "AirDrop with the built-in MT7922 and MT7921 Wi-Fi cards on Linux, over 5 GHz. Open pull request. Orchard runs Owly as it is and needs no change.",
       "unblocked_by": "An Owly release with it. Then add the cards to docs/airdrop.md."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/2fc4ee877",
+      "reason": "reims-vgpu's library can change the size and refresh rate of a display without a window while macOS runs, so that macOS could follow the host's screen. Only its C interface has it: its QEMU does not call it yet, and Orchard starts that QEMU as a separate program.",
+      "unblocked_by": "reims-vgpu's QEMU offers it over QMP or as an option."
+    },
+    {
+      "link": "https://github.com/steelbrain/reims-vgpu/commit/b097e8e17",
+      "reason": "reims-vgpu's QEMU names slow disk requests in its log. It is in the nightly 2027-01-01.3c16040, not in the weekly release 2026-12-28.5b25cbd. docs/troubleshooting.md says how to read the lines, from reims-vgpu's source and documentation only.",
+      "unblocked_by": "The next weekly release of reims-vgpu. Then name it in docs/troubleshooting.md, and check the line with macOS."
     }
   ]
 }

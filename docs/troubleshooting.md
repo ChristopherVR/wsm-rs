@@ -199,6 +199,16 @@ On Linux, and with QEMU in WSL 2, QEMU stops macOS when the drive that holds the
 
 KVM (Linux, WSL 2) or the Windows Hypervisor Platform can fail to run macOS any further. macOS then stands still for good, and `wsm status` says so. Run `wsm stop`, which closes QEMU at once because macOS can no longer shut down, then `wsm start`. Unsaved work is lost. If it happens again, run `wsm diagnostics`: the end of `qemu.log` in it says what the hypervisor reported.
 
+### A Mac window stands still while an app is copied or starts
+
+macOS can wait for its own writes to reach the disk. With reims-vgpu's nightly build of 2027-01-01 or later, `qemu.log` (see [Where things are](#where-things-are)) tells you whether that is the cause: each read, write or flush that took 100 ms or longer is noted there, at most three lines a minute, with the longest time. Look for lines like this one:
+
+```text
+disk 'MacHDD' was slow: 9 flushes took 100 ms or more, the longest 1520 ms
+```
+
+`MacHDD` is the macOS disk. If such lines appear while windows stand still, put the disk image on an internal SSD. Without them, the disk is not the cause. Other QEMU builds, including reims-vgpu's weekly release 2026-12-28, do not write these lines, so nothing in the log proves nothing there. This comes from reims-vgpu's source and documentation; Orchard has not been tried with that build yet.
+
 ### Shutting the PC down while macOS runs
 
 When you shut down or restart the PC, or sign out, Orchard first asks macOS to shut down and gives it about 30 seconds. An unsaved document can hold macOS up, and is lost when the time is over, so save your work in Mac apps first. `wsm --shutdown` beforehand waits longer.
