@@ -111,6 +111,8 @@ Apache License 2.0 and modified for Orchard (each file carries a header saying s
 - `crates/wsm-integration/src/guest_settings.rs`: links in the macOS home folder to the host's
   Desktop, Documents and Downloads (`window_streamer.cpp`), and turning on automatic macOS
   update installation (`wsm-trim.sh`).
+- `crates/wsm-integration/src/auto_login.rs`: putting back a missing automatic login, from
+  `src/wsm-runtime/src/runtime_password.cpp`.
 
 Reimplemented from WSM's documented behavior without copying code: the port move in steps
 of 100 (`crates/wsm-core/src/ports.rs`, after WSM PR #118) and the setup preflight checks

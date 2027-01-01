@@ -14,6 +14,7 @@ pub mod apple_bundle;
 pub mod apple_installer;
 pub mod apple_recovery;
 pub mod audio;
+pub mod auto_login;
 pub mod clipboard;
 pub mod efi_image;
 pub mod guest_kexts;

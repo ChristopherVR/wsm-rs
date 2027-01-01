@@ -1,6 +1,7 @@
 //! Sign in through the selected instance's virtual keyboard.
 
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -8,9 +9,11 @@ use anyhow::{Result, bail, ensure};
 use wsm_core::{QmpEndpoint, WsmConfig};
 use wsm_daemon::{DaemonRequest, DaemonResponse, send_daemon_request};
 use wsm_hypervisor::{BlockingQmp, VmBackendKind, VmState, VmStatusReport, keys::TypingPace};
+use wsm_integration::auto_login::{self, AutoLogin};
 
 use crate::agent_client::AgentClient;
-use crate::{char_to_qmp_keys, provision, read_password_masked};
+use crate::provision::{self, AccountFile};
+use crate::{char_to_qmp_keys, read_password_masked};
 
 #[derive(clap::Args, Debug)]
 pub struct Login {
@@ -164,9 +167,11 @@ impl Login {
             config.daemon.qmp_addr.clone_from(addr);
         }
         let endpoint = status.map(|st| config.daemon.qmp_endpoint(st.backend == VmBackendKind::QemuWslKvm));
-        let password = match self.password_for(&config, &agent, before.as_ref(), endpoint.as_ref(), registered)? {
-            Some(password) => password,
-            None if io::stdin().is_terminal() => read_password_masked(tr!("macOS password: "))?,
+        let given = self.password.is_some() || self.password_stdin;
+        let keeps_account = self.keeps_account(&agent, endpoint.as_ref(), registered);
+        let (password, saved) = match self.password_for(&config, &agent, before.as_ref(), endpoint.as_ref(), registered)? {
+            Some(password) => (password, !given),
+            None if io::stdin().is_terminal() => (read_password_masked(tr!("macOS password: "))?, false),
             None => {
                 bail!("{}", tr!("No matching saved account for this screen. Use `wsm view` or --password-stdin."))
             }
@@ -185,11 +190,22 @@ impl Login {
         send_password(&mut qmp, &password).map_err(|_| {
             anyhow::anyhow!("{}", tr!("Could not type the password. Check the login screen with `wsm view`."))
         })?;
-        drop(password);
         drop(qmp);
-        wait_for_unlock(&agent, before.as_ref(), self.wait_secs)?;
+        let now = wait_for_unlock(&agent, before.as_ref(), self.wait_secs, saved)?;
+        if !saved && keeps_account {
+            save_typed_password(&agent, &config.data_dir(), AccountFile { user: now.user, password });
+        }
         let _ = agent.setup_host_integration(config.daemon.bridge_webdav_port);
         Ok(())
+    }
+
+    /// Only the selected instance's local agent and private keyboard may use the managed
+    /// account, and only what they unlocked may change it. Never an endpoint override.
+    fn keeps_account(&self, agent: &AgentClient, endpoint: Option<&QmpEndpoint>, registered: bool) -> bool {
+        registered
+            && self.qmp_addr.is_none()
+            && agent.is_private()
+            && matches!(endpoint, Some(QmpEndpoint::Unix(_) | QmpEndpoint::WslUnix(_)))
     }
 
     fn password_for(
@@ -208,13 +224,7 @@ impl Login {
             io::stdin().read_line(&mut line)?;
             return Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()));
         }
-        // Only the selected instance's local agent and private keyboard may
-        // use a managed credential. Never send it to an endpoint override.
-        if registered
-            && self.qmp_addr.is_none()
-            && agent.has_token()
-            && agent.addr().parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
-            && matches!(endpoint, Some(QmpEndpoint::Unix(_) | QmpEndpoint::WslUnix(_)))
+        if self.keeps_account(agent, endpoint, registered)
             && let Some(session) = before
             && session.active
             && session.locked
@@ -224,6 +234,49 @@ impl Login {
             return Ok(Some(account.password));
         }
         Ok(None)
+    }
+}
+
+/// What became of a password the user typed.
+#[derive(Debug, PartialEq, Eq)]
+enum Typed {
+    /// Another user's, or the saved one.
+    NothingToSave,
+    /// macOS did not confirm it.
+    Unconfirmed,
+    Saved,
+}
+
+/// Save `typed` if it is a new password of the managed account. The desktop can also open
+/// without it (automatic login while macOS starts, somebody at the screen), so macOS has to
+/// confirm it first.
+fn update_account(data_dir: &Path, typed: &AccountFile, confirm: impl FnOnce() -> bool) -> Result<Typed> {
+    match provision::load_account(data_dir) {
+        Some(account) if account.user == typed.user && account.password != typed.password => {}
+        _ => return Ok(Typed::NothingToSave),
+    }
+    if !confirm() {
+        return Ok(Typed::Unconfirmed);
+    }
+    provision::save_account(data_dir, typed)?;
+    Ok(Typed::Saved)
+}
+
+fn save_typed_password(agent: &AgentClient, data_dir: &Path, typed: AccountFile) {
+    let confirm = || auto_login::password_accepted(agent, &typed).unwrap_or(false);
+    match update_account(data_dir, &typed, confirm) {
+        Ok(Typed::NothingToSave) => {}
+        Ok(Typed::Unconfirmed) => {
+            eprintln!("{}", tr!("warning: macOS did not confirm this password, so Orchard keeps the one it has saved."))
+        }
+        Ok(Typed::Saved) => {
+            println!("{}", tr!("Orchard saved the new macOS password."));
+            // macOS would still sign in with the old one at its next start.
+            if auto_login::restore(agent, &typed).is_ok_and(|a| a == AutoLogin::Restored) {
+                println!("{}", tr!("Automatic login uses the new password too."));
+            }
+        }
+        Err(e) => eprintln!("{}", tr!("warning: could not save the new macOS password: {}", format_args!("{:#}", e))),
     }
 }
 
@@ -280,38 +333,48 @@ fn send_password(qmp: &mut BlockingQmp, password: &str) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_unlock(agent: &AgentClient, before: Option<&Session>, wait_secs: u64) -> Result<()> {
+fn wait_for_unlock(agent: &AgentClient, before: Option<&Session>, wait_secs: u64, saved: bool) -> Result<Session> {
     let started = Instant::now();
     let timeout = Duration::from_secs(wait_secs.max(1));
     print!("{}", tr!("Waiting for macOS desktop unlock"));
     let _ = io::stdout().flush();
+    let mut still_locked = false;
     while started.elapsed() < timeout {
         sleep(Duration::from_millis(350).min(timeout.saturating_sub(started.elapsed())));
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break;
         }
-        if let Ok(Some(now)) = probe(agent, remaining)
-            && now.unlocked()
-            && before.is_none_or(|s| s.same_session(&now))
-        {
+        let now = probe(agent, remaining).ok().flatten().filter(|now| before.is_none_or(|s| s.same_session(now)));
+        still_locked = now.as_ref().is_some_and(Session::accepts_password);
+        if let Some(now) = now.filter(Session::unlocked) {
             println!();
             println!(
                 "{}",
                 tr!("macOS desktop unlocked ({}s).", format_args!("{:.1}", started.elapsed().as_secs_f64()))
             );
-            return Ok(());
+            return Ok(now);
         }
         print!(".");
         let _ = io::stdout().flush();
     }
     println!();
+    if saved && still_locked {
+        bail!("{}", saved_password_refused(timeout.as_secs()));
+    }
     bail!(
         "{}",
         tr!(
             "Timed out after {}s waiting for macOS sign-in. Check your password or run `wsm view` to inspect the login screen.",
             timeout.as_secs()
         )
+    )
+}
+
+fn saved_password_refused(secs: u64) -> String {
+    tr!(
+        "macOS did not accept Orchard's saved password within {}s. It was probably changed inside macOS. Sign in with `wsm login --password <new>`, and Orchard saves the new one.",
+        secs
     )
 }
 
@@ -357,6 +420,35 @@ mod tests {
         login.qmp_addr = Some("unix:elsewhere".into());
         assert!(read(&mut login, &agent, Some(&session), Some(&socket), true).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_typed_password_is_saved_only_for_the_managed_account_and_when_confirmed() {
+        let dir = std::env::temp_dir().join(format!("wsm-login-save-{}", std::process::id()));
+        let account = |user: &str, password: &str| AccountFile { user: user.into(), password: password.into() };
+        let saved = || provision::load_account(&dir);
+        let never = || -> bool { panic!("nothing to confirm") };
+        // No account of Orchard's: none is made.
+        assert_eq!(update_account(&dir, &account("orchard", "new"), never).unwrap(), Typed::NothingToSave);
+        assert_eq!(saved(), None);
+
+        let old = account("orchard", "old");
+        provision::save_account(&dir, &old).unwrap();
+        for typed in [&old, &account("other", "new")] {
+            assert_eq!(update_account(&dir, typed, never).unwrap(), Typed::NothingToSave);
+        }
+        let new = account("orchard", "new");
+        assert_eq!(update_account(&dir, &new, || false).unwrap(), Typed::Unconfirmed);
+        assert_eq!(saved(), Some(old));
+        assert_eq!(update_account(&dir, &new, || true).unwrap(), Typed::Saved);
+        assert_eq!(saved(), Some(new));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_saved_password_says_how_to_save_the_new_one() {
+        let message = saved_password_refused(30);
+        assert!(message.contains("30") && message.contains("`wsm login --password <new>`"), "{message}");
     }
 
     #[test]

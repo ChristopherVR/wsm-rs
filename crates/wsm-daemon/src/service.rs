@@ -122,9 +122,17 @@ struct GuestSettingsState {
     /// Host time zone last handed to macOS (applied or not), so it is retried only when
     /// the host zone or the agent session changes.
     zone: Option<String>,
+    /// Agent session the automatic login was checked in. Once each: a saved password that
+    /// macOS refuses must not be tried again and again.
+    auto_login: Option<u64>,
 }
 
 impl GuestSettingsState {
+    /// Whether to check the automatic login now.
+    fn auto_login_due(&mut self, session: u64) -> bool {
+        self.auto_login.replace(session) != Some(session)
+    }
+
     /// Note the agent session seen now; a new session (macOS or the agent restarted) means
     /// everything is applied again. Returns whether the profile should be applied.
     fn observe_session(&mut self, session: u64) -> bool {
@@ -945,6 +953,10 @@ impl WsmDaemon {
             }
             _ => return, // macOS booting, signed out, or an agent too old for the token
         };
+        // Before the profile, which writes to the same preferences.
+        if self.guest_settings.lock().auto_login_due(session) {
+            self.restore_auto_login().await;
+        }
         let apply_profile = self.guest_settings.lock().observe_session(session);
         if apply_profile {
             let natural = self.config.input.natural_scrolling;
@@ -996,6 +1008,27 @@ impl WsmDaemon {
                 self.guest_settings.lock().zone = Some(zone);
             }
             Err(e) => debug!(error = %e, "could not set the macOS time zone"),
+        }
+    }
+
+    /// Put back what macOS lost of the automatic login of the account Orchard created.
+    async fn restore_auto_login(&self) {
+        use wsm_integration::auto_login::{AutoLogin, restore};
+        let dir = self.config.data_dir();
+        let found = self
+            .agent_call(move |a| {
+                let account = wsm_integration::provision::account::load_account(&dir).filter(|_| a.is_private());
+                account.map(|account| restore(a, &account)).transpose()
+            })
+            .await;
+        match found {
+            Ok(Some(AutoLogin::Restored)) => info!("restored the automatic macOS login"),
+            Ok(Some(AutoLogin::PasswordRefused)) => warn!(
+                "macOS did not accept the saved password, probably because it was changed inside macOS; \
+                 `wsm login --password <new>` at the lock screen saves the new one"
+            ),
+            Ok(found) => debug!(?found, "automatic macOS login left as is"),
+            Err(e) => debug!(error = %e, "could not check the automatic macOS login"),
         }
     }
 
@@ -1415,6 +1448,7 @@ mod tests {
         assert!(!st.observe_session(100));
         assert!(!st.zone_pending("Europe/Berlin"));
         assert!(st.zone_pending("Africa/Johannesburg"));
+        assert!(st.auto_login_due(100) && !st.auto_login_due(100) && st.auto_login_due(200));
         // The agent restarted: profile and zone are applied again.
         assert!(st.observe_session(200));
         assert!(st.zone_pending("Europe/Berlin"));

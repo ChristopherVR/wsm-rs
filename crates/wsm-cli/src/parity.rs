@@ -17,7 +17,7 @@ use wsm_core::{HypervisorKind, WsmConfig, default_data_dir, detect_host_capabili
 use wsm_gpu::probe_vulkan;
 use wsm_hypervisor::build_macos_qemu_command;
 
-use crate::agent_client::AgentClient;
+use crate::agent_client::{AgentClient, encode_base64 as b64_encode};
 
 /// Encode a macOS user password into the binary format expected by `/etc/kcpassword`.
 pub use wsm_integration::provision::payload::encode_kcpassword;
@@ -877,25 +877,6 @@ fn gpu_hang_reports(wer: &Path) -> String {
     text + &unreadable
 }
 
-/// What `wsm autologin` runs in macOS. The preferences stay readable for everyone (macOS's own
-/// mode): loginwindow cannot use the automatic login in a file only root can read, and with the
-/// `umask` for the password file `defaults` may create one (after WSM PR #344).
-fn autologin_script(disable: bool) -> &'static str {
-    if disable {
-        "S() { printf '%s\\n' \"$ORCHARD_PW\" | sudo -S -p '' \"$@\"; }; \
-         S defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true; \
-         S rm -f /etc/kcpassword && echo 'Automatic login disabled.'"
-    } else {
-        "set -e; umask 077; S() { printf '%s\\n' \"$ORCHARD_PW\" | sudo -S -p '' \"$@\"; }; \
-         kc=$(mktemp /tmp/orchard.kc.XXXXXX); printf '%s' \"$ORCHARD_KC_B64\" | base64 -D > \"$kc\"; \
-         S mv \"$kc\" /etc/kcpassword; S chmod 600 /etc/kcpassword; S chown root:wheel /etc/kcpassword; \
-         S defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string \"$ORCHARD_USER\"; \
-         S defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true; \
-         S chmod 644 /Library/Preferences/com.apple.loginwindow.plist; \
-         echo \"Automatic login enabled for $ORCHARD_USER.\""
-    }
-}
-
 /// Configure hands-free macOS automatic login (`/etc/kcpassword` + `autoLoginUser`).
 pub fn cmd_autologin(
     config: &WsmConfig,
@@ -911,13 +892,13 @@ pub fn cmd_autologin(
     // Secrets travel in the exec environment ($ORCHARD_PW, $ORCHARD_KC_B64), never in a
     // command line other macOS users could see with `ps`.
     let kc_b64 = b64_encode(&encode_kcpassword(password));
-    let cmd = autologin_script(disable);
+    let cmd = wsm_integration::auto_login::script(disable);
     let env = [
         ("ORCHARD_PW", password),
         ("ORCHARD_KC_B64", kc_b64.as_str()),
         ("ORCHARD_USER", user),
     ];
-    let (code, stdout, stderr) = exec_agent_long_env(&agent, cmd, &env, Duration::from_secs(60))?;
+    let (code, stdout, stderr) = exec_agent_long_env(&agent, &cmd, &env, Duration::from_secs(60))?;
     if !stdout.is_empty() {
         print!("{stdout}");
     }
@@ -1216,30 +1197,6 @@ pub async fn cmd_upgrade_macos(
     println!(
         "{}", tr!("The upgrade to macOS {} has started. macOS prepares it, restarts on its own and installs;\nthis usually takes 30 to 60 minutes. Leave the VM running. Check progress with `wsm view`, and\nafterwards `wsm exec sw_vers` should report {}.", target, target));
     Ok(())
-}
-
-fn b64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 pub(crate) fn find_qemu_img(config: &WsmConfig) -> Result<PathBuf> {
@@ -2074,15 +2031,6 @@ Software Update found the following full installers:\n\
         for t in ["Safari", "XcodeHelper", "Xcodes", "xcode-select", "Instruments", ""] {
             assert!(!is_xcode_target(t), "{t}");
         }
-    }
-
-    #[test]
-    fn autologin_leaves_the_login_preferences_readable() {
-        let script = super::autologin_script(false);
-        let readable = script.find("chmod 644 /Library/Preferences/com.apple.loginwindow.plist").unwrap();
-        assert!(script.rfind("defaults write").unwrap() < readable, "defaults may replace the file");
-        assert!(script.contains("chmod 600 /etc/kcpassword"));
-        assert!(!super::autologin_script(true).contains("chmod"));
     }
 
     #[test]

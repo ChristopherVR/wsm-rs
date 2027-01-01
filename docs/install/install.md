@@ -174,7 +174,7 @@ It prints the stage, percent and elapsed time as it goes, for example `[Installi
 
 If a stage fails, `wsm install-os` stops with the reason, saves the screen as `logs/failure-screen.png` and keeps its progress in `runtime/setup-state.json`. Run `wsm install-os` again to continue from that stage (it does not erase an installed disk again).
 
-Orchard saves the account in the instance's private `runtime/macos-account.json`. Run `wsm login` to unlock the matching account. The command checks the active macOS session and the password field before typing. It leaves the saved file unchanged.
+Orchard saves the account in the instance's private `runtime/macos-account.json`. Run `wsm login` to unlock the matching account. The command checks the active macOS session and the password field before typing. It changes the saved file only when you supply a new password for that account, with `--password`, `--password-stdin` or at the prompt, and macOS confirms it.
 
 ### The full installer cache
 

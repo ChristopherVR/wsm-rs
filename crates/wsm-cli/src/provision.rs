@@ -24,6 +24,7 @@ use wsm_integration::provision::policy::{
     AgentObservation, InstallAction, InstallLimits, InstallWatch, ScreenFacts, SignInAction,
     SignInLimits, SignInWatch,
 };
+pub use wsm_integration::provision::account::{AccountFile, load_account, save_account};
 use wsm_integration::provision::screen::{
     self, Frame, Verdict, colour_count, detect_card, frame_digest, lit_fraction, read_verdict,
     recovery_window_visible, terminal_visible,
@@ -79,34 +80,16 @@ pub struct ProvisionOptions {
     pub verbose: bool,
 }
 
-/// The account Orchard created, stored privately on the host.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AccountFile {
-    pub user: String,
-    pub password: String,
-}
-
-/// Read the account created at setup. Signing in must never generate a new password.
-pub fn load_account(data_dir: &Path) -> Option<AccountFile> {
-    let text = std::fs::read(setup_state::account_file_path(data_dir)).ok()?;
-    let acc: AccountFile = serde_json::from_slice(&text).ok()?;
-    (payload::is_valid_user_name(&acc.user) && !acc.password.is_empty()).then_some(acc)
-}
-
 /// Read the stored account, or create one with a fresh random password.
 pub fn load_or_create_account(data_dir: &Path) -> Result<AccountFile> {
     if let Some(acc) = load_account(data_dir) {
         return Ok(acc);
     }
-    let path = setup_state::account_file_path(data_dir);
     let acc = AccountFile {
         user: SETUP_USER.into(),
         password: payload::random_password(20)?,
     };
-    if let Some(dir) = path.parent() {
-        wsm_core::create_private_dir(dir)?;
-    }
-    wsm_integration::write_private_file(&path, &serde_json::to_vec_pretty(&acc)?)?;
+    save_account(data_dir, &acc)?;
     Ok(acc)
 }
 

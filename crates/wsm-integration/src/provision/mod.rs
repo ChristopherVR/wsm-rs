@@ -9,6 +9,7 @@
 //! installed disk's Recovery) follows WSM (https://github.com/mxhm11cr/WSM, Copyright 2026
 //! mxhm11cr and WSM contributors, Apache-2.0). See THIRD_PARTY_NOTICES.md.
 
+pub mod account;
 pub mod agent_asset;
 pub mod guest_shell;
 pub mod payload;
