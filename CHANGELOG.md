@@ -13,6 +13,8 @@ None of these changes was tried with a running macOS. Each line says what was te
 
 ### Fixed
 - On a macOS that is not in English, Orchard finds the windows of apps whose name macOS translates, such as Notes, by their files and bundle IDs (WSM pull request 366 has the same idea). Update the agent with `wsm agent install`. Compiled, not tested on such a macOS.
+- `wsm login` saves a macOS password that you changed inside macOS (after WSM 0.3.0). Sign in once with `wsm login --password <new>`, and later sign-ins and the automatic login use it. If macOS refuses the saved password, the message says what to do. Tested with stand-ins for macOS's tools.
+- Orchard puts back a part of the automatic login that macOS lost, once per macOS session and without a restart (after WSM 0.3.0). Automatic login that you turned off stays off, and nothing changes with FileVault on. Tested with stand-ins for macOS's tools, not against System Settings.
 
 ### Documentation
 - The README is a third of its size. What only it had is now in the docs: how Orchard works, benchmarks, audio in macOS and `wsm host-desktop`.
